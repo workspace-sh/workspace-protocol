@@ -24,6 +24,33 @@ Lighthouse, or a host someone pays for, may allow far longer runs. That
 choice, and its risk, belongs to the person, team or organisation that
 runs the node, never to Workspace or a service Workspace operates.
 
+## So does what it may hold
+
+A run can also stop a device by what it makes rather than how long it
+takes: a list of a hundred million numbers is quick to ask for and
+gigabytes to hold, and a phone's system ends the app holding it before
+any timeout comes. So each runner also caps what a run may hold, and a
+run past the cap fails as `:limit`, keeping the last kept value, like a
+timeout. Decided 28 Nov 2026, after an action did exactly this on an
+iPhone.
+
+- **Size is counted in bytes,** as the value will take in memory, never
+  as a count of items. A count can be far under a byte cap and the value
+  far over it.
+- **It's checked before the value is made,** from what's asked for (a
+  range's length, a string's length, the lists being joined), so a
+  value too large is never built, even for a moment.
+- **Every way of making a value is counted:** `range`, `str`,
+  `concat`, `map` and the rest, a fetch's response (see
+  [Fetching](./http.md)) and a file read. Nesting is capped too, so a
+  value can always be printed and written back.
+- **Many small values** are the timeout's to end, not this cap's.
+
+As with a timeout, the spec sets no number: each runner chooses one
+that keeps it responsive. A document can come from anyone in a
+workspace, so a runner that gets this wrong can be made to close for
+everyone who opens it.
+
 ## One run per window
 
 A workspace's devices don't each run the same action for the same
