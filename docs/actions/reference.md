@@ -143,7 +143,7 @@ A run that doesn't finish fails, and says why:
 | `:offline`, `:timeout`, `:denied`, `:error` | A request failed that way |
 | `:timeout` | The runner stopped the run: it took longer than that runner allows |
 | `:refused` | It asked for something outside what it declares in `:needs`, or this device hasn't granted it |
-| `:limit` | It nested or grew past what the runner allows to protect itself |
+| `:limit` | It nested, or made a value larger in bytes, than the runner allows to protect itself; checked before the value is made ([Running](./running.md)) |
 | `:failed` | A mistake in the action itself |
 
 A failure carries a message and, when something was misnamed,
