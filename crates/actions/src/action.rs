@@ -1346,7 +1346,9 @@ impl<'a> Machine<'a> {
                 Value::Vector(out)
             }
             ("range", [Value::Int(n)]) if *n >= 0 => {
-                self.charge(*n as usize)?;
+                // Charged as the bytes it will take, not its count: a count well under the cap
+                // can still be gigabytes of values, which a phone's system ends the app for.
+                self.charge((*n as usize).saturating_mul(std::mem::size_of::<Value>()))?;
                 Value::Vector((0..*n).map(Value::Int).collect())
             }
             ("str", xs) => {
