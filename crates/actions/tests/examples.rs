@@ -360,3 +360,31 @@ fn a_value_nested_without_end_is_stopped_before_it_can_crash_printing() {
     assert_eq!(reason, "limit");
     assert!(message.contains("nested"), "{message}");
 }
+
+#[test]
+fn a_range_too_large_to_hold_is_stopped_before_it_is_made() {
+    // A hundred million items is under the byte cap as a count, and gigabytes as values: on a
+    // phone the system ends the app before the timeout can. It's charged as the bytes it takes.
+    let a =
+        parse_action(r#"{:id :t/huge :fn (fn [r] {:keep (str (reduce + (range 100000000)))})}"#)
+            .unwrap();
+    let started = std::time::Instant::now();
+    let out = run(
+        &a,
+        &input("nil", Needs::default(), vec![]),
+        Limits::default(),
+        &mut never(),
+    );
+    let Outcome::Failed {
+        reason, message, ..
+    } = out
+    else {
+        panic!("{out:?}")
+    };
+    assert_eq!(reason, "limit");
+    assert!(message.contains("larger than"), "{message}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "it was made before it was stopped"
+    );
+}
