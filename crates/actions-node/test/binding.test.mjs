@@ -27,7 +27,8 @@ test("a run that needs a fetch says so, then finishes with the answer", async ()
 });
 
 test("a run past its timeout is stopped, and the event loop stays free meanwhile", async () => {
-  const edn = `{:id :t/spin :fn (fn [r] {:keep (reduce + 0 (map (fn [n] (reduce + 0 (range 1000))) (range 100000000)))})}`;
+  // Long, not large: a billion steps over lists small enough to hold (a list too large to hold stops at once, with limit).
+  const edn = `{:id :t/spin :fn (fn [r] {:keep (reduce + 0 (map (fn [n] (reduce + 0 (range 1000))) (range 1000000)))})}`;
   let ticks = 0;
   const timer = setInterval(() => ticks++, 5);
   const started = Date.now();
