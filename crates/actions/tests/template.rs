@@ -399,3 +399,41 @@ fn a_marker_that_cant_be_read_is_a_problem_and_the_rest_still_reads() {
         d.problems
     );
 }
+
+#[test]
+fn whole_numbers_divide_exactly_where_they_can() {
+    for (e, want) in [
+        ("(/ 6 3)", "2"),
+        ("(/ 12 3 2)", "2"),
+        ("(/ 9 2)", "4.5"),
+        ("(/ 2)", "0.5"),
+        ("(/ -6 3)", "-2"),
+    ] {
+        assert_eq!(
+            block(e, "nil").as_deref(),
+            Ok(want.trim_start_matches(' ')),
+            "{e}"
+        );
+    }
+    assert!(block("(/ 6 0)", "nil").is_err());
+}
+
+#[test]
+fn a_site_is_named_alone() {
+    use workspace_actions::action::parse_action;
+    let with = |h: &str| {
+        parse_action(&format!(
+            "{{:id :a/b :needs {{:fetch [{h}]}} :fn (fn [] {{:keep 1}})}}"
+        ))
+    };
+    assert!(with("\"api.example.org\" [:post \"api.example.org\"]").is_ok());
+    for h in [
+        "\"https://example.org\"",
+        "\"example.org/x\"",
+        "\"example.org:8080\"",
+        "\"\"",
+        "[:post \"example.org/x\"]",
+    ] {
+        assert!(with(h).is_err(), "{h}");
+    }
+}

@@ -160,16 +160,22 @@ fn fetch_entries(v: &Value) -> Result<Vec<String>, String> {
     let (Value::Vector(xs) | Value::List(xs) | Value::Set(xs)) = v else {
         return Err(bad());
     };
+    let is_host = |h: &str| !h.is_empty() && !h.contains(['/', ':', '?', '#', '@']);
     xs.iter()
         .map(|x| match x {
             Value::Str(s) => match s.split_once(' ') {
-                None => Ok(s.clone()),
-                Some((m, host)) if METHODS.contains(&m) && !host.contains(' ') => Ok(s.clone()),
+                None if is_host(s) => Ok(s.clone()),
+                None => Err(format!(
+                    "{s:?} isn't a site's name alone, like \"api.example.org\""
+                )),
+                Some((m, host)) if METHODS.contains(&m) && !host.contains(' ') && is_host(host) => {
+                    Ok(s.clone())
+                }
                 Some(_) => Err(bad()),
             },
             Value::Vector(pair) => match pair.as_slice() {
                 [Value::Keyword(m), Value::Str(host)]
-                    if METHODS.contains(&m.to_ascii_uppercase().as_str()) =>
+                    if METHODS.contains(&m.to_ascii_uppercase().as_str()) && is_host(host) =>
                 {
                     let m = m.to_ascii_uppercase();
                     Ok(if m == "GET" || m == "HEAD" {
@@ -1678,7 +1684,19 @@ fn arithmetic(op: &str, args: &[Value]) -> R<Value> {
             }
         })
         .collect();
-    if let (Some(ints), true) = (ints, op != "/") {
+    // Whole numbers that divide exactly give a whole number, as in Clojure.
+    let exact = |ints: &Vec<i64>| {
+        ints.len() > 1
+            && ints[1..]
+                .iter()
+                .try_fold(ints[0], |a, x| match a.checked_rem(*x) {
+                    Some(0) => a.checked_div(*x),
+                    _ => None,
+                })
+                .is_some()
+    };
+    let whole = ints.filter(|i| op != "/" || exact(i));
+    if let Some(ints) = whole {
         let overflow = || fail::<Value>("the number is too large");
         let mut acc: i64 = match (op, ints.as_slice()) {
             ("+", []) => return Ok(Value::Int(0)),
@@ -1690,6 +1708,7 @@ fn arithmetic(op: &str, args: &[Value]) -> R<Value> {
             let next = match op {
                 "+" => acc.checked_add(*x),
                 "-" => acc.checked_sub(*x),
+                "/" => acc.checked_div(*x),
                 _ => acc.checked_mul(*x),
             };
             acc = match next {
