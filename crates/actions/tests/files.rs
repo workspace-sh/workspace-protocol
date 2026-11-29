@@ -69,7 +69,7 @@ const SCHEMA: &str = r#"{
     { "name": "isbn", "type": "string" },
     { "name": "cover", "type": "string", "x-action": "books/cover" }
   ],
-  "x-actions": { "books/cover": "{:id :books/cover :on [:edit \"isbn\"] :fresh \"P30D\" :fn (fn [{:keys [isbn]}] {:keep (str \"https://covers.openlibrary.org/b/isbn/\" isbn \"-M.jpg\")})}" }
+  "x-actions": { "books/cover": "{:id :books/cover :on [:edit \"isbn\"] :fresh {:days 30} :fn (fn [{:keys [isbn]}] {:keep (str \"https://covers.openlibrary.org/b/isbn/\" isbn \"-M.jpg\")})}" }
 }"#;
 
 const ROWS: &str = "{\"id\":\"r1\",\"title\":\"Dune\",\"isbn\":\"9780441013593\",\"cover\":\"https://covers.openlibrary.org/b/isbn/9780441013593-M.jpg\",\"x-kept\":{\"cover\":{\"action\":\"books/cover\",\"at\":\"2026-11-25T09:00:00Z\",\"from\":{\"isbn\":\"9780441013593\"}}}}\n{\"id\":\"r2\",\"title\":\"Piranesi\",\"isbn\":\"9781635575637\"}\n";

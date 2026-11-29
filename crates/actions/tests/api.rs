@@ -13,11 +13,11 @@ fn c(op: &str, input: J) -> J {
 
 const TRIP: &str = r#"# Trip
 
-Dublin: <!--[kept geo/place {:q "Dublin"}]-->not looked up yet<!--[/kept]-->
-Total: <!--[kept trip/total {:items [14400 4863]} 2026-11-20T09:00:00Z]-->old<!--[/kept]-->
+Dublin: <!--[kept geo/place {:q "Dublin"}]-->not looked up yet<!--[kept/end]-->
+Total: <!--[kept trip/total {:items [14400 4863]} :at #inst "2026-11-20T09:00:00Z"]-->old<!--[kept/end]-->
 
 <!--action
-{:id :geo/place :on :open :fresh "P1D"
+{:id :geo/place :on :open :fresh {:days 1}
  :needs {:fetch ["nominatim.openstreetmap.org"]}
  :fn (fn [{:keys [q]} env ctx]
        (let [r (first (env/fetch "https://nominatim.openstreetmap.org/search"
@@ -100,8 +100,8 @@ fn open_runs_each_place_and_writes_its_value_back() {
     );
     assert_eq!(applied["skipped"], json!([]));
     let text = applied["text"].as_str().unwrap();
-    assert!(text.contains(r#"<!--[kept geo/place {:q "Dublin"} 2026-11-27T10:00:00Z]-->53.3498, -6.2603<!--[/kept]-->"#), "{text}");
-    assert!(text.contains(r#"<!--[kept trip/total {:items [14400 4863]} 2026-11-27T10:00:00Z]-->£19,263.00 across 2<!--[/kept]-->"#), "{text}");
+    assert!(text.contains(r#"<!--[kept geo/place {:q "Dublin"} :at #inst "2026-11-27T10:00:00Z"]-->53.3498, -6.2603<!--[kept/end]-->"#), "{text}");
+    assert!(text.contains(r#"<!--[kept trip/total {:items [14400 4863]} :at #inst "2026-11-27T10:00:00Z"]-->£19,263.00 across 2<!--[kept/end]-->"#), "{text}");
 
     // Opened again a minute later: the place is fresh and held back, the total runs again.
     let again = c(
@@ -171,7 +171,7 @@ fn a_run_that_keeps_asking_is_stopped() {
 }
 
 const SCHEMA: &str = r#"{"fields":[{"name":"isbn","type":"string"},{"name":"cover","type":"string","x-action":"books/cover"}],
-"x-actions":{"books/cover":"{:id :books/cover :on [:edit \"isbn\"] :fresh \"P30D\" :fn (fn [{:keys [isbn]}] {:keep (str \"https://covers.example/\" isbn \".jpg\")})}"}}"#;
+"x-actions":{"books/cover":"{:id :books/cover :on [:edit \"isbn\"] :fresh {:days 30} :fn (fn [{:keys [isbn]}] {:keep (str \"https://covers.example/\" isbn \".jpg\")})}"}}"#;
 
 #[test]
 fn a_table_runs_only_the_rows_whose_watched_cell_changed() {

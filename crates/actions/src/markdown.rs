@@ -2,25 +2,37 @@
 //! (`docs/actions/in-files.md`):
 //!
 //! ```markdown
-//! Dublin: <!--[kept geo/place {:q "Dublin"} 2026-11-25T09:00Z]-->53.3498, -6.2603<!--[/kept]-->
+//! Dublin: <!--[kept geo/place {:q "Dublin"} :at #inst "2026-11-25T09:00:00Z"]-->53.3498, -6.2603<!--[kept/end]-->
 //!
 //! <!--action
-//! {:id :geo/place :on :open :fresh "P1D" …}
+//! {:id :geo/place :on :open :fresh {:days 1} …}
 //! -->
 //! ```
+//!
+//! Take `<!--` and `-->` off a marker and what's left is EDN. After the
+//! action's id and its inputs come settings, each a keyword and a value. One
+//! this version doesn't know is kept as it's written, so a later version can
+//! add one.
 //!
 //! A value that starts its line has only the closing marker, which then names
 //! the action. A comment first on a line would make the line HTML, so its
 //! formatting, or the list or table it belongs to, would be lost:
 //!
 //! ```markdown
-//! - 42<!--[/kept trip/people 2026-11-29T09:00Z check:kvtqmx]--> **people** came
+//! - 42<!--[kept/end trip/people :check kvtqmx]--> **people** came
 //! ```
 //!
 //! With no opening marker, the value is everything from the start of the
-//! line's text. `check:` is made from the value as it was written: when the
+//! line's text. `:check` is made from the value as it was written: when the
 //! text there no longer matches it, someone has typed in it or before it, and
 //! it's left alone.
+//!
+//! A value on its own lines has its markers on lines of their own, and one
+//! marker under a table fills a column of it, or one cell:
+//!
+//! ```markdown
+//! <!--[kept trip/guests :column "Guests"]-->
+//! ```
 //!
 //! A marker may leave out its time: that's a place an action hasn't run for
 //! yet, as a person writes one. Markers and actions inside code (a fenced
@@ -29,18 +41,145 @@
 
 use workspace_edn::{print, read, Value};
 
-use crate::action::parse_action;
+use crate::action::{closest, evaluate, parse_action};
 use crate::place::{Defined, Doc, Place, Problem, Update};
+use crate::template::{self, At};
 
-const CLOSE: &str = "<!--[/kept]-->";
+const CLOSE: &str = "<!--[kept/end]-->";
 
-/// A place and where its whole marker, from `<!--[kept` to `<!--[/kept]-->`, is.
+/// A place and where its whole marker, opening comment to closing, is.
 struct Marked {
     place: Place,
-    /// The inputs exactly as written, so writing back never reformats them.
-    inputs_src: String,
+    head: Head,
     start: usize,
     end: usize,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Between two markers; where the opening one ends.
+    Pair(usize),
+    LineStart,
+    /// A cell of the table above its marker: where the cell is.
+    Cell(usize, usize),
+}
+
+/// What a marker says, as it was written.
+#[derive(Clone, Default)]
+struct Head {
+    id: String,
+    inputs: String,
+    /// Every setting but `:at` and `:check`, as written.
+    settings: Vec<(String, String)>,
+    at: Option<String>,
+    check: Option<String>,
+}
+
+impl Head {
+    fn setting(&self, name: &str) -> Option<&str> {
+        let found = self.settings.iter().find(|(k, _)| k == name);
+        found.map(|(_, v)| v.as_str())
+    }
+
+    /// Read `[kept id {inputs} :setting value …]`, without its brackets.
+    fn read(inner: &str) -> Result<Head, String> {
+        let mut parts = pieces(inner)?.into_iter().skip(1).peekable();
+        let mut head = Head {
+            id: parts.next().unwrap_or_default().to_string(),
+            ..Head::default()
+        };
+        if let Some(p) = parts.next_if(|p| p.starts_with('{')) {
+            head.inputs = p.to_string();
+        }
+        while let Some(k) = parts.next() {
+            let (Some(name), Some(v)) = (k.strip_prefix(':'), parts.next()) else {
+                return Err(format!("{k:?} isn't a setting, a keyword and its value"));
+            };
+            match name {
+                "at" => {
+                    let t = v
+                        .strip_prefix("#inst")
+                        .unwrap_or(v)
+                        .trim()
+                        .trim_matches('"');
+                    if !is_time(t) {
+                        return Err(format!(
+                            "{v} isn't a time, like #inst \"2026-11-25T09:00:00Z\""
+                        ));
+                    }
+                    head.at = Some(full_time(t));
+                }
+                "check" => head.check = Some(v.to_string()).filter(|c| is_check(c)),
+                _ => head.settings.push((name.to_string(), v.to_string())),
+            }
+        }
+        Ok(head)
+    }
+
+    fn write(&self, word: &str, at: Option<&str>, check: Option<&str>) -> String {
+        let mut out = format!("<!--[{word} {}", self.id);
+        if !self.inputs.is_empty() {
+            out.push_str(&format!(" {}", self.inputs));
+        }
+        for (k, v) in &self.settings {
+            out.push_str(&format!(" :{k} {v}"));
+        }
+        if let Some(at) = at {
+            out.push_str(&format!(" :at #inst \"{at}\""));
+        }
+        if let Some(c) = check {
+            out.push_str(&format!(" :check {c}"));
+        }
+        out + "]-->"
+    }
+}
+
+/// The forms of `s`, each as it's written: what's between its brackets.
+fn pieces(s: &str) -> Result<Vec<&str>, String> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() || b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        let mut depth = 0usize;
+        let mut tag = b[i] == b'#' && b.get(i + 1).is_some_and(u8::is_ascii_alphabetic);
+        loop {
+            match b.get(i) {
+                None if depth == 0 => break,
+                None => return Err("a bracket or a quote is left open".into()),
+                Some(b'"') => {
+                    i += 1;
+                    while *b.get(i).ok_or("a quote is left open")? != b'"' {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                Some(b'\\') => i += 1,
+                Some(b'(' | b'[' | b'{') => depth += 1,
+                Some(b')' | b']' | b'}') => {
+                    depth = depth.checked_sub(1).ok_or("a bracket is out of place")?
+                }
+                Some(c) if depth == 0 && (c.is_ascii_whitespace() || *c == b',') => {
+                    if !tag {
+                        break;
+                    }
+                    // A tag's value follows it: `#inst "…"`.
+                    while b.get(i + 1).is_some_and(u8::is_ascii_whitespace) {
+                        i += 1;
+                    }
+                    tag = false;
+                }
+                Some(_) => {}
+            }
+            i += 1;
+        }
+        out.push(&s[from..i.min(b.len())]);
+    }
+    Ok(out)
 }
 
 /// Every action and kept value in `text`.
@@ -53,8 +192,16 @@ pub fn read_doc(text: &str) -> Doc {
 /// changed since the run began (another action, other inputs, gone, or text
 /// typed where a line-start value was) is left as it is, and its key returned.
 pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
-    let (_, marked) = scan(text);
+    let (out, skipped, _) = apply_reporting(text, updates);
+    (out, skipped)
+}
+
+/// As `apply`, with the places whose template couldn't be used, and why. They
+/// are left as they were too.
+pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, Vec<Problem>) {
+    let (doc, marked) = scan(text);
     let mut skipped = Vec::new();
+    let mut problems = Vec::new();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for u in updates {
         let found = marked
@@ -62,24 +209,20 @@ pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
             .find(|m| m.place.key == u.key)
             .filter(|m| m.place.action == u.action && print(&m.place.inputs) == print(&u.inputs))
             .filter(|m| !m.place.edited);
-        match found {
-            Some(m) => {
-                let (first, one_line, cell) = where_it_is(text, m.start, m.end);
-                let value = escaped(&plain_text(&u.keep), first, one_line);
-                let id = &m.place.action;
-                let inputs = &if cell {
-                    escape_bars(&m.inputs_src)
-                } else {
-                    m.inputs_src.clone()
-                };
-                let with = if first {
-                    line_start_marker(id, inputs, Some(&u.at), &value)
-                } else {
-                    marker(id, inputs, Some(&u.at), &value)
-                };
-                edits.push((m.start, m.end, with));
+        let Some(m) = found else {
+            skipped.push(u.key.clone());
+            continue;
+        };
+        match shown(&doc, &m.head, &u.keep).and_then(|v| written(text, m, &v, &u.at)) {
+            Ok(mut e) => {
+                // The cells of one column share its marker.
+                e.retain(|e| !edits.contains(e));
+                edits.extend(e);
             }
-            None => skipped.push(u.key.clone()),
+            Err(message) => problems.push(Problem {
+                about: u.key.clone(),
+                message,
+            }),
         }
     }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0));
@@ -87,19 +230,172 @@ pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
     for (start, end, with) in edits {
         out.replace_range(start..end, &with);
     }
-    (out, skipped)
+    (out, skipped, problems)
 }
 
-/// A kept marker as it's written. `inputs` is EDN text, or empty for none.
-pub fn marker(action: &str, inputs: &str, at: Option<&str>, value: &str) -> String {
-    let mut open = format!("<!--[kept {action}");
-    for part in [Some(inputs), at].into_iter().flatten() {
-        if !part.is_empty() {
-            open.push(' ');
-            open.push_str(part);
+/// What a place shows: the marker's `:as`, or its action's, given the value;
+/// or the value itself, as text.
+fn shown(doc: &Doc, head: &Head, keep: &Value) -> Result<Value, String> {
+    let of_action = doc
+        .action(&head.id)
+        .and_then(|d| parse_action(&d.edn).ok())
+        .and_then(|a| a.look);
+    let named = |looks: &Option<Value>, name: &str| match looks {
+        Some(Value::Map(m)) => m
+            .iter()
+            .find(|(k, _)| matches!(k, Value::Keyword(k) if k == name))
+            .map(|(_, v)| v.clone()),
+        _ => None,
+    };
+    let here = match head.setting("as") {
+        Some(src) => {
+            Some(read(&unescape_comment(src)).map_err(|e| format!(":as can't be read: {e}"))?)
+        }
+        None => None,
+    };
+    let form = match here {
+        Some(Value::Keyword(k)) => Some(
+            named(&of_action, &k).ok_or_else(|| format!("{} has no look called :{k}", head.id))?,
+        ),
+        Some(form) => Some(form),
+        None if matches!(of_action, Some(Value::Map(_))) => named(&of_action, "default"),
+        None => of_action,
+    };
+    let Some(form) = form else {
+        return Ok(Value::Str(plain_text(keep).trim().to_string()));
+    };
+    let mut names = Vec::new();
+    if let Value::Map(m) = keep {
+        for (k, v) in m {
+            if let Value::Keyword(k) = k {
+                names.push((k.clone(), v.clone()));
+            }
         }
     }
-    format!("{open}]-->{value}{CLOSE}")
+    names.push(("value".into(), keep.clone()));
+    Ok(match evaluate(&form, &names)? {
+        Value::Str(s) => Value::Str(s.trim().to_string()),
+        v => v,
+    })
+}
+
+/// The edits that write `v` into its place.
+fn written(
+    text: &str,
+    m: &Marked,
+    v: &Value,
+    at: &str,
+) -> Result<Vec<(usize, usize, String)>, String> {
+    let (mut first, one_line, in_row) = where_it_is(text, m.start, m.end);
+    let mut head = m.head.clone();
+    if let Kind::Cell(from, to) = m.kind {
+        let v = template::inline(
+            v,
+            At {
+                first: false,
+                one_line: true,
+            },
+        )?;
+        let mark = head.write("kept", Some(at), None);
+        let gap = |edge: bool| if edge { " " } else { "" };
+        let (l, r) = (text[..from].ends_with('|'), text[to..].starts_with('|'));
+        let v = format!("{}{v}{}", gap(l), gap(r));
+        return Ok(vec![(from, to, v), (m.start, m.end, mark)]);
+    }
+    if in_row {
+        head.inputs = escape_bars(&head.inputs);
+        for s in &mut head.settings {
+            s.1 = escape_bars(&s.1);
+        }
+    }
+    let one = |with: String| Ok(vec![(m.start, m.end, with)]);
+    let from = line_from(text, m.start);
+    let before = &text[from..m.start];
+    let line_end = |i: usize| text[i..].find('\n').map_or(text.len(), |n| i + n);
+    let rest = &text[m.end..line_end(m.end)];
+    let quoted = before.contains('>');
+    let open = head.write("kept", Some(at), None);
+    // Alone: the opening marker has its line to itself, or the value does.
+    let own_line = match m.kind {
+        Kind::Pair(to)
+            if first
+                && text[to..line_end(to)].trim().is_empty()
+                && text[to..m.end].contains('\n') =>
+        {
+            true
+        }
+        _ => first && before.trim().is_empty() && rest.trim().is_empty() && needs_lines(v),
+    };
+    if own_line && !quoted && !one_line {
+        let body = template::block(v)?;
+        let pad = " ".repeat(before.len());
+        let body = indented(&body, &pad);
+        return one(if body.is_empty() {
+            format!("{open}\n{pad}{CLOSE}")
+        } else {
+            format!("{open}\n{body}\n{pad}{CLOSE}")
+        });
+    }
+    // It ends its paragraph: the text, then the block below it.
+    let next = text
+        .get(line_end(m.end) + 1..)
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let item = text_start(before) > 0;
+    let ends = !first && rest.trim().is_empty() && (next.trim().is_empty() || item);
+    if ends && !quoted && !one_line && needs_lines(v) {
+        let body = template::block(v)?;
+        let pad = " ".repeat(if item { text_start(before) } else { 0 });
+        let body = indented(&body, &pad);
+        return one(if item && template::is_list(v) {
+            format!("{open}\n{body}\n{pad}{CLOSE}")
+        } else if item {
+            format!("{open}\n\n{body}\n\n{pad}{CLOSE}")
+        } else {
+            format!("{open}\n\n{body}\n\n{CLOSE}")
+        });
+    }
+    first = first || m.kind == Kind::LineStart;
+    let value = template::inline(v, At { first, one_line })?;
+    if first {
+        let value = if value.is_empty() {
+            EMPTY.to_string()
+        } else {
+            value
+        };
+        let close = head.write("kept/end", Some(at), Some(&check(&value)));
+        one(format!("{value}{close}"))
+    } else {
+        one(format!("{open}{value}{CLOSE}"))
+    }
+}
+
+fn needs_lines(v: &Value) -> bool {
+    template::is_block(v) && !template::is_paragraph(v)
+        || matches!(v, Value::Vector(xs) | Value::List(xs) if xs.iter().any(template::is_block))
+}
+
+fn indented(body: &str, pad: &str) -> String {
+    let lines = body.lines().map(|l| {
+        if l.is_empty() {
+            String::new()
+        } else {
+            format!("{pad}{l}")
+        }
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// A pair as it's written. `inputs` is EDN text, or empty for none.
+pub fn marker(action: &str, inputs: &str, at: Option<&str>, value: &str) -> String {
+    let head = Head {
+        id: action.into(),
+        inputs: inputs.into(),
+        ..Head::default()
+    };
+    format!("{}{value}{CLOSE}", head.write("kept", at, None))
 }
 
 /// A value that starts its line, as it's written: the closing marker names
@@ -107,14 +403,12 @@ pub fn marker(action: &str, inputs: &str, at: Option<&str>, value: &str) -> Stri
 /// can't come first on a line.
 pub fn line_start_marker(action: &str, inputs: &str, at: Option<&str>, value: &str) -> String {
     let value = if value.is_empty() { EMPTY } else { value };
-    let mut close = format!("<!--[/kept {action}");
-    for part in [Some(inputs), at].into_iter().flatten() {
-        if !part.is_empty() {
-            close.push(' ');
-            close.push_str(part);
-        }
-    }
-    format!("{value}{close} check:{}]-->", check(value))
+    let head = Head {
+        id: action.into(),
+        inputs: inputs.into(),
+        ..Head::default()
+    };
+    format!("{value}{}", head.write("kept/end", at, Some(&check(value))))
 }
 
 /// What an empty value at the start of a line is written as.
@@ -324,9 +618,11 @@ pub fn reconnect(text: &str, key: &str) -> Result<String, String> {
         .iter()
         .find(|m| m.place.key == key && m.place.edited)
         .ok_or_else(|| format!("{key} isn't a value that has stopped updating"))?;
-    let close = m.start + text[m.start..m.end].rfind("<!--").unwrap_or(0);
-    let written = text[m.start..close].trim_end();
-    let with = line_start_marker(&m.place.action, &m.inputs_src, None, written);
+    let comment = m.start + text[m.start..m.end].rfind("<!--").unwrap_or(0);
+    let written = text[m.start..comment].trim_end();
+    let written = if written.is_empty() { EMPTY } else { written };
+    let close = m.head.write("kept/end", None, Some(&check(written)));
+    let with = format!("{written}{close}");
     Ok(format!("{}{with}{}", &text[..m.start], &text[m.end..]))
 }
 
@@ -336,12 +632,36 @@ const MAX_LINES: usize = 64;
 /// `s` as Markdown that reads as `s`: punctuation escaped where it would mean
 /// something, and each line break a hard break, so a value is always one
 /// paragraph's text. `first`: it starts its line. `one_line`: breaks are spaces.
-fn escaped(s: &str, first: bool, one_line: bool) -> String {
+pub(crate) fn escaped(s: &str, first: bool, one_line: bool) -> String {
+    fragment(s.trim(), first, one_line)
+}
+
+/// As `escaped`, for text with more either side of it: its outer spaces stay.
+pub(crate) fn fragment(s: &str, first: bool, one_line: bool) -> String {
     let s = s
         .replace("\r\n", "\n")
         .replace(['\r', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}'], "\n")
-        .replace('\0', "");
-    let lines: Vec<&str> = s.trim().split('\n').map(str::trim).collect();
+        .replace(
+            [
+                '\0', '\u{e000}', '\u{e001}', '\u{e002}', '\u{e003}', '\u{e004}', '\u{e005}',
+            ],
+            "",
+        );
+    let s = if first { s.trim_start() } else { &s };
+    let split: Vec<&str> = s.split('\n').collect();
+    let last = split.len() - 1;
+    let lines: Vec<&str> = split
+        .iter()
+        .enumerate()
+        .map(|(n, l)| {
+            let l = if n > 0 { l.trim_start() } else { l };
+            if n < last {
+                l.trim_end()
+            } else {
+                l
+            }
+        })
+        .collect();
     let mut out = String::new();
     for (n, line) in lines.iter().enumerate() {
         if n > 0 {
@@ -364,7 +684,7 @@ fn escaped(s: &str, first: bool, one_line: bool) -> String {
             let means = match c {
                 '`' | '*' | '[' | ']' | '~' => true,
                 '_' => !inside_word(&chars, i),
-                '\\' => next.is_none_or(|n| n.is_ascii_punctuation()),
+                '\\' => true,
                 '=' => next == Some('=') || i > 0 && chars[i - 1] == '=',
                 '|' => one_line || starts && i == 0,
                 _ => false,
@@ -598,44 +918,34 @@ pub fn full_time(s: &str) -> String {
 
 enum Comment<'a> {
     Action(&'a str),
-    Open {
-        id: &'a str,
-        rest: &'a str,
-    },
+    /// A pair's opening, or a column's one marker.
+    Open(&'a str),
     Close,
     /// The end of a value that starts its line.
-    LineStart {
-        id: &'a str,
-        rest: &'a str,
-    },
+    LineStart(&'a str),
     Other,
 }
 
 fn classify(body: &str) -> Comment<'_> {
-    if body == "[/kept]" {
-        return Comment::Close;
-    }
     if let Some(rest) = body.strip_prefix("action") {
         if rest.starts_with(char::is_whitespace) {
             return Comment::Action(rest);
         }
     }
-    for (prefix, line_start) in [("[kept ", false), ("[/kept ", true)] {
-        let Some(inner) = body.strip_prefix(prefix).and_then(|b| b.strip_suffix(']')) else {
-            continue;
-        };
-        let inner = inner.trim();
-        let (id, rest) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
-        let rest = rest.trim();
-        if !id.is_empty() {
-            return if line_start {
-                Comment::LineStart { id, rest }
-            } else {
-                Comment::Open { id, rest }
-            };
-        }
+    let Some(inner) = body
+        .trim()
+        .strip_prefix('[')
+        .and_then(|b| b.strip_suffix(']'))
+    else {
+        return Comment::Other;
+    };
+    let (word, rest) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
+    match (word, rest.trim().is_empty()) {
+        ("kept/end", true) => Comment::Close,
+        ("kept/end", false) => Comment::LineStart(inner),
+        ("kept", false) => Comment::Open(inner),
+        _ => Comment::Other,
     }
-    Comment::Other
 }
 
 /// A fence's character and length, if `line` opens or closes one.
@@ -647,7 +957,9 @@ fn fence(line: &str) -> Option<(char, usize)> {
     let rest = &line[indent..];
     let c = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let n = rest.chars().take_while(|x| *x == c).count();
-    (n >= 3).then_some((c, n))
+    // A backtick fence's info string has no backticks: that's a code span.
+    let opens = c == '~' || !rest[n..].contains('`');
+    (n >= 3 && opens).then_some((c, n))
 }
 
 /// A kept value found in a document, or why it couldn't be read.
@@ -655,43 +967,164 @@ fn fence(line: &str) -> Option<(char, usize)> {
 fn add(
     doc: &mut Doc,
     marked: &mut Vec<Marked>,
-    id: &str,
-    rest: &str,
+    head: Head,
     value: String,
     (start, end): (usize, usize),
-    edited: bool,
-    in_row: bool,
+    kind: Kind,
+    (edited, apart): (bool, bool),
+    row: &[(Value, Value)],
 ) {
-    let (inputs_src, at) = match rest.rsplit_once(char::is_whitespace) {
-        Some((before, last)) if is_time(last) => (before.trim(), Some(last)),
-        None if is_time(rest) => ("", Some(rest)),
-        _ => (rest, None),
-    };
-    let inputs = if inputs_src.is_empty() {
-        Ok(Value::Nil)
-    } else {
-        read(&unescape_comment(inputs_src))
+    let inputs = match (head.inputs.is_empty(), row.is_empty()) {
+        (true, true) => Ok(Value::Nil),
+        (true, false) => Ok(Value::Map(row.to_vec())),
+        (false, _) => read(&unescape_comment(&head.inputs)).map(|v| match v {
+            Value::Map(mut m) if !row.is_empty() => {
+                m.extend(
+                    row.iter()
+                        .filter(|(k, _)| !m.iter().any(|(o, _)| o == k))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                Value::Map(m)
+            }
+            v => v,
+        }),
     };
     match inputs {
         Ok(inputs) => marked.push(Marked {
             place: Place {
                 key: format!("m:{}", marked.len()),
-                action: id.to_string(),
+                action: head.id.clone(),
                 inputs,
-                at: at.map(full_time),
+                at: head.at.clone(),
                 value: Value::Str(value),
                 from: None,
                 edited,
-                in_row,
+                apart,
             },
-            inputs_src: inputs_src.to_string(),
+            head,
             start,
             end,
+            kind,
         }),
         Err(e) => doc.problems.push(Problem {
-            about: id.to_string(),
+            about: head.id,
             message: format!("a kept marker's inputs can't be read: {e}"),
         }),
+    }
+}
+
+/// A row's cells, each from bar to bar.
+fn cells(line: &str, at: usize) -> Vec<(usize, usize)> {
+    let mut bars = Vec::new();
+    let mut skip = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            _ if skip => skip = false,
+            '\\' => skip = true,
+            '|' => bars.push(i),
+            _ => {}
+        }
+    }
+    let body = line.trim_end();
+    let mut edges = Vec::new();
+    if !line.trim_start().starts_with('|') {
+        edges.push(0);
+    }
+    edges.extend(bars.iter().map(|b| b + 1));
+    let mut out = Vec::new();
+    for (n, from) in edges.iter().enumerate() {
+        let to = edges.get(n + 1).map_or(body.len(), |e| e - 1);
+        if n + 1 == edges.len() && body.ends_with('|') && *from >= body.len() {
+            break;
+        }
+        out.push((at + from, at + to.max(*from)));
+    }
+    out
+}
+
+/// The cells one marker under a table fills, each with the rest of its row.
+#[allow(clippy::type_complexity)]
+fn column(
+    text: &str,
+    head: &Head,
+    marker: usize,
+) -> Result<Vec<(usize, usize, Vec<(Value, Value)>)>, String> {
+    let word = |name: &str| -> Result<Option<String>, String> {
+        match head.setting(name).map(|s| read(&unescape_comment(s))) {
+            None => Ok(None),
+            Some(Ok(Value::Str(s))) => Ok(Some(s)),
+            Some(_) => Err(format!(":{name} is text, like \"Guests\"")),
+        }
+    };
+    let name = word("column")?.unwrap_or_default();
+    let row = word("row")?;
+    // The table's lines, from the marker up.
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut to = line_from(text, marker);
+    while to > 0 {
+        let from = line_from(text, to - 1);
+        let line = &text[from..to - 1];
+        let bar = outside_comments(line).replace("\\|", "").contains('|');
+        if !bar && !(lines.is_empty() && line.trim().is_empty()) {
+            break;
+        }
+        if bar {
+            lines.insert(0, (from, line));
+        }
+        to = from;
+    }
+    let rule =
+        |l: &str| l.contains('-') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'));
+    if lines.len() < 2 || !rule(lines[1].1) {
+        return Err(format!(
+            "there's no table above the marker for column {name:?}"
+        ));
+    }
+    let said = |(a, b): (usize, usize)| unescaped(text[a..b].trim());
+    let names: Vec<String> = cells(lines[0].1, lines[0].0)
+        .into_iter()
+        .map(said)
+        .collect();
+    let Some(n) = names.iter().position(|h| *h == name) else {
+        return Err(match closest(&name, &names).first() {
+            Some(c) => format!("there's no column called {name:?}. Did you mean {c:?}?"),
+            None => format!("there's no column called {name:?}"),
+        });
+    };
+    let mut out = Vec::new();
+    for (from, line) in &lines[2..] {
+        let cs = cells(line, *from);
+        let Some(cell) = cs.get(n).copied() else {
+            continue;
+        };
+        if row
+            .as_ref()
+            .is_some_and(|r| cs.first().map(|c| said(*c)).as_ref() != Some(r))
+        {
+            continue;
+        }
+        let of_row = names
+            .iter()
+            .zip(&cs)
+            .enumerate()
+            .filter(|(i, _)| *i != n)
+            .map(|(_, (h, c))| {
+                let key = if !h.is_empty()
+                    && h.chars().all(|c| c.is_alphanumeric() || "-_".contains(c))
+                    && !h.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    Value::Keyword(h.clone())
+                } else {
+                    Value::Str(h.clone())
+                };
+                (key, Value::Str(said(*c)))
+            });
+        out.push((cell.0, cell.1, of_row.collect()));
+    }
+    match row {
+        Some(r) if out.is_empty() => Err(format!("there's no row called {r:?}")),
+        _ => Ok(out),
     }
 }
 
@@ -699,7 +1132,7 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
     let mut doc = Doc::default();
     let mut marked: Vec<Marked> = Vec::new();
     // An opening marker waiting for its close: where it starts, where its value starts, its parts.
-    let mut open: Option<(usize, usize, &str, &str)> = None;
+    let mut open: Option<(usize, usize, Head)> = None;
     let mut in_fence: Option<(char, usize)> = None;
     let mut i = 0;
     let mut line_start = true;
@@ -782,62 +1215,84 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                         }),
                     }
                 }
-                Comment::Open { id, rest } => {
-                    if let Some((_, _, was, _)) = open {
+                Comment::Open(inner) | Comment::LineStart(inner) => {
+                    let head = match Head::read(inner) {
+                        Ok(h) => h,
+                        Err(message) => {
+                            doc.problems.push(Problem {
+                                about: inner.chars().take(40).collect(),
+                                message: format!("a kept marker can't be read: {message}"),
+                            });
+                            i = end;
+                            continue;
+                        }
+                    };
+                    if let Some((_, _, was)) = open.take() {
                         doc.problems.push(Problem {
-                            about: was.to_string(),
-                            message: "this kept marker has no <!--[/kept]--> before the next one"
-                                .into(),
+                            about: was.id,
+                            message: format!("this kept marker has no {CLOSE} before the next one"),
                         });
                     }
-                    open = Some((start, end, id, rest));
-                }
-                Comment::Close => {
-                    if let Some((from, value_from, id, rest)) = open.take() {
-                        let value = unescaped(&text[value_from..start]);
+                    if inner.starts_with("kept/end") {
+                        let (from, edited) = line_start_value(text, start, head.check.as_deref());
+                        let value = match text[from..start].trim() {
+                            EMPTY => String::new(),
+                            v => unescaped(v),
+                        };
+                        let at = (from, end);
+                        let in_row = where_it_is(text, from, end).2;
                         add(
                             &mut doc,
                             &mut marked,
-                            id,
-                            rest,
+                            head,
                             value,
-                            (from, end),
-                            false,
-                            where_it_is(text, from, end).2,
+                            at,
+                            Kind::LineStart,
+                            (edited, in_row),
+                            &[],
                         );
+                    } else if head.setting("column").is_some() {
+                        match column(text, &head, start) {
+                            Ok(cells) => {
+                                for (a, b, row) in cells {
+                                    let value = unescaped(text[a..b].trim());
+                                    let kind = Kind::Cell(a, b);
+                                    add(
+                                        &mut doc,
+                                        &mut marked,
+                                        head.clone(),
+                                        value,
+                                        (start, end),
+                                        kind,
+                                        (false, true),
+                                        &row,
+                                    );
+                                }
+                            }
+                            Err(message) => doc.problems.push(Problem {
+                                about: head.id,
+                                message,
+                            }),
+                        }
+                    } else {
+                        open = Some((start, end, head));
                     }
                 }
-                Comment::LineStart { id, rest } => {
-                    if let Some((_, _, was, _)) = open.take() {
-                        doc.problems.push(Problem {
-                            about: was.to_string(),
-                            message: "this kept marker has no <!--[/kept]--> before the next one"
-                                .into(),
-                        });
+                Comment::Close => {
+                    if let Some((from, value_from, head)) = open.take() {
+                        let value = unescaped(text[value_from..start].trim_matches('\n'));
+                        let (first, _, in_row) = where_it_is(text, from, end);
+                        add(
+                            &mut doc,
+                            &mut marked,
+                            head,
+                            value,
+                            (from, end),
+                            Kind::Pair(value_from),
+                            (false, first || in_row),
+                            &[],
+                        );
                     }
-                    let (before, last) =
-                        rest.rsplit_once(char::is_whitespace).unwrap_or(("", rest));
-                    let checked = last.strip_prefix("check:").filter(|c| is_check(c));
-                    let rest = if checked.is_some() {
-                        before.trim()
-                    } else {
-                        rest
-                    };
-                    let (from, edited) = line_start_value(text, start, checked);
-                    let value = match text[from..start].trim() {
-                        EMPTY => String::new(),
-                        v => unescaped(v),
-                    };
-                    add(
-                        &mut doc,
-                        &mut marked,
-                        id,
-                        rest,
-                        value,
-                        (from, end),
-                        edited,
-                        where_it_is(text, from, end).2,
-                    );
                 }
                 Comment::Other => {}
             }
@@ -846,10 +1301,10 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
         }
         i += c.len_utf8();
     }
-    if let Some((_, _, id, _)) = open {
+    if let Some((_, _, head)) = open {
         doc.problems.push(Problem {
-            about: id.to_string(),
-            message: "this kept marker has no <!--[/kept]--> after it".into(),
+            about: head.id,
+            message: format!("this kept marker has no {CLOSE} after it"),
         });
     }
     doc.places = marked.iter().map(|m| m.place.clone()).collect();

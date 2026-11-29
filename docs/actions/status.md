@@ -70,8 +70,7 @@ Decided 29 Nov 2026:
 
 - **Values that start a line** have only a closing marker, with a check
   ([In files](./in-files.md)).
-- **A kept value is only text.** What an action may show beyond text is
-  #114, and isn't part of the spec yet.
+- **How a value is shown** is a template, in EDN ([Templates](./templates.md)).
 - **Documents' actions aren't limited to a workspace.**
 
 ## Open

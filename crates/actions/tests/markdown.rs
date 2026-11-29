@@ -10,11 +10,11 @@ use workspace_edn::read;
 
 const DOC: &str = r#"## Trip
 
-Dublin: <!--[kept geo/place {:q "Dublin"} 2026-11-25T09:00Z]-->53.3498, -6.2603<!--[/kept]-->
-Galway: <!--[kept geo/place {:q "Galway"}]-->not looked up yet<!--[/kept]-->
+Dublin: <!--[kept geo/place {:q "Dublin"} :at #inst "2026-11-25T09:00Z"]-->53.3498, -6.2603<!--[kept/end]-->
+Galway: <!--[kept geo/place {:q "Galway"}]-->not looked up yet<!--[kept/end]-->
 
 <!--action
-{:id :geo/place :on :open :fresh "P1D"
+{:id :geo/place :on :open :fresh {:days 1}
  :needs {:fetch ["nominatim.openstreetmap.org"]}
  :fn (fn [{:keys [q]} env ctx] {:keep q})}
 -->
@@ -52,8 +52,8 @@ fn writes_a_value_back_and_touches_nothing_else() {
     assert_eq!(
         out,
         DOC.replace(
-            r#"<!--[kept geo/place {:q "Galway"}]-->not looked up yet<!--[/kept]-->"#,
-            r#"<!--[kept geo/place {:q "Galway"} 2026-11-27T10:00:00Z]-->53.2707, -9.0568<!--[/kept]-->"#,
+            r#"<!--[kept geo/place {:q "Galway"}]-->not looked up yet<!--[kept/end]-->"#,
+            r#"<!--[kept geo/place {:q "Galway"} :at #inst "2026-11-27T10:00:00Z"]-->53.2707, -9.0568<!--[kept/end]-->"#,
         )
     );
 }
@@ -75,7 +75,7 @@ fn a_place_whose_inputs_changed_while_it_ran_is_left_alone() {
 #[test]
 fn markers_inside_code_are_text_about_actions_not_actions() {
     let doc = read_doc(
-        "Write `<!--[kept a/b]-->x<!--[/kept]-->` like this:\n\n```markdown\n<!--[kept a/b]-->x<!--[/kept]-->\n<!--action\n{:id :a/b :fn (fn [] {:keep 1})}\n-->\n```\n\nReal: <!--[kept a/b]-->y<!--[/kept]-->\n",
+        "Write `<!--[kept a/b]-->x<!--[kept/end]-->` like this:\n\n```markdown\n<!--[kept a/b]-->x<!--[kept/end]-->\n<!--action\n{:id :a/b :fn (fn [] {:keep 1})}\n-->\n```\n\nReal: <!--[kept a/b]-->y<!--[kept/end]-->\n",
     );
     assert_eq!(doc.actions.len(), 0);
     assert_eq!(doc.places.len(), 1);
@@ -84,7 +84,7 @@ fn markers_inside_code_are_text_about_actions_not_actions() {
 
 #[test]
 fn an_action_that_cant_be_read_is_a_problem_and_the_rest_still_reads() {
-    let doc = read_doc("<!--action\n{:id \"no\"}\n-->\n<!--action\n{:id :a/b :fn (fn [] {:keep 1})}\n-->\nA <!--[kept a/b {:x]-->1<!--[/kept]--> B <!--[kept a/b]-->2<!--[/kept]-->");
+    let doc = read_doc("<!--action\n{:id \"no\"}\n-->\n<!--action\n{:id :a/b :fn (fn [] {:keep 1})}\n-->\nA <!--[kept a/b {:x]-->1<!--[kept/end]--> B <!--[kept a/b]-->2<!--[kept/end]-->");
     assert_eq!(doc.actions.len(), 1);
     assert_eq!(doc.places.len(), 1);
     assert_eq!(doc.problems.len(), 2);
@@ -124,13 +124,13 @@ fn kept_text_is_what_a_person_would_write() {
     assert_eq!(t("{:a 1}"), "{:a 1}");
     assert_eq!(
         marker("a/b", "", None, "x"),
-        "<!--[kept a/b]-->x<!--[/kept]-->"
+        "<!--[kept a/b]-->x<!--[kept/end]-->"
     );
 }
 
 #[test]
 fn a_value_with_entities_reads_back_as_itself() {
-    let doc = read_doc("<!--[kept a/b]-->a &lt; b &amp; c<!--[/kept]-->");
+    let doc = read_doc("<!--[kept a/b]-->a &lt; b &amp; c<!--[kept/end]-->");
     assert_eq!(doc.places[0].value, Value::Str("a < b & c".into()));
 }
 
@@ -148,7 +148,7 @@ fn keep(key: &str, v: &str) -> Update {
 
 /// The document `text`, where `@` is a place that has never run, after a run keeps `v`.
 fn after(text: &str, v: &str) -> String {
-    let pair = "<!--[kept trip/people]--><!--[/kept]-->";
+    let pair = "<!--[kept trip/people]--><!--[kept/end]-->";
     let (out, skipped) = apply(&text.replace('@', pair), &[keep("m:0", v)]);
     assert!(skipped.is_empty(), "{text}");
     out
@@ -216,14 +216,14 @@ fn a_line_start_value_reads_back_and_is_replaced() {
 
 #[test]
 fn inputs_stay_with_a_line_start_value() {
-    let text = "- <!--[kept trip/people {:trip \"Dublin\"}]-->0<!--[/kept]--> p\n";
+    let text = "- <!--[kept trip/people {:trip \"Dublin\"}]-->0<!--[kept/end]--> p\n";
     let mut u = keep("m:0", "42");
     u.inputs = read(r#"{:trip "Dublin"}"#).unwrap();
     let (out, skipped) = apply(text, &[u]);
     assert!(skipped.is_empty());
     assert!(
         out.starts_with(
-            "- 42<!--[/kept trip/people {:trip \"Dublin\"} 2026-11-29T09:00:00Z check:"
+            "- 42<!--[kept/end trip/people {:trip \"Dublin\"} :at #inst \"2026-11-29T09:00:00Z\" :check "
         ),
         "{out}"
     );
@@ -288,15 +288,15 @@ fn a_value_of_several_lines_is_found_and_replaced_whole() {
 #[test]
 fn an_empty_line_start_value_is_a_dash() {
     let text = after("- @ p\n", "");
-    assert!(text.starts_with("- \u{2014}<!--[/kept "), "{text}");
+    assert!(text.starts_with("- \u{2014}<!--[kept/end "), "{text}");
     assert_eq!(read_doc(&text).places[0].value, Value::Str(String::new()));
     // As a person writes one that hasn't run.
     let (out, _) = apply(
-        "- \u{2014}<!--[/kept trip/people]--> p\n",
+        "- \u{2014}<!--[kept/end trip/people]--> p\n",
         &[keep("m:0", "42")],
     );
     assert_eq!(out, format!("- {} p\n", single("42")));
-    let words = "- my words<!--[/kept trip/people]--> p\n";
+    let words = "- my words<!--[kept/end trip/people]--> p\n";
     assert_eq!(
         apply(words, &[keep("m:0", "42")]).1,
         ["m:0"],
@@ -306,7 +306,8 @@ fn an_empty_line_start_value_is_a_dash() {
 
 #[test]
 fn two_values_on_a_line() {
-    let text = "- 42<!--[/kept trip/people]--> in <!--[kept trip/people]-->7<!--[/kept]--> rooms\n";
+    let text =
+        "- 42<!--[kept/end trip/people]--> in <!--[kept trip/people]-->7<!--[kept/end]--> rooms\n";
     let doc = read_doc(text);
     assert!(doc.problems.is_empty());
     assert_eq!(doc.places.len(), 2);
@@ -339,7 +340,7 @@ fn a_value_is_only_text() {
     ] {
         let out = after("@ z\n", v);
         assert!(
-            out.starts_with(&format!("{start}<!--[/kept ")),
+            out.starts_with(&format!("{start}<!--[kept/end ")),
             "{v:?}: {out}"
         );
         assert_eq!(read_doc(&out).places[0].value, Value::Str(v.into()));
@@ -380,7 +381,7 @@ fn a_value_cant_hide_its_marker() {
 #[test]
 fn a_backtick_on_its_own_hides_nothing_after_its_paragraph() {
     let doc =
-        read_doc("A stray ` here.\n\nDublin: <!--[kept a/b]-->y<!--[/kept]-->\n\nAnother `.\n");
+        read_doc("A stray ` here.\n\nDublin: <!--[kept a/b]-->y<!--[kept/end]-->\n\nAnother `.\n");
     assert_eq!(doc.places.len(), 1);
 }
 
@@ -402,7 +403,7 @@ fn a_stopped_value_is_reconnected() {
 
 #[test]
 fn a_bar_in_inputs_never_ends_a_cell() {
-    let text = "| x <!--[kept trip/people {:a \"b|c\"}]-->0<!--[/kept]--> |\n";
+    let text = "| x <!--[kept trip/people {:a \"b|c\"}]-->0<!--[kept/end]--> |\n";
     let mut u = keep("m:0", "42");
     u.inputs = read(r#"{:a "b|c"}"#).unwrap();
     let (out, skipped) = apply(text, &[u]);
@@ -418,8 +419,8 @@ fn a_bar_in_inputs_never_ends_a_cell() {
 
 #[test]
 fn a_place_in_a_table_row_says_so() {
-    let text =
-        "a @\n\nx | y\n-|-\n@ | 2\n\n- b \\| @\n".replace('@', "<!--[kept a/b]--><!--[/kept]-->");
-    let rows: Vec<bool> = read_doc(&text).places.iter().map(|p| p.in_row).collect();
+    let text = "a @\n\nx | y\n-|-\n@ | 2\n\n- b \\| @\n"
+        .replace('@', "<!--[kept a/b]--><!--[kept/end]-->");
+    let rows: Vec<bool> = read_doc(&text).places.iter().map(|p| p.apart).collect();
     assert_eq!(rows, [false, true, false]);
 }

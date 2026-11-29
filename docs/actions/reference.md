@@ -9,7 +9,7 @@ differs. Decided 25 Nov 2026 unless marked **proposed**.
 | Name | What it holds |
 | --- | --- |
 | `action` | An action's definition, in EDN |
-| `kept` | A kept value: the action that made it, its inputs, and when it ran. At the start of a line, also a `check:` of its words |
+| `kept` | A kept value: the action that made it, its inputs, and when it ran. At the start of a line, also a `:check` of its words |
 
 ## An action's keys
 
@@ -17,7 +17,8 @@ differs. Decided 25 Nov 2026 unless marked **proposed**.
 | --- | --- | --- |
 | `:id` | Its name: a keyword, unique where it's defined | `:geo/place` |
 | `:on` | When it runs (see [Triggers](#triggers)) | `:open` |
-| `:fresh` | How long a kept value is good for: an ISO 8601 duration | `"P1D"` |
+| `:fresh` | How long a kept value is good for, in `:seconds`, `:minutes`, `:hours`, `:days`, `:weeks`, `:months` or `:years` | `{:minutes 2}` |
+| `:as` | How its values are shown ([Templates](./templates.md)) | `[:strong value]` |
 | `:needs` | What it may ask for (see [Requests](#requests)) | `{:fetch ["nominatim.openstreetmap.org"]}` |
 | `:fn` | The function: `(fn [request env ctx] …)` | |
 
@@ -174,7 +175,7 @@ the action, its inputs and when it ran.
 
 A small, pure part of Clojure over EDN values, with Clojure's names:
 
-- Forms: `let`, `if`, `when`, `do`, `and`, `or`, `fn`.
+- Forms: `let`, `if`, `when`, `do`, `and`, `or`, `fn`, `for`.
 - Functions: `=`, `not=`, `<`, `>`, `<=`, `>=`, `+`, `-`, `*`, `/`, `not`, `nil?`, `empty?`, `string?`, `number?`, `map?`, `vector?`, `count`, `first`, `second`, `last`, `rest`, `nth`, `get`, `get-in`, `assoc`, `contains?`, `keys`, `vals`, `vector`, `hash-map`, `concat`, `range`, `str`, `map`, `filter`, `reduce`, `sum`, `min`, `max`, `round`, `parse-number`.
 - A keyword looks itself up in a map: `(:lat r)`.
 
@@ -184,7 +185,7 @@ There's no mutation and nothing that outlives a run.
 
 | Format | `action` | `kept` |
 | --- | --- | --- |
-| Markdown | `<!--action … -->` | `<!--[kept geo/place {:q "Dublin"} 2026-11-25T09:00Z]-->53.3498, -6.2603<!--[/kept]-->`, or a closing marker alone for a value that starts its line ([In files](./in-files.md)) |
+| Markdown | `<!--action … -->` | `<!--[kept geo/place {:q "Dublin"} :at #inst "2026-11-25T09:00:00Z"]-->53.3498, -6.2603<!--[kept/end]-->`, or a closing marker alone for a value that starts its line ([In files](./in-files.md)) |
 | TextPack | The same, in its text file | The same |
 | TextBundle | The same, in its text file | The same |
 | JSON Canvas | `"x-actions"` at the top, by id; a text node names its action with `"x-action"` | The node's own `text`, plus `"x-kept"` on the node |

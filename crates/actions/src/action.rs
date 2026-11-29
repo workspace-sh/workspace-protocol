@@ -215,8 +215,10 @@ pub struct Action {
     pub id: String,
     /// `:on`, read: a document trigger or a clock. `crate::window::due` says when a clock is due.
     pub on: Trigger,
-    /// `:fresh`, an ISO 8601 duration: how long a kept value is good for.
+    /// `:fresh`, how long a kept value is good for, as an ISO 8601 duration.
     pub fresh: Option<String>,
+    /// `:as`, how its values are shown: a template, or a map of named ones.
+    pub look: Option<Value>,
     pub needs: Needs,
     params: Vec<Value>,
     body: Vec<Value>,
@@ -253,8 +255,8 @@ pub fn parse_action(text: &str) -> Result<Action, Error> {
     };
     let fresh = match get("fresh") {
         None => None,
-        Some(Value::Str(s)) if s.starts_with('P') && s.len() > 1 => Some(s.clone()),
-        Some(_) => return Err(fail(":fresh is an ISO 8601 duration, like \"P1D\"".into())),
+        Some(Value::Map(m)) => Some(duration(m).map_err(fail)?),
+        Some(_) => return Err(fail(":fresh is a map, like {:minutes 2}".into())),
     };
     let needs = Needs::from_value(get("needs")).map_err(fail)?;
     let (params, body) = match get("fn") {
@@ -280,11 +282,104 @@ pub fn parse_action(text: &str) -> Result<Action, Error> {
         id,
         on,
         fresh,
+        look: get("as").cloned(),
         needs,
         params,
         body,
     })
 }
+
+/// `{:days 1 :hours 12}` as an ISO 8601 duration.
+fn duration(m: &[(Value, Value)]) -> Result<String, String> {
+    const UNITS: [(&str, char); 7] = [
+        ("years", 'Y'),
+        ("months", 'M'),
+        ("weeks", 'W'),
+        ("days", 'D'),
+        ("hours", 'H'),
+        ("minutes", 'M'),
+        ("seconds", 'S'),
+    ];
+    let mut out = String::from("P");
+    let known = |k: &Value| matches!(k, Value::Keyword(k) if UNITS.iter().any(|u| u.0 == k));
+    if m.is_empty() || !m.iter().all(|(k, _)| known(k)) {
+        return Err(
+            ":fresh counts :seconds, :minutes, :hours, :days, :weeks, :months or :years".into(),
+        );
+    }
+    for (i, (name, letter)) in UNITS.iter().enumerate() {
+        if i == 4 {
+            out.push('T');
+        }
+        match m
+            .iter()
+            .find(|(k, _)| matches!(k, Value::Keyword(k) if k == name))
+        {
+            None => {}
+            Some((_, Value::Int(n))) if (0..=1_000_000).contains(n) => {
+                out.push_str(&format!("{n}{letter}"))
+            }
+            Some(_) => return Err(format!(":{name} is a whole number")),
+        }
+    }
+    Ok(out.trim_end_matches('T').to_string())
+}
+
+/// A template evaluated: `form` with `names` in scope, and nothing to ask
+/// with. A template has no request, no `env` and a fixed amount of work.
+pub fn evaluate(form: &Value, names: &[(String, Value)]) -> Result<Value, String> {
+    let action = Action {
+        id: "template".into(),
+        on: Trigger::None,
+        fresh: None,
+        look: None,
+        needs: Needs::default(),
+        params: vec![],
+        body: vec![],
+    };
+    let input = Input {
+        request: Value::Nil,
+        ctx: Value::Nil,
+        granted: Needs::default(),
+        answers: vec![],
+    };
+    let mut checks = 0u32;
+    let mut interrupt = || {
+        checks += 1;
+        checks > TEMPLATE_CHECKS
+    };
+    let mut m = Machine {
+        action: &action,
+        input: &input,
+        limits: Limits {
+            max_bytes: Some(TEMPLATE_BYTES),
+            ..Limits::default()
+        },
+        interrupt: &mut interrupt,
+        steps: 0,
+        stack_base: stack_here(),
+        asked: vec![],
+    };
+    let mut scope = Scope::default();
+    for (n, v) in names {
+        scope = scope.with(n.clone(), Val::Data(v.clone()));
+    }
+    let out = m.eval(form, &scope).and_then(|v| m.data(v));
+    out.map_err(|e| match e {
+        Stop::Needs(_) => NO_ASKING.into(),
+        Stop::Failed(reason, ..) if reason == "refused" => NO_ASKING.into(),
+        Stop::Failed(_, message, near) => match near.first() {
+            Some(n) => format!("{message}. Did you mean {n}?"),
+            None => message,
+        },
+    })
+}
+
+const NO_ASKING: &str = "a template can't ask for anything; the action does that";
+
+/// How much work and memory a template may use.
+const TEMPLATE_CHECKS: u32 = 4096;
+const TEMPLATE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// How a request the app performed came out.
 #[derive(Debug, Clone, PartialEq)]
@@ -632,7 +727,7 @@ struct Machine<'a> {
     asked: Vec<(Value, Value)>,
 }
 
-const SPECIAL: &[&str] = &["let", "if", "when", "do", "and", "or", "fn"];
+const SPECIAL: &[&str] = &["let", "if", "when", "do", "and", "or", "fn", "for"];
 
 const ENV_VERBS: &[&str] = &["fetch", "read", "now", "format", "locate", "ask"];
 
@@ -902,6 +997,26 @@ impl<'a> Machine<'a> {
                     body: args[1..].to_vec(),
                     scope: scope.clone(),
                 })))
+            }
+            "for" => {
+                let Some(Value::Vector(b)) = args.first() else {
+                    return fail("for takes [name list] and a body");
+                };
+                let [pattern, xs] = b.as_slice() else {
+                    return fail("for takes one [name list]");
+                };
+                check_pattern(pattern).or_else(fail)?;
+                let xs = self.eval(xs, scope)?;
+                let xs = self.items(self.data(xs)?)?;
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    self.step()?;
+                    let inner = self.bind(pattern, Val::Data(x), scope.clone())?;
+                    let v = self.eval_body(&args[1..], &inner)?;
+                    out.push(self.data(v)?);
+                }
+                self.charge(out.len())?;
+                self.made(Value::List(out))
             }
             _ => unreachable!(),
         }
@@ -1606,7 +1721,7 @@ fn arithmetic(op: &str, args: &[Value]) -> R<Value> {
 }
 
 /// The names closest to `name`, for a "did you mean": at most two edits away, nearest first, up to three.
-fn closest(name: &str, known: &[String]) -> Vec<String> {
+pub(crate) fn closest(name: &str, known: &[String]) -> Vec<String> {
     let mut scored: Vec<(usize, &String)> = known
         .iter()
         .filter(|k| k.as_str() != name)

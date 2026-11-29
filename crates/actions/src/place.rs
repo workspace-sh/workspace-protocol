@@ -26,8 +26,9 @@ pub struct Place {
     /// Text was typed where the value was, so it's never run or replaced
     /// until a person reconnects it. Only Markdown's line-start values can be.
     pub edited: bool,
-    /// It's in a row of a Markdown table, which a view may draw apart from its text.
-    pub in_row: bool,
+    /// Its marker isn't in a line of text: it's in a Markdown table's row, or
+    /// on a line of its own.
+    pub apart: bool,
 }
 
 /// An action as a document holds it.

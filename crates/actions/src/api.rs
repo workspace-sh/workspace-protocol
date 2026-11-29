@@ -163,7 +163,7 @@ fn doc_json(doc: &Doc) -> J {
         "actions": doc.actions.iter().map(|a| json!({ "id": a.id, "edn": a.edn })).collect::<Vec<_>>(),
         "places": doc.places.iter().map(|p| json!({
             "key": p.key, "action": p.action, "inputs": print(&p.inputs), "at": p.at,
-            "value": to_json(&p.value), "edited": p.edited, "inRow": p.in_row,
+            "value": to_json(&p.value), "edited": p.edited, "apart": p.apart,
         })).collect::<Vec<_>>(),
         "problems": problems_json(&doc.problems),
     })
@@ -263,8 +263,9 @@ fn apply_op(input: &J) -> Result<J, String> {
     }
     match text(input, "format")? {
         "markdown" => {
-            let (text, skipped) = markdown::apply(text(input, "text")?, &updates);
-            Ok(json!({ "text": text, "skipped": skipped }))
+            let (text, skipped, problems) =
+                markdown::apply_reporting(text(input, "text")?, &updates);
+            Ok(json!({ "text": text, "skipped": skipped, "problems": problems_json(&problems) }))
         }
         "canvas" => {
             let (text, skipped) = canvas::apply(text(input, "text")?, &updates);

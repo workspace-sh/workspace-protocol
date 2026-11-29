@@ -10,18 +10,22 @@ read. Every reader sees the result; only Workspace sees the action.
 ## Markdown, TextBundle and TextPack
 
 ```markdown
-Dublin: <!--[kept geo/place {:q "Dublin"} 2026-11-25T09:00Z]-->53.3498, -6.2603<!--[/kept]-->
-Galway: <!--[kept geo/place {:q "Galway"} 2026-11-25T09:00Z]-->53.2707, -9.0568<!--[/kept]-->
+Dublin: <!--[kept geo/place {:q "Dublin"} :at #inst "2026-11-25T09:00:00Z"]-->53.3498, -6.2603<!--[kept/end]-->
+Galway: <!--[kept geo/place {:q "Galway"} :at #inst "2026-11-25T09:00:00Z"]-->53.2707, -9.0568<!--[kept/end]-->
 
 <!--action
-{:id :geo/place :on :open :fresh "P1D"
+{:id :geo/place :on :open :fresh {:days 1}
  :needs {:fetch ["nominatim.openstreetmap.org"]}
  :fn (fn [{:keys [q]} env ctx] …)}
 -->
 ```
 
+- **A marker is EDN.** Take `<!--` and `-->` off and what's left is a
+  vector: `kept`, the action's id, its inputs if it has any, then settings.
+  `:as`, `:column` and `:row` are [Templates](./templates.md). `:at` and
+  `:check` are the engine's own.
 - **The kept value is wrapped,** between `<!--[kept …]-->` and
-  `<!--[/kept]-->`, so an action replaces exactly that text and nothing
+  `<!--[kept/end]-->`, so an action replaces exactly that text and nothing
   else.
 - **The opening marker carries the action, its inputs and when it
   ran.** One action defined once serves every place that uses it, each
@@ -32,7 +36,7 @@ Galway: <!--[kept geo/place {:q "Galway"} 2026-11-25T09:00Z]-->53.2707, -9.0568<
   and a symbol containing `-->` is refused. The EDN can then never end
   the comment.
 - **A marker without a time** is a place that hasn't run yet, as a
-  person writes one: `<!--[kept geo/place {:q "Cork"}]-->…<!--[/kept]-->`.
+  person writes one: `<!--[kept geo/place {:q "Cork"}]-->…<!--[kept/end]-->`.
 - **In a table row,** a `|` in a marker's inputs is written `\u007c`.
 - **Code is never read.** A marker or an action inside a fenced block or
   an inline code span is text about actions, so a document can explain
@@ -45,10 +49,10 @@ Galway: <!--[kept geo/place {:q "Galway"} 2026-11-25T09:00Z]-->53.2707, -9.0568<
   `>`, a tick box, a heading's `#` or a row's `|`):
 
   ```markdown
-  - 42<!--[/kept trip/people 2026-11-29T09:00:00Z check:kvtqmx]--> **people** came
+  - 42<!--[kept/end trip/people :at #inst "2026-11-29T09:00:00Z" :check kvtqmx]--> **people** came
   ```
 
-- **`check:`** is six letters made from a line-start value's words. Text
+- **`:check`** is six letters made from a line-start value's words. Text
   typed in front of the value would otherwise be taken as part of it and
   replaced. When the words no longer match, the value isn't run or replaced
   until a person reconnects it (`reconnect`, which counts the line's text
@@ -56,13 +60,13 @@ Galway: <!--[kept geo/place {:q "Galway"} 2026-11-25T09:00Z]-->53.2707, -9.0568<
   edit. It catches accidents and isn't a security check. A value between
   two markers needs none: what's between them is the action's.
 - **An empty line-start value** is written `—`, which is also how a person
-  writes one that hasn't run: `- —<!--[/kept trip/people]--> came`.
+  writes one that hasn't run: `- —<!--[kept/end trip/people]--> came`.
 - **A pair at the start of a line** (another editor may wrap one there) is
   still read, and is written as a line-start value by its next run.
-- **A kept value is text:** a string as itself, a list of numbers or
-  strings joined by `, `. Markdown's punctuation is escaped where it would
-  mean something. A line break is a hard break, and a space in a heading or
-  a table row.
+- **A kept value is text,** unless it has a [template](./templates.md):
+  a string as itself, a list of numbers or strings joined by `, `.
+  Markdown's punctuation is escaped where it would mean something. A line
+  break is a hard break, and a space in a heading or a table row.
 - TextBundle and TextPack keep both in their text file, exactly as
   Markdown does, so the three stay one format for actions.
 
@@ -70,7 +74,7 @@ Galway: <!--[kept geo/place {:q "Galway"} 2026-11-25T09:00Z]-->53.2707, -9.0568<
 
 ```json
 "fields": [{ "name": "cover", "type": "string", "x-action": "books/cover" }],
-"x-actions": { "books/cover": "{:id :books/cover :on [:edit \"isbn\"] :fresh \"P30D\" …}" }
+"x-actions": { "books/cover": "{:id :books/cover :on [:edit \"isbn\"] :fresh {:days 30} …}" }
 ```
 
 A row keeps the value as an ordinary cell, and what made it beside it:

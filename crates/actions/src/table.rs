@@ -192,7 +192,7 @@ fn scan(schema_text: &str, rows: &str) -> (Doc, Vec<Cell>) {
                     value: row.get(field).map_or(Value::Nil, from_json),
                     inputs,
                     edited: false,
-                    in_row: false,
+                    apart: false,
                 },
                 start,
                 field: field.clone(),
