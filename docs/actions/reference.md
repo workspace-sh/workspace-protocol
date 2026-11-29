@@ -9,7 +9,7 @@ differs. Decided 25 Nov 2026 unless marked **proposed**.
 | Name | What it holds |
 | --- | --- |
 | `action` | An action's definition, in EDN |
-| `kept` | A kept value: the action that made it, its inputs, and when it ran |
+| `kept` | A kept value: the action that made it, its inputs, and when it ran. At the start of a line, also a `check:` of its words |
 
 ## An action's keys
 
@@ -35,7 +35,7 @@ rest.
 | `:trigger` | What ran it: `:open`, `:tap`, `:clock`, `[:edit "isbn"]` or `[:change "budget.table"]` |
 | `:action` | The action's id, as a keyword |
 | `:place` | Which kept value this run is for: `"m:0"` (a document's first marker), `"n:<node id>"`, `"r:<row id>:<field>"` |
-| `:last`, `:last-at` | The value kept now and when it was kept, if it has run before |
+| `:last`, `:last-at` | The value kept now, as text in Markdown, and when it was kept, if it has run before |
 | `:slot` | The moment a clock run is for |
 | `:locale` and others | Whatever the app supplied |
 
@@ -100,7 +100,7 @@ device grants it.
 | `(env/read path)` | Read another file in the workspace, by relative path | The path, in `:read` |
 | `(env/write path content)` | Make or change a file, as an ordinary undoable edit | The path, in `:write`: **proposed** |
 | `(env/now)` | The time | Nothing |
-| `(env/format kind value)` | Format a value: a currency, a date | Nothing |
+| `(env/format kind value)` | Format a value: `:currency`, `:number` or `:date` | Nothing |
 | `(env/locate)` | Where this device is | `:locate true` |
 | `(env/ask question choices)` | Ask the person to confirm or choose | `:ask true` |
 | `(env/conn name)` | Use a named connection; the app adds the credential | The connection, in `:conn`: **later** |
@@ -184,7 +184,7 @@ There's no mutation and nothing that outlives a run.
 
 | Format | `action` | `kept` |
 | --- | --- | --- |
-| Markdown | `<!--action … -->` | `<!--[kept geo/place {:q "Dublin"} 2026-11-25T09:00Z]-->53.3498, -6.2603<!--[/kept]-->` |
+| Markdown | `<!--action … -->` | `<!--[kept geo/place {:q "Dublin"} 2026-11-25T09:00Z]-->53.3498, -6.2603<!--[/kept]-->`, or a closing marker alone for a value that starts its line ([In files](./in-files.md)) |
 | TextPack | The same, in its text file | The same |
 | TextBundle | The same, in its text file | The same |
 | JSON Canvas | `"x-actions"` at the top, by id; a text node names its action with `"x-action"` | The node's own `text`, plus `"x-kept"` on the node |
