@@ -9,6 +9,19 @@
 //! -->
 //! ```
 //!
+//! A value that starts its line has only the closing marker, which then names
+//! the action. A comment first on a line would make the line HTML, so its
+//! formatting, or the list or table it belongs to, would be lost:
+//!
+//! ```markdown
+//! - 42<!--[/kept trip/people 2026-11-29T09:00Z check:kvtqmx]--> **people** came
+//! ```
+//!
+//! With no opening marker, the value is everything from the start of the
+//! line's text. `check:` is made from the value as it was written: when the
+//! text there no longer matches it, someone has typed in it or before it, and
+//! it's left alone.
+//!
 //! A marker may leave out its time: that's a place an action hasn't run for
 //! yet, as a person writes one. Markers and actions inside code (a fenced
 //! block, or an inline span) are text about actions, not actions, and are
@@ -37,8 +50,8 @@ pub fn read_doc(text: &str) -> Doc {
 }
 
 /// `text` with each update's value written into its place. A place that has
-/// changed since the run began (another action, other inputs, or gone) is
-/// left as it is, and its key returned.
+/// changed since the run began (another action, other inputs, gone, or text
+/// typed where a line-start value was) is left as it is, and its key returned.
 pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
     let (_, marked) = scan(text);
     let mut skipped = Vec::new();
@@ -47,18 +60,20 @@ pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
         let found = marked
             .iter()
             .find(|m| m.place.key == u.key)
-            .filter(|m| m.place.action == u.action && print(&m.place.inputs) == print(&u.inputs));
+            .filter(|m| m.place.action == u.action && print(&m.place.inputs) == print(&u.inputs))
+            .filter(|m| !m.place.edited);
         match found {
-            Some(m) => edits.push((
-                m.start,
-                m.end,
-                marker(
-                    &m.place.action,
-                    &m.inputs_src,
-                    Some(&u.at),
-                    &kept_text(&u.keep),
-                ),
-            )),
+            Some(m) => {
+                let (first, one_line) = where_it_is(text, m.start, m.end);
+                let value = escaped(&plain_text(&u.keep), first, one_line);
+                let (id, inputs) = (&m.place.action, &m.inputs_src);
+                let with = if first {
+                    line_start_marker(id, inputs, Some(&u.at), &value)
+                } else {
+                    marker(id, inputs, Some(&u.at), &value)
+                };
+                edits.push((m.start, m.end, with));
+            }
             None => skipped.push(u.key.clone()),
         }
     }
@@ -82,6 +97,266 @@ pub fn marker(action: &str, inputs: &str, at: Option<&str>, value: &str) -> Stri
     format!("{open}]-->{value}{CLOSE}")
 }
 
+/// A value that starts its line, as it's written: the closing marker names
+/// the action, and checks the value. An empty value is a dash, since a comment
+/// can't come first on a line.
+pub fn line_start_marker(action: &str, inputs: &str, at: Option<&str>, value: &str) -> String {
+    let value = if value.is_empty() { EMPTY } else { value };
+    let mut close = format!("<!--[/kept {action}");
+    for part in [Some(inputs), at].into_iter().flatten() {
+        if !part.is_empty() {
+            close.push(' ');
+            close.push_str(part);
+        }
+    }
+    format!("{value}{close} check:{}]-->", check(value))
+}
+
+/// What an empty value at the start of a line is written as.
+const EMPTY: &str = "\u{2014}";
+
+/// Six letters from a value as it's written in Markdown. It reads the words
+/// and not how they're formatted or wrapped, so an editor that writes `_x_`
+/// for `*x*`, or moves a line break, doesn't look like an edit. It catches
+/// accidents; it isn't a security check.
+pub fn check(written: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in words_of(written).bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // FNV's low bits are its weakest, and the letters are taken from them.
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    (0..6)
+        .map(|_| {
+            let c = char::from(b'a' + (h % 26) as u8);
+            h /= 26;
+            c
+        })
+        .collect()
+}
+
+fn is_check(s: &str) -> bool {
+    s.len() == 6 && s.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// A value's words, from its Markdown: escapes undone, formatting and what
+/// begins each further line (a quote's `>`, an indent) dropped, and runs of
+/// white space made one space.
+fn words_of(written: &str) -> String {
+    let mut src = String::new();
+    for (n, line) in written.lines().enumerate() {
+        if n > 0 {
+            src.push('\n');
+        }
+        let from = if n == 0 { 0 } else { quote_start(line) };
+        src.push_str(&line[from..]);
+    }
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match (c, chars.get(i + 1)) {
+            ('\\', Some('\n')) | ('\\', None) => {}
+            ('\\', Some(n)) if n.is_ascii_punctuation() => {
+                out.push(*n);
+                i += 1;
+            }
+            ('*' | '_' | '~' | '`', _) if !inside_word(&chars, i) => {}
+            _ => out.push(c),
+        }
+        i += 1;
+    }
+    let out = out.replace("&lt;", "<").replace("&amp;", "&");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn inside_word(chars: &[char], i: usize) -> bool {
+    i > 0 && chars[i - 1].is_alphanumeric() && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
+}
+
+/// Where a line's text starts, after any spaces and quote marks.
+fn quote_start(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t', '>']).len()
+}
+
+/// Where a line's text starts: after its indent and whatever makes it a
+/// quote, a list item, a task, a heading or a table row.
+fn text_start(line: &str) -> usize {
+    let mut i = 0;
+    loop {
+        i += quote_start(&line[i..]);
+        let rest = &line[i..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let mark = match rest.chars().next() {
+            Some('-' | '+' | '*') => 1,
+            Some('#') => match rest.bytes().take_while(|b| *b == b'#').count() {
+                n @ 1..=6 => n,
+                _ => return i,
+            },
+            Some('|') if i == quote_start(line) => return i + 1 + quote_free_space(&rest[1..]),
+            _ if (1..=9).contains(&digits)
+                && matches!(rest.as_bytes().get(digits), Some(b'.' | b')')) =>
+            {
+                digits + 1
+            }
+            _ => return i,
+        };
+        let after = &rest[mark..];
+        if !after.starts_with([' ', '\t']) {
+            return i;
+        }
+        i += mark + quote_free_space(after);
+        if rest.starts_with('#') {
+            return i;
+        }
+        for task in ["[ ] ", "[x] ", "[X] "] {
+            if line[i..].starts_with(task) {
+                return i + task.len();
+            }
+        }
+    }
+}
+
+fn quote_free_space(s: &str) -> usize {
+    s.len() - s.trim_start_matches([' ', '\t']).len()
+}
+
+fn line_from(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |n| n + 1)
+}
+
+/// Whether a value at `start` is where its line's text starts, and whether it
+/// must stay on one line (a heading or a table row has no line breaks).
+fn where_it_is(text: &str, start: usize, end: usize) -> (bool, bool) {
+    let from = line_from(text, start);
+    let to = text[end..].find('\n').map_or(text.len(), |n| end + n);
+    // The row's own bars: not the value's, and not an escaped one.
+    let around = format!("{}{}", &text[from..start], &text[end..to]);
+    let cell = outside_comments(&around).replace("\\|", "").contains('|');
+    let line = &text[from..text[start..].find('\n').map_or(text.len(), |n| start + n)];
+    let heading = line[quote_start(line)..].starts_with('#');
+    (text_start(line) >= start - from, heading || cell)
+}
+
+fn outside_comments(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(i) = rest.find("<!--") {
+        out.push_str(&rest[..i]);
+        rest = match rest[i..].find("-->") {
+            Some(j) => &rest[i + j + 3..],
+            None => "",
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where a value with no opening marker starts, and whether it was edited.
+/// Its line's text start, or an earlier line's in the same paragraph, when
+/// that's the text the check was made from.
+fn line_start_value(text: &str, close: usize, checked: Option<&str>) -> (usize, bool) {
+    let mut from = line_from(text, close);
+    let here = from + text_start(&text[from..close]);
+    let Some(checked) = checked else {
+        // Never run: only a place written as empty can be filled.
+        return (here, text[here..close].trim() != EMPTY);
+    };
+    let mut start = here;
+    for _ in 0..MAX_LINES {
+        if check(&text[start..close]) == checked {
+            return (start, false);
+        }
+        if from == 0 {
+            break;
+        }
+        let to = from - 1;
+        from = line_from(text, to);
+        let line = &text[from..to];
+        if line[quote_start(line)..].trim().is_empty() || fence(line).is_some() {
+            break;
+        }
+        start = from + text_start(line);
+    }
+    (here, true)
+}
+
+/// How many lines a line-start value is looked for over.
+const MAX_LINES: usize = 64;
+
+/// `s` as Markdown that reads as `s`: punctuation escaped where it would mean
+/// something, and each line break a hard break, so a value is always one
+/// paragraph's text. `first`: it starts its line. `one_line`: breaks are spaces.
+fn escaped(s: &str, first: bool, one_line: bool) -> String {
+    let s = s
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}', '\u{2029}', '\u{b}', '\u{c}'], "\n")
+        .replace('\0', "");
+    let lines: Vec<&str> = s.trim().split('\n').map(str::trim).collect();
+    let mut out = String::new();
+    for (n, line) in lines.iter().enumerate() {
+        if n > 0 {
+            out.push_str(if one_line { " " } else { "\\\n" });
+        }
+        let starts = first && n == 0 || n > 0 && !one_line;
+        let chars: Vec<char> = line.chars().collect();
+        let digits = chars.iter().take_while(|c| c.is_ascii_digit()).count();
+        for (i, &c) in chars.iter().enumerate() {
+            let next = chars.get(i + 1).copied();
+            let ends = next.is_none_or(char::is_whitespace);
+            let block = starts
+                && match c {
+                    '>' | '=' | '#' if i == 0 => true,
+                    '-' if i == 0 => ends || matches!(next, Some('-' | ':' | '|')),
+                    '+' if i == 0 => ends,
+                    '.' | ')' => i == digits && (1..=9).contains(&digits) && ends,
+                    _ => false,
+                };
+            let means = match c {
+                '`' | '*' | '[' | ']' | '~' => true,
+                '_' => !inside_word(&chars, i),
+                '\\' => next.is_none_or(|n| n.is_ascii_punctuation()),
+                '=' => next == Some('=') || i > 0 && chars[i - 1] == '=',
+                '|' => one_line || starts && i == 0,
+                _ => false,
+            };
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                _ => {
+                    if block || means {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A value's text from its Markdown: what `escaped` was given.
+fn unescaped(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match (chars[i], chars.get(i + 1)) {
+            ('\\', Some('\n')) => {}
+            ('\\', Some(n)) if n.is_ascii_punctuation() => {
+                out.push(*n);
+                i += 1;
+            }
+            (c, _) => out.push(c),
+        }
+        i += 1;
+    }
+    unentity(&out)
+}
+
 /// An action as the block that holds it, with what could end the comment
 /// escaped. Refused when the EDN has `-->`, `<!--` or `--!>` outside a
 /// string, where it can't be escaped.
@@ -89,10 +364,10 @@ pub fn action_block(edn: &str) -> Result<String, String> {
     Ok(format!("<!--action\n{}\n-->", escape_comment(edn.trim())?))
 }
 
-/// A kept value as Markdown text: `plain_text`, with `&` and `<` written as
-/// entities, so a value never opens a tag or a comment.
+/// A kept value as Markdown text within a line: `plain_text`, escaped so that
+/// it reads as that text and nothing else.
 pub fn kept_text(v: &Value) -> String {
-    plain_text(v).replace('&', "&amp;").replace('<', "&lt;")
+    escaped(&plain_text(v), false, false)
 }
 
 /// A kept value as a person would write it. A string is itself, a number or
@@ -273,8 +548,16 @@ pub fn full_time(s: &str) -> String {
 
 enum Comment<'a> {
     Action(&'a str),
-    Open { id: &'a str, rest: &'a str },
+    Open {
+        id: &'a str,
+        rest: &'a str,
+    },
     Close,
+    /// The end of a value that starts its line.
+    LineStart {
+        id: &'a str,
+        rest: &'a str,
+    },
     Other,
 }
 
@@ -287,16 +570,18 @@ fn classify(body: &str) -> Comment<'_> {
             return Comment::Action(rest);
         }
     }
-    if let Some(inner) = body
-        .strip_prefix("[kept ")
-        .and_then(|b| b.strip_suffix(']'))
-    {
+    for (prefix, line_start) in [("[kept ", false), ("[/kept ", true)] {
+        let Some(inner) = body.strip_prefix(prefix).and_then(|b| b.strip_suffix(']')) else {
+            continue;
+        };
         let inner = inner.trim();
         let (id, rest) = inner.split_once(char::is_whitespace).unwrap_or((inner, ""));
+        let rest = rest.trim();
         if !id.is_empty() {
-            return Comment::Open {
-                id,
-                rest: rest.trim(),
+            return if line_start {
+                Comment::LineStart { id, rest }
+            } else {
+                Comment::Open { id, rest }
             };
         }
     }
@@ -313,6 +598,48 @@ fn fence(line: &str) -> Option<(char, usize)> {
     let c = rest.chars().next().filter(|c| *c == '`' || *c == '~')?;
     let n = rest.chars().take_while(|x| *x == c).count();
     (n >= 3).then_some((c, n))
+}
+
+/// A kept value found in a document, or why it couldn't be read.
+fn add(
+    doc: &mut Doc,
+    marked: &mut Vec<Marked>,
+    id: &str,
+    rest: &str,
+    value: String,
+    (start, end): (usize, usize),
+    edited: bool,
+) {
+    let (inputs_src, at) = match rest.rsplit_once(char::is_whitespace) {
+        Some((before, last)) if is_time(last) => (before.trim(), Some(last)),
+        None if is_time(rest) => ("", Some(rest)),
+        _ => (rest, None),
+    };
+    let inputs = if inputs_src.is_empty() {
+        Ok(Value::Nil)
+    } else {
+        read(&unescape_comment(inputs_src))
+    };
+    match inputs {
+        Ok(inputs) => marked.push(Marked {
+            place: Place {
+                key: format!("m:{}", marked.len()),
+                action: id.to_string(),
+                inputs,
+                at: at.map(full_time),
+                value: Value::Str(value),
+                from: None,
+                edited,
+            },
+            inputs_src: inputs_src.to_string(),
+            start,
+            end,
+        }),
+        Err(e) => doc.problems.push(Problem {
+            about: id.to_string(),
+            message: format!("a kept marker's inputs can't be read: {e}"),
+        }),
+    }
 }
 
 fn scan(text: &str) -> (Doc, Vec<Marked>) {
@@ -350,14 +677,23 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
         let rest = &text[i..];
         let c = rest.chars().next().unwrap();
         line_start = c == '\n';
+        if c == '\\' && rest[1..].starts_with(|n: char| n.is_ascii_punctuation()) {
+            i += 2; // An escaped backtick opens nothing.
+            continue;
+        }
         if c == '`' {
-            // An inline code span: a run of backticks, closed by the next run of the same length.
+            // An inline code span: a run of backticks, closed by the next run
+            // of the same length in the same paragraph.
+            let paragraph = text[i..].lines().take_while(|l| !l.trim().is_empty());
+            let ends = text
+                .len()
+                .min(i + paragraph.map(|l| l.len() + 1).sum::<usize>());
             let n = rest.chars().take_while(|x| *x == '`').count();
             let mut j = i + n;
             let mut closed = None;
-            while let Some(k) = text[j..].find('`') {
+            while let Some(k) = text[j..ends].find('`') {
                 let at = j + k;
-                let m = text[at..].chars().take_while(|x| *x == '`').count();
+                let m = text[at..ends].chars().take_while(|x| *x == '`').count();
                 if m == n {
                     closed = Some(at + m);
                     break;
@@ -405,36 +741,33 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                 }
                 Comment::Close => {
                     if let Some((from, value_from, id, rest)) = open.take() {
-                        let (inputs_src, at) = match rest.rsplit_once(char::is_whitespace) {
-                            Some((before, last)) if is_time(last) => (before.trim(), Some(last)),
-                            None if is_time(rest) => ("", Some(rest)),
-                            _ => (rest, None),
-                        };
-                        let inputs = if inputs_src.is_empty() {
-                            Ok(Value::Nil)
-                        } else {
-                            read(&unescape_comment(inputs_src))
-                        };
-                        match inputs {
-                            Ok(inputs) => marked.push(Marked {
-                                place: Place {
-                                    key: format!("m:{}", marked.len()),
-                                    action: id.to_string(),
-                                    inputs,
-                                    at: at.map(full_time),
-                                    value: Value::Str(unentity(&text[value_from..start])),
-                                    from: None,
-                                },
-                                inputs_src: inputs_src.to_string(),
-                                start: from,
-                                end,
-                            }),
-                            Err(e) => doc.problems.push(Problem {
-                                about: id.to_string(),
-                                message: format!("a kept marker's inputs can't be read: {e}"),
-                            }),
-                        }
+                        let value = unescaped(&text[value_from..start]);
+                        add(&mut doc, &mut marked, id, rest, value, (from, end), false);
                     }
+                }
+                Comment::LineStart { id, rest } => {
+                    if let Some((_, _, was, _)) = open.take() {
+                        doc.problems.push(Problem {
+                            about: was.to_string(),
+                            message: "this kept marker has no <!--[/kept]--> before the next one"
+                                .into(),
+                        });
+                    }
+                    let (rest, checked) =
+                        match rest.rsplit_once(char::is_whitespace).unwrap_or(("", rest)) {
+                            (before, last) => {
+                                match last.strip_prefix("check:").filter(|c| is_check(c)) {
+                                    Some(c) => (before.trim(), Some(c)),
+                                    None => (rest, None),
+                                }
+                            }
+                        };
+                    let (from, edited) = line_start_value(text, start, checked);
+                    let value = match text[from..start].trim() {
+                        EMPTY => String::new(),
+                        v => unescaped(v),
+                    };
+                    add(&mut doc, &mut marked, id, rest, value, (from, end), edited);
                 }
                 Comment::Other => {}
             }

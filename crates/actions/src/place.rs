@@ -23,6 +23,9 @@ pub struct Place {
     /// from the inputs now (a row's `x-kept`): when they differ, the value
     /// was made from something that has since changed.
     pub from: Option<Value>,
+    /// Text was typed where the value was, so it's never run or replaced
+    /// until a person reconnects it. Only Markdown's line-start values can be.
+    pub edited: bool,
 }
 
 /// An action as a document holds it.

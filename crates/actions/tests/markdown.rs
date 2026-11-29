@@ -1,7 +1,8 @@
 //! Markdown's placement (`docs/actions/in-files.md`), as written there.
 
 use workspace_actions::markdown::{
-    action_block, apply, escape_comment, kept_text, marker, read_doc, unescape_comment,
+    action_block, apply, check, escape_comment, kept_text, line_start_marker, marker, read_doc,
+    unescape_comment,
 };
 use workspace_actions::place::Update;
 use workspace_actions::Value;
@@ -131,4 +132,254 @@ fn kept_text_is_what_a_person_would_write() {
 fn a_value_with_entities_reads_back_as_itself() {
     let doc = read_doc("<!--[kept a/b]-->a &lt; b &amp; c<!--[/kept]-->");
     assert_eq!(doc.places[0].value, Value::Str("a < b & c".into()));
+}
+
+const AT: &str = "2026-11-29T09:00:00Z";
+
+fn keep(key: &str, v: &str) -> Update {
+    Update {
+        key: key.into(),
+        action: "trip/people".into(),
+        inputs: Value::Nil,
+        at: AT.into(),
+        keep: Value::Str(v.into()),
+    }
+}
+
+/// The document `text`, where `@` is a place that has never run, after a run keeps `v`.
+fn after(text: &str, v: &str) -> String {
+    let pair = "<!--[kept trip/people]--><!--[/kept]-->";
+    let (out, skipped) = apply(&text.replace('@', pair), &[keep("m:0", v)]);
+    assert!(skipped.is_empty(), "{text}");
+    out
+}
+
+fn single(v: &str) -> String {
+    line_start_marker("trip/people", "", Some(AT), v)
+}
+
+fn pair(v: &str) -> String {
+    marker("trip/people", "", Some(AT), v)
+}
+
+#[test]
+fn a_comment_never_comes_first_on_a_line() {
+    for text in [
+        "@ **people** came\n",
+        "- @ **people**\n",
+        "* @\n",
+        "1. @ p\n",
+        "12) @ p\n",
+        "- [ ] @ p\n",
+        "> @ p\n",
+        "> - @ p\n",
+        "- a\n  - @ p\n",
+        "- a\n  @ p\n",
+        "We had\n@ there\n",
+        "# @ p\n",
+        "| @ | Dublin |\n",
+        "@|y\n-|-\n",
+        "@ p\n===\n",
+    ] {
+        assert_eq!(
+            after(text, "42"),
+            text.replace('@', &single("42")),
+            "{text}"
+        );
+    }
+    for text in [
+        "There are @ here\n",
+        "- Guests: @\n",
+        "| About @ | x |\n",
+        "a-@\n",
+        "x|@\n",
+    ] {
+        assert_eq!(after(text, "42"), text.replace('@', &pair("42")), "{text}");
+    }
+}
+
+#[test]
+fn a_line_start_value_reads_back_and_is_replaced() {
+    let text = after("- @ **people** came\n", "42");
+    let doc = read_doc(&text);
+    assert!(doc.problems.is_empty());
+    let p = &doc.places[0];
+    assert_eq!(
+        (p.action.as_str(), &p.value, p.at.as_deref(), p.edited),
+        ("trip/people", &Value::Str("42".into()), Some(AT), false)
+    );
+    let (again, _) = apply(&text, &[keep("m:0", "42")]);
+    assert_eq!(again, text, "the same value changes nothing");
+    let (next, _) = apply(&text, &[keep("m:0", "50")]);
+    assert_eq!(next, format!("- {} **people** came\n", single("50")));
+}
+
+#[test]
+fn inputs_stay_with_a_line_start_value() {
+    let text = "- <!--[kept trip/people {:trip \"Dublin\"}]-->0<!--[/kept]--> p\n";
+    let mut u = keep("m:0", "42");
+    u.inputs = read(r#"{:trip "Dublin"}"#).unwrap();
+    let (out, skipped) = apply(text, &[u]);
+    assert!(skipped.is_empty());
+    assert!(
+        out.starts_with(
+            "- 42<!--[/kept trip/people {:trip \"Dublin\"} 2026-11-29T09:00:00Z check:"
+        ),
+        "{out}"
+    );
+    assert_eq!(
+        read_doc(&out).places[0].inputs,
+        read(r#"{:trip "Dublin"}"#).unwrap()
+    );
+}
+
+#[test]
+fn text_typed_in_or_before_a_line_start_value_is_never_replaced() {
+    for (from, to) in [
+        ("42<", "43<"),
+        ("42<", "1,042<"),
+        ("42<", "About 42<"),
+        ("42<", "<"),
+        ("42<", "4 2<"),
+    ] {
+        let text = after("- @ **people** came\n", "42").replace(from, to);
+        assert!(read_doc(&text).places[0].edited, "{text}");
+        let (out, skipped) = apply(&text, &[keep("m:0", "50")]);
+        assert_eq!(out, text);
+        assert_eq!(skipped, ["m:0"]);
+    }
+}
+
+#[test]
+fn a_change_of_formatting_or_wrapping_isnt_an_edit() {
+    assert_eq!(check("*42* people"), check("_42_\n  people"));
+    assert_eq!(check("a\\\nb"), check("a b"));
+    assert_ne!(check("snake_case"), check("snakecase"));
+    assert_ne!(check("5*3"), check("53"));
+    let text = after("- @ p\n", "12 High Street, Dublin");
+    let wrapped = text.replace("Street, Dublin", "Street,\n  Dublin");
+    let p = &read_doc(&wrapped).places[0];
+    assert!(!p.edited);
+    let (out, _) = apply(&wrapped, &[keep("m:0", "x")]);
+    assert_eq!(
+        out,
+        format!("- {} p\n", single("x")),
+        "all of its lines are replaced"
+    );
+}
+
+#[test]
+fn a_value_of_several_lines_is_found_and_replaced_whole() {
+    for text in ["@ p\n", "- @ p\n", "> @\n", "before\n@ p\n"] {
+        let out = after(text, "12 High Street\nDublin\n\nIreland");
+        let p = &read_doc(&out).places[0];
+        assert!(!p.edited, "{out}");
+        assert_eq!(
+            p.value,
+            Value::Str("12 High Street\nDublin\n\nIreland".into())
+        );
+        let (next, _) = apply(&out, &[keep("m:0", "x")]);
+        assert_eq!(next, text.replace('@', &single("x")));
+    }
+    assert!(after("# @\n", "a\nb").starts_with("# a b<!--"));
+    assert!(after("| @ | x |\n", "a\nb").starts_with("| a b<!--"));
+}
+
+#[test]
+fn an_empty_line_start_value_is_a_dash() {
+    let text = after("- @ p\n", "");
+    assert!(text.starts_with("- \u{2014}<!--[/kept "), "{text}");
+    assert_eq!(read_doc(&text).places[0].value, Value::Str(String::new()));
+    // As a person writes one that hasn't run.
+    let (out, _) = apply(
+        "- \u{2014}<!--[/kept trip/people]--> p\n",
+        &[keep("m:0", "42")],
+    );
+    assert_eq!(out, format!("- {} p\n", single("42")));
+    let words = "- my words<!--[/kept trip/people]--> p\n";
+    assert_eq!(
+        apply(words, &[keep("m:0", "42")]).1,
+        ["m:0"],
+        "what a person wrote isn't replaced"
+    );
+}
+
+#[test]
+fn two_values_on_a_line() {
+    let text = "- 42<!--[/kept trip/people]--> in <!--[kept trip/people]-->7<!--[/kept]--> rooms\n";
+    let doc = read_doc(text);
+    assert!(doc.problems.is_empty());
+    assert_eq!(doc.places.len(), 2);
+    assert_eq!(doc.places[1].value, Value::Str("7".into()));
+}
+
+#[test]
+fn a_pair_an_editor_moved_to_the_start_of_a_line_is_tidied() {
+    let moved = format!("There were\n{} here\n", pair("42"));
+    let (out, _) = apply(&moved, &[keep("m:0", "50")]);
+    assert_eq!(out, format!("There were\n{} here\n", single("50")));
+}
+
+#[test]
+fn a_value_is_only_text() {
+    for (v, start) in [
+        ("- milk", "\\- milk"),
+        ("2026.", "2026\\."),
+        ("# a", "\\# a"),
+        ("> a", "\\> a"),
+        ("+ a", "\\+ a"),
+        ("a *b*", "a \\*b\\*"),
+        ("![](x)", "!\\[\\](x)"),
+        ("2026-11-29", "2026-11-29"),
+        ("3.5 kg", "3.5 kg"),
+        ("-5", "-5"),
+        ("a_b", "a_b"),
+        ("```", "\\`\\`\\`"),
+        ("a\n\n# b", "a\\\n\\\n\\# b"),
+    ] {
+        let out = after("@ z\n", v);
+        assert!(
+            out.starts_with(&format!("{start}<!--[/kept ")),
+            "{v:?}: {out}"
+        );
+        assert_eq!(read_doc(&out).places[0].value, Value::Str(v.into()));
+    }
+    assert!(after("| x @ |\n", "a|b").contains("a\\|b"));
+}
+
+#[test]
+fn a_value_cant_hide_its_marker() {
+    for v in [
+        "a\n\n```\nb",
+        "~~~\na",
+        "`",
+        "``` ` ```",
+        "a\\",
+        "<!--",
+        "-->",
+        "    code",
+        "\t\n\n\n",
+        "[/kept]",
+    ] {
+        for text in [
+            "@ z\n\nand `x`\n",
+            "Hi @ z\n\nand `x`\n",
+            "- @\n",
+            "> Hi: @\n",
+        ] {
+            let out = after(text, v);
+            let doc = read_doc(&out);
+            assert!(doc.problems.is_empty(), "{v:?} {out}");
+            assert_eq!(doc.places.len(), 1, "{v:?} {out}");
+            assert!(!doc.places[0].edited, "{v:?} {out}");
+            assert_eq!(apply(&out, &[keep("m:0", v)]).0, out, "{v:?}");
+        }
+    }
+}
+
+#[test]
+fn a_backtick_on_its_own_hides_nothing_after_its_paragraph() {
+    let doc =
+        read_doc("A stray ` here.\n\nDublin: <!--[kept a/b]-->y<!--[/kept]-->\n\nAnother `.\n");
+    assert_eq!(doc.places.len(), 1);
 }
