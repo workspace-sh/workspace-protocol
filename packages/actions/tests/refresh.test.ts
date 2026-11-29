@@ -63,6 +63,16 @@ test("with the grant, the host fetches the address the engine built and the valu
     assert.ok(r.results.every((x) => x.record.startsWith("{")), "each run has its record");
 });
 
+test("an action the app holds back doesn't run, though it needs nothing granted", async () => {
+    const r = await refresh(
+        b,
+        { format: "markdown", text: TRIP },
+        { event: "open", now, zone: null, grants: {}, mayRun: (action) => action !== "trip/total", perform, timeoutMs: 5000 },
+    );
+    assert.deepEqual(r.results, []);
+    assert.equal(textOf(r), TRIP);
+});
+
 test("a failed fetch keeps the last value and says why", async () => {
     const down = hostPerformer(b, {
         locale: "en-GB",
