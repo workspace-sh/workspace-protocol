@@ -44,7 +44,14 @@ iPhone.
   `concat`, `map` and the rest, a fetch's response (see
   [Fetching](./http.md)) and a file read. Nesting is capped too, so a
   value can always be printed and written back.
-- **Many small values** are the timeout's to end, not this cap's.
+- **A run is capped as a whole too,** by what it holds at once, so many
+  values each under the cap can't add up past it. A value is counted once
+  however many names it has, and given back when nothing names it any
+  more: a long run that lets go of what it makes isn't stopped by this.
+- **Functions and names nest only so far,** since letting go of a long
+  chain of them, each inside the last, can end a thread's stack.
+- **Going through a large value counts as time,** so the timeout ends a
+  run inside one long step, not only between steps.
 
 As with a timeout, the spec sets no number: each runner chooses one
 that keeps it responsive. A document can come from anyone in a
