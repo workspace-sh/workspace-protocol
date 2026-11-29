@@ -29,6 +29,9 @@ pub struct Place {
     /// Its marker isn't in a line of text: it's in a Markdown table's row, or
     /// on a line of its own.
     pub apart: bool,
+    /// The comment that names it, as it's written: how a view that's told of
+    /// its comments knows which is which. Markdown's only.
+    pub marker: String,
 }
 
 /// An action as a document holds it.

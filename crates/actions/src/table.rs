@@ -193,6 +193,7 @@ fn scan(schema_text: &str, rows: &str) -> (Doc, Vec<Cell>) {
                     inputs,
                     edited: false,
                     apart: false,
+                    marker: String::new(),
                 },
                 start,
                 field: field.clone(),

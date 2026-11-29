@@ -973,6 +973,7 @@ fn add(
     kind: Kind,
     (edited, apart): (bool, bool),
     row: &[(Value, Value)],
+    marker: &str,
 ) {
     let inputs = match (head.inputs.is_empty(), row.is_empty()) {
         (true, true) => Ok(Value::Nil),
@@ -1001,6 +1002,7 @@ fn add(
                 from: None,
                 edited,
                 apart,
+                marker: marker.to_string(),
             },
             head,
             start,
@@ -1250,6 +1252,7 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                             Kind::LineStart,
                             (edited, in_row),
                             &[],
+                            &text[start..end],
                         );
                     } else if head.setting("column").is_some() {
                         match column(text, &head, start) {
@@ -1266,6 +1269,7 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                                         kind,
                                         (false, true),
                                         &row,
+                                        &text[start..end],
                                     );
                                 }
                             }
@@ -1291,6 +1295,7 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                             Kind::Pair(value_from),
                             (false, first || in_row),
                             &[],
+                            &text[from..value_from],
                         );
                     }
                 }

@@ -437,3 +437,12 @@ fn a_site_is_named_alone() {
         assert!(with(h).is_err(), "{h}");
     }
 }
+
+#[test]
+fn a_place_says_which_comment_names_it() {
+    let d = read_doc(&with(
+        "A <!--[kept t/x {:q 1}]-->0<!--[kept/end]--> b\n\n- 0<!--[kept/end t/x]-->\n",
+    ));
+    let m: Vec<&str> = d.places.iter().map(|p| p.marker.as_str()).collect();
+    assert_eq!(m, ["<!--[kept t/x {:q 1}]-->", "<!--[kept/end t/x]-->"]);
+}
