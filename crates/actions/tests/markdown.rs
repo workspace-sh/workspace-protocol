@@ -2,7 +2,7 @@
 
 use workspace_actions::markdown::{
     action_block, apply, check, escape_comment, kept_text, line_start_marker, marker, read_doc,
-    unescape_comment,
+    reconnect, unescape_comment,
 };
 use workspace_actions::place::Update;
 use workspace_actions::Value;
@@ -382,4 +382,36 @@ fn a_backtick_on_its_own_hides_nothing_after_its_paragraph() {
     let doc =
         read_doc("A stray ` here.\n\nDublin: <!--[kept a/b]-->y<!--[/kept]-->\n\nAnother `.\n");
     assert_eq!(doc.places.len(), 1);
+}
+
+#[test]
+fn a_stopped_value_is_reconnected() {
+    for (from, to) in [("42<", "About 1,042<"), ("42<", "<")] {
+        let text = after("- @ **people**\n", "42").replace(from, to);
+        let back = reconnect(&text, "m:0").unwrap();
+        let p = &read_doc(&back).places[0];
+        assert!(!p.edited && p.at.is_none(), "{back}");
+        let (out, _) = apply(&back, &[keep("m:0", "50")]);
+        assert_eq!(out, format!("- {} **people**\n", single("50")));
+    }
+    assert!(
+        reconnect(&after("- @\n", "42"), "m:0").is_err(),
+        "one that's still connected"
+    );
+}
+
+#[test]
+fn a_bar_in_inputs_never_ends_a_cell() {
+    let text = "| x <!--[kept trip/people {:a \"b|c\"}]-->0<!--[/kept]--> |\n";
+    let mut u = keep("m:0", "42");
+    u.inputs = read(r#"{:a "b|c"}"#).unwrap();
+    let (out, skipped) = apply(text, &[u]);
+    assert!(
+        skipped.is_empty() && out.contains(r#"{:a "b\u007cc"}"#),
+        "{out}"
+    );
+    assert_eq!(
+        read_doc(&out).places[0].inputs,
+        read(r#"{:a "b|c"}"#).unwrap()
+    );
 }

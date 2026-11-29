@@ -33,6 +33,7 @@ Galway: <!--[kept geo/place {:q "Galway"} 2026-11-25T09:00Z]-->53.2707, -9.0568<
   the comment.
 - **A marker without a time** is a place that hasn't run yet, as a
   person writes one: `<!--[kept geo/place {:q "Cork"}]-->…<!--[/kept]-->`.
+- **In a table row,** a `|` in a marker's inputs is written `\u007c`.
 - **Code is never read.** A marker or an action inside a fenced block or
   an inline code span is text about actions, so a document can explain
   them without running anything.
@@ -50,7 +51,8 @@ Galway: <!--[kept geo/place {:q "Galway"} 2026-11-25T09:00Z]-->53.2707, -9.0568<
 - **`check:`** is six letters made from a line-start value's words. Text
   typed in front of the value would otherwise be taken as part of it and
   replaced. When the words no longer match, the value isn't run or replaced
-  until a person reconnects it. A change of formatting or wrapping isn't an
+  until a person reconnects it (`reconnect`, which counts the line's text
+  as the value and drops the time). A change of formatting or wrapping isn't an
   edit. It catches accidents and isn't a security check. A value between
   two markers needs none: what's between them is the action's.
 - **An empty line-start value** is written `—`, which is also how a person

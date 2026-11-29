@@ -64,9 +64,14 @@ pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
             .filter(|m| !m.place.edited);
         match found {
             Some(m) => {
-                let (first, one_line) = where_it_is(text, m.start, m.end);
+                let (first, one_line, cell) = where_it_is(text, m.start, m.end);
                 let value = escaped(&plain_text(&u.keep), first, one_line);
-                let (id, inputs) = (&m.place.action, &m.inputs_src);
+                let id = &m.place.action;
+                let inputs = &if cell {
+                    escape_bars(&m.inputs_src)
+                } else {
+                    m.inputs_src.clone()
+                };
                 let with = if first {
                     line_start_marker(id, inputs, Some(&u.at), &value)
                 } else {
@@ -229,8 +234,9 @@ fn line_from(text: &str, at: usize) -> usize {
 }
 
 /// Whether a value at `start` is where its line's text starts, and whether it
-/// must stay on one line (a heading or a table row has no line breaks).
-fn where_it_is(text: &str, start: usize, end: usize) -> (bool, bool) {
+/// must stay on one line (a heading or a table row has no line breaks), and
+/// whether it's in a table row.
+fn where_it_is(text: &str, start: usize, end: usize) -> (bool, bool, bool) {
     let from = line_from(text, start);
     let to = text[end..].find('\n').map_or(text.len(), |n| end + n);
     // The row's own bars: not the value's, and not an escaped one.
@@ -238,7 +244,7 @@ fn where_it_is(text: &str, start: usize, end: usize) -> (bool, bool) {
     let cell = outside_comments(&around).replace("\\|", "").contains('|');
     let line = &text[from..text[start..].find('\n').map_or(text.len(), |n| start + n)];
     let heading = line[quote_start(line)..].starts_with('#');
-    (text_start(line) >= start - from, heading || cell)
+    (text_start(line) >= start - from, heading || cell, cell)
 }
 
 fn outside_comments(line: &str) -> String {
@@ -282,6 +288,46 @@ fn line_start_value(text: &str, close: usize, checked: Option<&str>) -> (usize, 
         start = from + text_start(line);
     }
     (here, true)
+}
+
+/// A marker's inputs with each `|` in a string written `\u007c`, which EDN
+/// reads as the same character, so it can't end a table's cell.
+fn escape_bars(inputs: &str) -> String {
+    let mut out = String::with_capacity(inputs.len());
+    let mut in_string = false;
+    let mut chars = inputs.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '"' => in_string = !in_string,
+            '|' if in_string => {
+                out.push_str("\\u007c");
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `text` with the line-start value at `key` connected to its action again:
+/// what its line says now counts as its value, so the next run replaces it.
+/// Its time is dropped, as for one that hasn't run.
+pub fn reconnect(text: &str, key: &str) -> Result<String, String> {
+    let (_, marked) = scan(text);
+    let m = marked
+        .iter()
+        .find(|m| m.place.key == key && m.place.edited)
+        .ok_or_else(|| format!("{key} isn't a value that has stopped updating"))?;
+    let close = m.start + text[m.start..m.end].rfind("<!--").unwrap_or(0);
+    let written = text[m.start..close].trim_end();
+    let with = line_start_marker(&m.place.action, &m.inputs_src, None, written);
+    Ok(format!("{}{with}{}", &text[..m.start], &text[m.end..]))
 }
 
 /// How many lines a line-start value is looked for over.

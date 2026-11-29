@@ -46,6 +46,7 @@ pub const OPS: &[&str] = &[
     "run",
     "answer",
     "apply",
+    "reconnect",
     "record",
     "check",
     "block",
@@ -61,6 +62,9 @@ fn dispatch(op: &str, input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<
         "run" => run_op(input, interrupt),
         "answer" => answer_op(input),
         "apply" => apply_op(input),
+        "reconnect" => {
+            Ok(json!({ "text": markdown::reconnect(text(input, "text")?, text(input, "key")?)? }))
+        }
         "record" => Ok(json!({ "record": print(&record(input)?) })),
         "check" => check_op(input, interrupt),
         "block" => Ok(json!({ "text": markdown::action_block(text(input, "edn")?)? })),
