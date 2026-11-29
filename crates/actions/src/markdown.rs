@@ -530,6 +530,10 @@ pub fn unescape_comment(edn: &str) -> String {
                     out.push('>');
                     i += 6;
                 }
+                Some("u007c") => {
+                    out.push('|');
+                    i += 6;
+                }
                 _ => {
                     out.push(c);
                     if let Some(next) = edn[i + 1..].chars().next() {
