@@ -753,15 +753,14 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                                 .into(),
                         });
                     }
-                    let (rest, checked) =
-                        match rest.rsplit_once(char::is_whitespace).unwrap_or(("", rest)) {
-                            (before, last) => {
-                                match last.strip_prefix("check:").filter(|c| is_check(c)) {
-                                    Some(c) => (before.trim(), Some(c)),
-                                    None => (rest, None),
-                                }
-                            }
-                        };
+                    let (before, last) =
+                        rest.rsplit_once(char::is_whitespace).unwrap_or(("", rest));
+                    let checked = last.strip_prefix("check:").filter(|c| is_check(c));
+                    let rest = if checked.is_some() {
+                        before.trim()
+                    } else {
+                        rest
+                    };
                     let (from, edited) = line_start_value(text, start, checked);
                     let value = match text[from..start].trim() {
                         EMPTY => String::new(),

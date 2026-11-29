@@ -36,9 +36,31 @@ Galway: <!--[kept geo/place {:q "Galway"} 2026-11-25T09:00Z]-->53.2707, -9.0568<
 - **Code is never read.** A marker or an action inside a fenced block or
   an inline code span is text about actions, so a document can explain
   them without running anything.
-- **A kept value** is written as a person would write it: a string as
-  itself, a list of numbers or strings joined by `, `. `&` and `<` are
-  written as entities, so a value can't open a tag or a comment.
+- **A value that starts its line has no opening marker** (decided
+  29 Nov 2026). Markdown reads a line that begins with a comment as HTML,
+  so its formatting, or the list, title or table it belongs to, would be
+  lost. The closing marker names the action instead, and the value is
+  everything from the start of the line's text (after a bullet, a quote's
+  `>`, a tick box, a heading's `#` or a row's `|`):
+
+  ```markdown
+  - 42<!--[/kept trip/people 2026-11-29T09:00:00Z check:kvtqmx]--> **people** came
+  ```
+
+- **`check:`** is six letters made from a line-start value's words. Text
+  typed in front of the value would otherwise be taken as part of it and
+  replaced. When the words no longer match, the value isn't run or replaced
+  until a person reconnects it. A change of formatting or wrapping isn't an
+  edit. It catches accidents and isn't a security check. A value between
+  two markers needs none: what's between them is the action's.
+- **An empty line-start value** is written `—`, which is also how a person
+  writes one that hasn't run: `- —<!--[/kept trip/people]--> came`.
+- **A pair at the start of a line** (another editor may wrap one there) is
+  still read, and is written as a line-start value by its next run.
+- **A kept value is text:** a string as itself, a list of numbers or
+  strings joined by `, `. Markdown's punctuation is escaped where it would
+  mean something. A line break is a hard break, and a space in a heading or
+  a table row.
 - TextBundle and TextPack keep both in their text file, exactly as
   Markdown does, so the three stay one format for actions.
 
