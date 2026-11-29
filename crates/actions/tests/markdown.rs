@@ -415,3 +415,11 @@ fn a_bar_in_inputs_never_ends_a_cell() {
         read(r#"{:a "b|c"}"#).unwrap()
     );
 }
+
+#[test]
+fn a_place_in_a_table_row_says_so() {
+    let text =
+        "a @\n\nx | y\n-|-\n@ | 2\n\n- b \\| @\n".replace('@', "<!--[kept a/b]--><!--[/kept]-->");
+    let rows: Vec<bool> = read_doc(&text).places.iter().map(|p| p.in_row).collect();
+    assert_eq!(rows, [false, true, false]);
+}

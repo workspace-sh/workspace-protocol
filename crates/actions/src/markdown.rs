@@ -651,6 +651,7 @@ fn fence(line: &str) -> Option<(char, usize)> {
 }
 
 /// A kept value found in a document, or why it couldn't be read.
+#[allow(clippy::too_many_arguments)]
 fn add(
     doc: &mut Doc,
     marked: &mut Vec<Marked>,
@@ -659,6 +660,7 @@ fn add(
     value: String,
     (start, end): (usize, usize),
     edited: bool,
+    in_row: bool,
 ) {
     let (inputs_src, at) = match rest.rsplit_once(char::is_whitespace) {
         Some((before, last)) if is_time(last) => (before.trim(), Some(last)),
@@ -680,6 +682,7 @@ fn add(
                 value: Value::Str(value),
                 from: None,
                 edited,
+                in_row,
             },
             inputs_src: inputs_src.to_string(),
             start,
@@ -792,7 +795,16 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                 Comment::Close => {
                     if let Some((from, value_from, id, rest)) = open.take() {
                         let value = unescaped(&text[value_from..start]);
-                        add(&mut doc, &mut marked, id, rest, value, (from, end), false);
+                        add(
+                            &mut doc,
+                            &mut marked,
+                            id,
+                            rest,
+                            value,
+                            (from, end),
+                            false,
+                            where_it_is(text, from, end).2,
+                        );
                     }
                 }
                 Comment::LineStart { id, rest } => {
@@ -816,7 +828,16 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                         EMPTY => String::new(),
                         v => unescaped(v),
                     };
-                    add(&mut doc, &mut marked, id, rest, value, (from, end), edited);
+                    add(
+                        &mut doc,
+                        &mut marked,
+                        id,
+                        rest,
+                        value,
+                        (from, end),
+                        edited,
+                        where_it_is(text, from, end).2,
+                    );
                 }
                 Comment::Other => {}
             }

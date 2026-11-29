@@ -163,7 +163,7 @@ fn doc_json(doc: &Doc) -> J {
         "actions": doc.actions.iter().map(|a| json!({ "id": a.id, "edn": a.edn })).collect::<Vec<_>>(),
         "places": doc.places.iter().map(|p| json!({
             "key": p.key, "action": p.action, "inputs": print(&p.inputs), "at": p.at,
-            "value": to_json(&p.value), "edited": p.edited,
+            "value": to_json(&p.value), "edited": p.edited, "inRow": p.in_row,
         })).collect::<Vec<_>>(),
         "problems": problems_json(&doc.problems),
     })

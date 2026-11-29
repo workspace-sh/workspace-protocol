@@ -185,6 +185,7 @@ fn scan(text: &str) -> (Doc, Vec<Node>) {
                 value: node.get("text").map_or(Value::Nil, from_json),
                 from: None,
                 edited: false,
+                in_row: false,
             },
             start: a,
         });
