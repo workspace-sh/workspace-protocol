@@ -183,7 +183,8 @@ fn html_parts(v: &Value) -> R<String> {
         let s = plain_text(v)
             .replace("\r\n", "\n")
             .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
-        return Ok(html_text(&s).replace('\n', "<br>"));
+        // The space is for a reader that leaves the tag out: HTML doesn't show it.
+        return Ok(html_text(&s).replace('\n', " <br>"));
     };
     let one_line = |s: String| html_text(&s).replace('\n', " ");
     Ok(match e.tag {
@@ -196,7 +197,7 @@ fn html_parts(v: &Value) -> R<String> {
                 format!("<{tag}>{t}</{tag}>")
             }
         }
-        "br" => "<br>".into(),
+        "br" => " <br>".into(),
         "a" => {
             let to = html_address(&e.text("href").ok_or(":a needs {:href address}")?)?;
             format!("<a href=\"{to}\">{}</a>", every(&e.kids, "")?)

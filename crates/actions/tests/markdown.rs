@@ -468,14 +468,14 @@ fn a_value_in_an_html_block_is_html() {
         ("# a <p>@</p>\n", false),
     ] {
         let want = if html {
-            "1 * 2 &lt;b&gt;&amp;<br>3"
+            "1 * 2 &lt;b&gt;&amp; <br>3"
         } else {
             "1 \\* 2 &lt;b>&amp;"
         };
         let out = put(&doc.replace('@', m), "1 * 2 <b>&\n3");
         assert!(out.contains(want), "{doc:?}\n{out}");
         if html {
-            assert_eq!(out, doc.replace('@', &k("1 * 2 &lt;b&gt;&amp;<br>3")));
+            assert_eq!(out, doc.replace('@', &k("1 * 2 &lt;b&gt;&amp; <br>3")));
         }
     }
 }
