@@ -139,6 +139,83 @@ pub fn inline(v: &Value, at: At) -> R<String> {
     Ok(edges(&emphasised(&inline_parts(v, at)?)).1.to_string())
 }
 
+/// `v` within a line of an HTML block, where Markdown isn't read: the same
+/// words and formatting, as HTML. It never breaks the line, since a blank one
+/// would end the block.
+pub fn inline_html(v: &Value) -> R<String> {
+    let t = html_parts(v)?;
+    let mut t = t.trim();
+    while let Some(r) = t
+        .strip_prefix("<br>")
+        .or_else(|| t.strip_suffix("<br>"))
+        .map(str::trim)
+    {
+        t = r;
+    }
+    Ok(t.to_string())
+}
+
+/// Text as HTML's text, or an attribute's.
+fn html_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .map(|c| match c {
+            '&' => "&amp;".to_string(),
+            '<' => "&lt;".to_string(),
+            '>' => "&gt;".to_string(),
+            '"' => "&quot;".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+fn html_parts(v: &Value) -> R<String> {
+    let every = |kids: &[&Value], between: &str| -> R<String> {
+        let parts: R<Vec<String>> = kids.iter().map(|k| html_parts(k)).collect();
+        Ok(parts?.join(between))
+    };
+    let Some(e) = el(v)? else {
+        if let Some(xs) = items(v).filter(|xs| xs.iter().any(|x| items(x).is_some())) {
+            let mut kids = Vec::new();
+            spread(xs, &mut kids);
+            return every(&kids, ", ");
+        }
+        let s = plain_text(v)
+            .replace("\r\n", "\n")
+            .replace(['\r', '\u{2028}', '\u{2029}'], "\n");
+        return Ok(html_text(&s).replace('\n', "<br>"));
+    };
+    let one_line = |s: String| html_text(&s).replace('\n', " ");
+    Ok(match e.tag {
+        "span" | "li" | "p" => every(&e.kids, "")?,
+        tag @ ("strong" | "em" | "del" | "sub" | "sup" | "ins" | "code") => {
+            let t = every(&e.kids, "")?;
+            if t.trim().is_empty() {
+                t
+            } else {
+                format!("<{tag}>{t}</{tag}>")
+            }
+        }
+        "br" => "<br>".into(),
+        "a" => {
+            let to = html_address(&e.text("href").ok_or(":a needs {:href address}")?)?;
+            format!("<a href=\"{to}\">{}</a>", every(&e.kids, "")?)
+        }
+        "img" => {
+            let to = html_address(&e.text("src").ok_or(":img needs {:src file}")?)?;
+            let alt = one_line(e.text("alt").unwrap_or_default());
+            format!("<img src=\"{to}\" alt=\"{alt}\">")
+        }
+        "ul" | "ol" => every(&e.kids, ", ")?,
+        tag => return Err(format!(":{tag} needs lines of its own")),
+    })
+}
+
+fn html_address(to: &str) -> R<String> {
+    address(to)?;
+    Ok(html_text(to.trim()).replace('\n', ""))
+}
+
 /// Emphasis, while a line is put together: where it opens and closes, by the
 /// tag. `emphasised` then writes it, knowing what's either side.
 const EMPHASIS: [(&str, &str, char, char); 3] = [

@@ -424,3 +424,77 @@ fn a_place_in_a_table_row_says_so() {
     let rows: Vec<bool> = read_doc(&text).places.iter().map(|p| p.apart).collect();
     assert_eq!(rows, [false, true, false]);
 }
+
+#[test]
+fn a_value_in_an_html_block_is_html() {
+    let put = |doc: &str, v: &str| {
+        let d = read_doc(doc);
+        let (out, skipped) = apply(
+            doc,
+            &[Update {
+                key: d.places[0].key.clone(),
+                action: "a/b".into(),
+                inputs: Value::Nil,
+                at: "2026-11-29T09:00:00Z".into(),
+                keep: Value::Str(v.into()),
+            }],
+        );
+        assert!(skipped.is_empty(), "{doc}");
+        let again = read_doc(&out);
+        assert_eq!(again.places.len(), 1, "{out}");
+        assert!(!again.places[0].edited, "{out}");
+        out.replace(" :at #inst \"2026-11-29T09:00:00Z\"", "")
+    };
+    let m = "<!--[kept a/b]-->x<!--[kept/end]-->";
+    let k = |v: &str| format!("<!--[kept a/b]-->{v}<!--[kept/end]-->");
+    for (doc, html) in [
+        (
+            "<details><summary>Now @</summary>\n\nBody\n\n</details>\n",
+            true,
+        ),
+        ("<details>\n<summary>\n@\n</summary>\n", true),
+        ("<div align=\"center\">\n@ here\n</div>\n", true),
+        ("- <p>a @</p>\n", true),
+        ("<div>\n@\n\nMore\n", true),
+        ("> <p>a @</p>\n", true),
+        ("<span>\na @\n</span>\n", true),
+        ("<pre>\n\na @</pre>\n", true),
+        ("<!--action\n{:id :x/y}\n\n<div>\n-->\n\na @ c\n", false),
+        ("```html\n<div>\n```\na @ c\n", false),
+        ("<div>\n\na @ c\n", false),
+        ("a <b>@</b> c\n", false),
+        ("text\n<span>\na @\n", false),
+        ("<pre>x</pre>\n\na @\n", false),
+        ("# a <p>@</p>\n", false),
+    ] {
+        let want = if html {
+            "1 * 2 &lt;b&gt;&amp;<br>3"
+        } else {
+            "1 \\* 2 &lt;b>&amp;"
+        };
+        let out = put(&doc.replace('@', m), "1 * 2 <b>&\n3");
+        assert!(out.contains(want), "{doc:?}\n{out}");
+        if html {
+            assert_eq!(out, doc.replace('@', &k("1 * 2 &lt;b&gt;&amp;<br>3")));
+        }
+    }
+}
+
+#[test]
+fn a_template_in_an_html_block_is_html() {
+    let doc = "<summary><!--[kept a/b :as [:span [:strong value] \" \" [:a {:href \"https://example.org/?a=1&b=2\"} \"go\"] [:code \"<x>\"]]]-->x<!--[kept/end]--></summary>\n";
+    let (out, _) = apply(
+        doc,
+        &[Update {
+            key: read_doc(doc).places[0].key.clone(),
+            action: "a/b".into(),
+            inputs: Value::Nil,
+            at: "2026-11-29T09:00:00Z".into(),
+            keep: Value::Str("42".into()),
+        }],
+    );
+    assert!(
+        out.contains("<strong>42</strong> <a href=\"https://example.org/?a=1&amp;b=2\">go</a><code>&lt;x&gt;</code><!--[kept/end]--></summary>"),
+        "{out}"
+    );
+}

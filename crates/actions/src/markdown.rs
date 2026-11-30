@@ -315,6 +315,20 @@ fn written(
     let rest = &text[m.end..line_end(m.end)];
     let quoted = before.contains('>');
     let open = head.write("kept", Some(at), None);
+    if in_html(text, m.start) {
+        let value = template::inline_html(v)?;
+        return one(if m.kind == Kind::LineStart {
+            let value = if value.is_empty() {
+                EMPTY.to_string()
+            } else {
+                value
+            };
+            let close = head.write("kept/end", Some(at), Some(&check(&value)));
+            format!("{value}{close}")
+        } else {
+            format!("{open}{value}{CLOSE}")
+        });
+    }
     // Alone: the opening marker has its line to itself, or the value does.
     let own_line = match m.kind {
         Kind::Pair(to)
@@ -539,6 +553,165 @@ fn where_it_is(text: &str, start: usize, end: usize) -> (bool, bool, bool) {
     let line = &text[from..text[start..].find('\n').map_or(text.len(), |n| start + n)];
     let heading = line[quote_start(line)..].starts_with('#');
     (text_start(line) >= start - from, heading || cell, cell)
+}
+
+/// Elements whose tag begins an HTML block (CommonMark's list): what follows
+/// is HTML, not Markdown, to the next blank line.
+const HTML_BLOCKS: &str = " address article aside base basefont blockquote body caption center col \
+colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 \
+h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup \
+option p param search section summary table tbody td tfoot th thead title tr track ul ";
+/// And those that run to their own closing tag.
+const HTML_RAW: [&str; 4] = ["pre", "script", "style", "textarea"];
+
+/// Whether the line `at` is on is in an HTML block, where Markdown isn't read.
+fn in_html(text: &str, at: usize) -> bool {
+    /// A block that's open: how deep in quotes it is, how far in, and what ends it.
+    struct Open {
+        quotes: usize,
+        indent: usize,
+        ends: Ends,
+    }
+    enum Ends {
+        Blank,
+        Raw,
+        Comment,
+        Fence(char, usize),
+    }
+    let end = line_from(text, at);
+    let mut open: Option<Open> = None;
+    // The paragraph the last line is of: the container it's in.
+    let mut paragraph: Option<(usize, usize)> = None;
+    let mut from = 0;
+    loop {
+        let to = text[from..].find('\n').map_or(text.len(), |n| from + n);
+        let line = &text[from..to];
+        let here = from >= end;
+        // Still in what was open: its quotes and its list item's indent.
+        if let Some(o) = &open {
+            let within = inside(line, o.quotes, o.indent);
+            let blank = line.trim_start_matches([' ', '\t', '>']).trim().is_empty();
+            let ended = match (&o.ends, within) {
+                (_, None) if !blank || o.quotes > 0 => true,
+                (Ends::Blank, _) => blank,
+                _ => false,
+            };
+            if ended {
+                paragraph = None;
+            } else {
+                let html = !matches!(o.ends, Ends::Comment | Ends::Fence(..));
+                if here {
+                    return html;
+                }
+                let body = within.unwrap_or("");
+                let closes = match &o.ends {
+                    Ends::Blank => false,
+                    Ends::Raw => closes_raw(body),
+                    Ends::Comment => body.contains("-->"),
+                    Ends::Fence(c, n) => fence(body).is_some_and(|(x, m)| {
+                        x == *c && m >= *n && body.trim().chars().all(|y| y == x)
+                    }),
+                };
+                if closes {
+                    open = None;
+                }
+                from = to + 1;
+                continue;
+            }
+        }
+        let start = text_start(line);
+        let marks = &line[..start];
+        let body = line[start..].trim_end();
+        let quotes = marks.matches('>').count();
+        let after_quotes = marks.rfind('>').map_or(marks, |q| {
+            let rest = &marks[q + 1..];
+            rest.strip_prefix(' ').unwrap_or(rest)
+        });
+        let after_quotes = after_quotes.split('|').next().unwrap_or("");
+        // A list item's text: its marker is indent to the lines under it.
+        let listed = after_quotes.trim().is_empty();
+        let indent = if listed {
+            0
+        } else {
+            after_quotes.chars().count()
+        };
+        // Four spaces in is code, unless it's a paragraph's next line.
+        let code = listed && after_quotes.len() > 3;
+        let new_item = !listed;
+        let mut began = None;
+        if !marks.contains(['#', '|']) && !code {
+            let in_paragraph =
+                !new_item && paragraph.is_some_and(|(q, i)| inside(line, q, i).is_some());
+            began = if body.starts_with("<!--") && !body.starts_with("<!--[") {
+                Some(Ends::Comment)
+            } else if let Some((c, n)) = fence(body) {
+                Some(Ends::Fence(c, n))
+            } else {
+                html_block(body, in_paragraph).map(|raw| if raw { Ends::Raw } else { Ends::Blank })
+            };
+        }
+        if here {
+            return matches!(began, Some(Ends::Blank | Ends::Raw));
+        }
+        let text_line = !body.is_empty() && began.is_none() && !marks.contains('#') && !code;
+        paragraph = match paragraph {
+            Some(p) if text_line && !new_item && quotes <= p.0 => Some(p),
+            _ => text_line.then_some((quotes, indent)),
+        };
+        open = match began {
+            Some(Ends::Raw) if closes_raw(body) => None,
+            Some(Ends::Comment) if body[4..].contains("-->") => None,
+            Some(ends) => Some(Open {
+                quotes,
+                indent,
+                ends,
+            }),
+            None => None,
+        };
+        from = to + 1;
+    }
+}
+
+/// What a line says inside `quotes` quotes and `indent` in: nothing when it isn't.
+fn inside(line: &str, quotes: usize, indent: usize) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..quotes {
+        rest = rest.trim_start_matches(' ').strip_prefix('>')?;
+        rest = rest.strip_prefix(' ').unwrap_or(rest);
+    }
+    let spaces = rest.len() - rest.trim_start_matches(' ').len();
+    (spaces >= indent || rest.trim().is_empty()).then(|| &rest[indent.min(rest.len())..])
+}
+
+/// Whether a line begins an HTML block, and whether it's one that runs to a closing tag.
+fn html_block(line: &str, in_paragraph: bool) -> Option<bool> {
+    let rest = line.strip_prefix('<')?;
+    let name_at = rest.strip_prefix('/').unwrap_or(rest);
+    let n = name_at
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    let name = name_at[..n].to_ascii_lowercase();
+    let after = name_at[n..].chars().next();
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !(after.is_none_or(char::is_whitespace) || matches!(after, Some('>' | '/')))
+    {
+        return None;
+    }
+    if HTML_RAW.contains(&name.as_str()) && !rest.starts_with('/') {
+        return Some(true);
+    }
+    if HTML_BLOCKS.contains(&format!(" {name} ")) {
+        return Some(false);
+    }
+    // Any other tag, alone on a line that starts a paragraph.
+    let alone = rest.ends_with('>') && !rest[..rest.len() - 1].contains(['<', '>']);
+    (alone && !in_paragraph).then_some(false)
+}
+
+fn closes_raw(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    HTML_RAW.iter().any(|t| line.contains(&format!("</{t}>")))
 }
 
 fn outside_comments(line: &str) -> String {

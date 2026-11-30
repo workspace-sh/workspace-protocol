@@ -38,6 +38,10 @@ Galway: <!--[kept geo/place {:q "Galway"} :at #inst "2026-11-25T09:00:00Z"]-->53
 - **A marker without a time** is a place that hasn't run yet, as a
   person writes one: `<!--[kept geo/place {:q "Cork"}]-->…<!--[kept/end]-->`.
 - **In a table row,** a `|` in a marker's inputs is written `\u007c`.
+- **In an HTML block** (a `<summary>`, a `<div>`), where Markdown isn't
+  read, a value is written as HTML: `<strong>42</strong>`, `&lt;`, and a
+  line break as `<br>`. A template that needs lines of its own can't go
+  there.
 - **Code is never read.** A marker or an action inside a fenced block or
   an inline code span is text about actions, so a document can explain
   them without running anything.
