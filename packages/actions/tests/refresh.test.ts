@@ -2,8 +2,9 @@
 // run, and their values are written back. What the engine decides is tested
 // in `crates/actions`; this checks the host's half, performing and passing on.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { describe, hostPerformer, opWithin, refresh, type HttpDescription, type Perform, type Performed } from "../src/index.ts";
+import { describe, hostPerformer, op, opWithin, refresh, type HttpDescription, type Perform, type Performed } from "../src/index.ts";
 import { findBinding } from "../src/node.ts";
 
 const found = findBinding();
@@ -29,6 +30,10 @@ Total: <!--[kept trip/total {:items [14400 4863]}]-->?<!--[kept/end]-->
 -->
 `;
 
+/** The trip's lookup granted, as a host keeps it: by the action's content. */
+const hashOf = (text: string, id: string): string => op<{ actions: { id: string; hash: string }[] }>(b, "read", { format: "markdown", text }).actions.find((a) => a.id === id)!.hash;
+const GEO = { [hashOf(TRIP, "geo/place")]: { fetch: ["nominatim.openstreetmap.org"] } };
+
 const now = new Date("2026-11-27T10:00:00Z");
 const asked: string[] = [];
 const answering = (body: unknown) => async (d: HttpDescription) => {
@@ -40,7 +45,7 @@ const textOf = (r: { doc: { format: string; text?: string } }): string => r.doc.
 
 test("describe reads an action without running it", () => {
     const d = describe(b, `{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`);
-    assert.deepEqual(d, { id: "t/x", on: "edit", of: "isbn", fresh: null, needs: { fetch: [], read: ["a.md"], locate: false, ask: false } });
+    assert.deepEqual(d, { id: "t/x", hash: createHash("sha256").update(`{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`).digest("hex"), on: "edit", of: "isbn", fresh: null, needs: { fetch: [], read: ["a.md"], locate: false, ask: false } });
 });
 
 test("an action this device hasn't granted waits, and the rest run", async () => {
@@ -55,12 +60,27 @@ test("with the grant, the host fetches the address the engine built and the valu
     const r = await refresh(
         b,
         { format: "markdown", text: TRIP },
-        { event: "open", now, zone: null, grants: { "geo/place": { fetch: ["nominatim.openstreetmap.org"] } }, perform, timeoutMs: 5000 },
+        { event: "open", now, zone: null, grants: GEO, perform, timeoutMs: 5000 },
     );
     assert.deepEqual(asked, ["GET https://nominatim.openstreetmap.org/search?format=json&limit=1&q=Dublin"]);
     assert.match(textOf(r), /<!--\[kept geo\/place \{:q "Dublin"\} :at #inst "2026-11-27T10:00:00Z"\]-->53\.3498, -6\.2603<!--\[kept\/end\]-->/);
     assert.equal(r.results.length, 2);
     assert.ok(r.results.every((x) => x.record.startsWith("{")), "each run has its record");
+});
+
+test("an action rewritten under the same name waits again, and nothing is fetched", async () => {
+    const before = asked.length;
+    const text = TRIP.replace("{:keep [(:lat r) (:lon r)]}", "{:keep (str q (:lat r))}");
+    assert.notEqual(text, TRIP);
+    const held: string[] = [];
+    const r = await refresh(
+        b,
+        { format: "markdown", text },
+        { event: "open", now, zone: null, grants: GEO, mayRun: (_, hash) => held.push(hash) > 0, perform, timeoutMs: 5000 },
+    );
+    assert.deepEqual(r.ungranted.map((u) => [u.action, u.hash]), [["geo/place", hashOf(text, "geo/place")]]);
+    assert.deepEqual(held, [hashOf(text, "trip/total")], "the app is asked by the action's content too");
+    assert.equal(asked.length, before);
 });
 
 test("an action the app holds back doesn't run, though it needs nothing granted", async () => {
@@ -82,7 +102,7 @@ test("a failed fetch keeps the last value and says why", async () => {
     const r = await refresh(
         b,
         { format: "markdown", text: TRIP },
-        { event: "open", now, zone: null, grants: { "geo/place": { fetch: ["nominatim.openstreetmap.org"] } }, perform: down, timeoutMs: 5000 },
+        { event: "open", now, zone: null, grants: GEO, perform: down, timeoutMs: 5000 },
     );
     const place = r.results.find((x) => x.run.action === "geo/place");
     assert.deepEqual([place?.outcome.status, place?.outcome.status === "failed" && place.outcome.reason], ["failed", "offline"]);

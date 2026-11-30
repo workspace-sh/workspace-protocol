@@ -20,10 +20,14 @@ export interface RefreshOptions {
     zone: string | null;
     /** What the app knows about a run: its locale, the member, the device. Every run's `ctx` starts from it. */
     ctx?: Record<string, unknown>;
-    /** What this device grants each action, by id. */
+    /**
+     * What this device grants each action of this document, by the action's
+     * `hash`. Never by its id: that's only a name, and a rewritten action
+     * keeps it.
+     */
     grants: Record<string, Partial<Needs>>;
-    /** Whether an action may run at all here, whatever it needs: every one, when not given. */
-    mayRun?: (action: string) => boolean;
+    /** Whether an action (its id, and its `hash`) may run at all here, whatever it needs: every one, when not given. */
+    mayRun?: (action: string, hash: string) => boolean;
     perform: Perform;
     /** Each run's timeout. */
     timeoutMs: number;
@@ -47,6 +51,7 @@ export interface Problem {
 
 export interface Ungranted extends Needs {
     action: string;
+    hash: string;
     /** The places waiting on it. */
     keys: string[];
 }
@@ -94,7 +99,7 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
     }
     const heldHere: Held[] = [];
     for (const run of planned.runs) {
-        if (o.mayRun && !o.mayRun(run.action)) continue;
+        if (o.mayRun && !o.mayRun(run.action, run.hash)) continue;
         if (changed && o.changes) {
             const { log, doc: id } = o.changes;
             const until = log.heldUntil(id, run.key, describe(b, run.edn).fresh !== null, at);
