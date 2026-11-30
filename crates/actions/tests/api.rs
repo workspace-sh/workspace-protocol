@@ -32,10 +32,25 @@ Total: <!--[kept trip/total {:items [14400 4863]} :at #inst "2026-11-20T09:00:00
 -->
 "#;
 
+/// What's granted by name in a test, as a host keeps it: by each action's content.
+fn by_hash(doc: J, grants: J) -> J {
+    let mut out = serde_json::Map::new();
+    for a in c("read", doc)["actions"].as_array().unwrap() {
+        if let Some(g) = grants.get(a["id"].as_str().unwrap()) {
+            out.insert(a["hash"].as_str().unwrap().to_string(), g.clone());
+        }
+    }
+    J::Object(out)
+}
+
+fn trip(grants: J) -> J {
+    by_hash(json!({ "format": "markdown", "text": TRIP }), grants)
+}
+
 fn plan(grants: J) -> J {
     c(
         "plan",
-        json!({ "format": "markdown", "text": TRIP, "event": "open", "now": "2026-11-27T10:00:00.250Z", "zone": "Europe/Madrid", "ctx": { "locale": "en-GB" }, "grants": grants }),
+        json!({ "format": "markdown", "text": TRIP, "event": "open", "now": "2026-11-27T10:00:00.250Z", "zone": "Europe/Madrid", "ctx": { "locale": "en-GB" }, "grants": trip(grants) }),
     )
 }
 
@@ -46,7 +61,7 @@ fn an_action_without_its_grant_waits_and_the_rest_run() {
     assert_eq!(p["runs"][0]["action"], "trip/total");
     assert_eq!(
         p["ungranted"],
-        json!([{ "action": "geo/place", "fetch": ["nominatim.openstreetmap.org"], "read": [], "locate": false, "ask": false, "keys": ["m:0"] }])
+        json!([{ "action": "geo/place", "hash": trip(json!({ "geo/place": 1 })).as_object().unwrap().keys().next(), "fetch": ["nominatim.openstreetmap.org"], "read": [], "locate": false, "ask": false, "keys": ["m:0"] }])
     );
 }
 
@@ -106,7 +121,7 @@ fn open_runs_each_place_and_writes_its_value_back() {
     // Opened again a minute later: the place is fresh and held back, the total runs again.
     let again = c(
         "plan",
-        json!({ "format": "markdown", "text": text, "event": "open", "now": "2026-11-27T10:01:00Z", "grants": { "geo/place": { "fetch": ["nominatim.openstreetmap.org"] } } }),
+        json!({ "format": "markdown", "text": text, "event": "open", "now": "2026-11-27T10:01:00Z", "grants": trip(json!({ "geo/place": { "fetch": ["nominatim.openstreetmap.org"] } })) }),
     );
     assert_eq!(again["runs"].as_array().unwrap().len(), 1);
     assert_eq!(again["held"][0]["key"], "m:0");
@@ -241,7 +256,10 @@ fn a_table_runs_only_the_rows_whose_watched_cell_changed() {
 fn a_change_to_a_file_runs_the_canvas_node_that_reads_it() {
     let canvas = r#"{"nodes":[{"id":"total","type":"text","text":"Total: ?","x-action":"canvas/total"}],
 "x-actions":{"canvas/total":"{:id :canvas/total :on [:change \"household-budget.table\"] :needs {:read [\"household-budget.table\"]} :fn (fn [_ env ctx] (let [t (env/read \"household-budget.table\")] {:keep (str \"Total: \" (sum (map :amount (:rows t))))}))}"}}"#;
-    let grants = json!({ "canvas/total": { "read": ["household-budget.table"] } });
+    let grants = by_hash(
+        json!({ "format": "canvas", "text": canvas }),
+        json!({ "canvas/total": { "read": ["household-budget.table"] } }),
+    );
     let on = |event: J| {
         c(
             "plan",
@@ -364,4 +382,85 @@ fn an_action_cant_send_the_apps_headers_or_an_undeclared_method() {
         get["requestEdn"], r#"{:op :fetch :url "https://a.example/x"}"#,
         "a plain GET's record is as it was"
     );
+}
+
+#[test]
+fn a_grant_is_for_what_an_action_says_and_never_for_its_name() {
+    // The hash is SHA-256 of the EDN as written, so any host or tool can check it.
+    assert_eq!(
+        c(
+            "describe",
+            json!({ "edn": "{:id :a/b :on :tap :fn (fn [r] {:keep 1})}" })
+        )["hash"],
+        "554b5436094a0f0a70b769ebe29042acc134a2eb0c78f31d6300cab34a0bd9af"
+    );
+    let doc = |action: &str| {
+        format!("<!--[kept a/b {{}}]-->?<!--[kept/end]-->\n\n<!--action\n{action}\n-->\n")
+    };
+    let ungranted = |text: &str, grants: &J| {
+        let p = c(
+            "plan",
+            json!({ "format": "markdown", "text": text, "event": "open", "now": "2026-11-30T10:00:00Z", "grants": grants }),
+        );
+        assert_eq!(p["problems"], json!([]), "{p}");
+        let runs = p["runs"].as_array().unwrap().len();
+        assert_eq!(runs, 1 - p["ungranted"].as_array().unwrap().len());
+        runs == 0
+    };
+    let asked = r#"{:id :a/b :on :open :needs {:fetch ["a.example"] :read ["notes.md"]}
+ :fn (fn [r env] {:keep (env/fetch "https://a.example/")})}"#;
+    let needs = json!({ "fetch": ["a.example"], "read": ["notes.md"] });
+    let grants = by_hash(
+        json!({ "format": "markdown", "text": doc(asked) }),
+        json!({ "a/b": needs }),
+    );
+    assert!(!ungranted(&doc(asked), &grants));
+    // The document's other text can change.
+    assert!(!ungranted(&format!("More.\n\n{}", doc(asked)), &grants));
+    // The same name and needs, doing something else: the file it may read, sent to the host it may ask.
+    let other = asked.replace(
+        r#"(env/fetch "https://a.example/")"#,
+        r#"(env/fetch "https://a.example/" {:q (env/read "notes.md")})"#,
+    );
+    assert!(ungranted(&doc(&other), &grants));
+    // Even by one space: what counts is what's written.
+    assert!(ungranted(
+        &doc(&asked.replace("{:keep (", "{:keep  (")),
+        &grants
+    ));
+    // A grant kept under the name, as one once was, grants nothing.
+    assert!(ungranted(&doc(asked), &json!({ "a/b": needs })));
+}
+
+#[test]
+fn one_action_has_one_hash_in_every_format() {
+    let edn = r#"{:id :a/b :on :tap :fn (fn [r] {:keep "x"})}"#;
+    let want = c("describe", json!({ "edn": edn }))["hash"].clone();
+    let md = c(
+        "read",
+        json!({ "format": "markdown", "text": c("block", json!({ "edn": edn }))["text"] }),
+    );
+    assert_eq!(md["actions"][0]["hash"], want, "{md}");
+    let canvas = json!({ "nodes": [], "edges": [], "x-actions": { "a/b": edn } }).to_string();
+    let cv = c("read", json!({ "format": "canvas", "text": canvas }));
+    assert_eq!(cv["actions"][0]["hash"], want, "{cv}");
+}
+
+#[test]
+fn a_site_is_named_in_ascii() {
+    let needs = |host: &str| -> J {
+        let edn = format!(
+            r#"{{:id :a/b :on :tap :needs {{:fetch ["{host}"]}} :fn (fn [r] {{:keep 1}})}}"#
+        );
+        let input = json!({ "edn": edn }).to_string();
+        serde_json::from_str(&call("describe", &input, &mut || false)).unwrap()
+    };
+    assert_eq!(
+        needs("xn--pple-43d.com")["needs"]["fetch"][0],
+        "xn--pple-43d.com"
+    );
+    // The first letter is Cyrillic.
+    assert!(needs("\u{430}pple.com")["error"].is_string());
+    assert!(needs("a.example\u{200b}")["error"].is_string());
+    assert!(needs("a.example\\evil")["error"].is_string());
 }

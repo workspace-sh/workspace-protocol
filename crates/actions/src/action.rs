@@ -43,6 +43,8 @@ pub struct Limits {
     /// A value is counted once however many names it has, and given back when
     /// nothing names it any more.
     pub max_run_bytes: Option<u64>,
+    /// The bytes what a run keeps, or shows, may take as EDN.
+    pub max_kept_bytes: usize,
 }
 
 impl Default for Limits {
@@ -51,6 +53,7 @@ impl Default for Limits {
             stack_bytes: 256 * 1024,
             max_bytes: Some(256 * 1024 * 1024),
             max_run_bytes: Some(256 * 1024 * 1024),
+            max_kept_bytes: crate::size::KEPT_BYTES,
         }
     }
 }
@@ -226,7 +229,14 @@ fn fetch_entries(v: &Value) -> Result<Vec<String>, String> {
     let (Value::Vector(xs) | Value::List(xs) | Value::Set(xs)) = v else {
         return Err(bad());
     };
-    let is_host = |h: &str| !h.is_empty() && !h.contains(['/', ':', '?', '#', '@']);
+    // ASCII alone, so what a person is asked to allow is the name as it is: a
+    // name in another script is written as DNS carries it (`xn--…`), and can't
+    // pass for one it looks like.
+    let is_host = |h: &str| {
+        !h.is_empty()
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
     xs.iter()
         .map(|x| match x {
             Value::Str(s) => match s.split_once(' ') {
@@ -529,7 +539,23 @@ pub fn run(
     let asked = std::mem::take(&mut m.asked);
     match result {
         Ok(v) => match result_parts(v) {
-            Ok((keep, show)) => Outcome::Done { keep, show, asked },
+            Ok((keep, show)) => {
+                let cap = limits.max_kept_bytes;
+                let large = |v: &Option<Value>, what| {
+                    v.as_ref()
+                        .filter(|v| crate::size::over(v, cap))
+                        .map(|_| crate::size::too_large(what, cap))
+                };
+                match large(&keep, "what it keeps").or_else(|| large(&show, "what it shows")) {
+                    None => Outcome::Done { keep, show, asked },
+                    Some(message) => Outcome::Failed {
+                        reason: "limit".into(),
+                        message,
+                        suggestions: vec![],
+                        asked,
+                    },
+                }
+            }
             Err(message) => Outcome::Failed {
                 reason: "failed".into(),
                 message,

@@ -18,8 +18,9 @@ use workspace_edn::{print, read, Value};
 
 use crate::action::{answer_of, parse_action, read_input, run, Limits, Needs, Outcome};
 use crate::json::{from_json, read_json, to_json};
-use crate::place::{Doc, Problem, Update};
+use crate::place::{content_hash, Doc, Problem, Update};
 use crate::plan::{plan, Event};
+use crate::size::READ_BYTES;
 use crate::trigger::Trigger;
 use crate::{canvas, markdown, table};
 
@@ -130,7 +131,9 @@ fn describe(edn: &str) -> Result<J, String> {
         Trigger::Cron(..) => ("cron", None),
         Trigger::Unknown(_) => ("unknown", None),
     };
-    Ok(json!({ "id": a.id, "on": on, "of": of, "fresh": a.fresh, "needs": needs_json(&a.needs) }))
+    Ok(
+        json!({ "id": a.id, "hash": content_hash(edn), "on": on, "of": of, "fresh": a.fresh, "needs": needs_json(&a.needs) }),
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -160,7 +163,7 @@ fn problems_json(problems: &[Problem]) -> J {
 
 fn doc_json(doc: &Doc) -> J {
     json!({
-        "actions": doc.actions.iter().map(|a| json!({ "id": a.id, "edn": a.edn })).collect::<Vec<_>>(),
+        "actions": doc.actions.iter().map(|a| json!({ "id": a.id, "hash": content_hash(&a.edn), "edn": a.edn })).collect::<Vec<_>>(),
         "places": doc.places.iter().map(|p| json!({
             "key": p.key, "action": p.action, "inputs": print(&p.inputs), "at": p.at,
             "value": to_json(&p.value), "edited": p.edited, "apart": p.apart, "marker": p.marker,
@@ -213,12 +216,12 @@ fn plan_op(input: &J) -> Result<J, String> {
         &event,
         now,
         zone,
-        &|id| needs_of(grants.and_then(|g| g.get(id))),
+        &|hash| needs_of(grants.and_then(|g| g.get(hash))),
         &base,
     );
     Ok(json!({
         "runs": p.runs.iter().map(|r| json!({
-            "key": r.key, "action": r.action, "edn": r.edn,
+            "key": r.key, "action": r.action, "hash": r.hash, "edn": r.edn,
             "inputs": print(&r.request),
             "input": print(&Value::Map(vec![
                 (Value::Keyword("request".into()), r.request.clone()),
@@ -233,6 +236,7 @@ fn plan_op(input: &J) -> Result<J, String> {
         "ungranted": p.ungranted.iter().map(|u| {
             let mut j = needs_json(&u.missing);
             j["action"] = json!(u.action);
+            j["hash"] = json!(u.hash);
             j["keys"] = json!(u.keys);
             j
         }).collect::<Vec<_>>(),
@@ -268,13 +272,13 @@ fn apply_op(input: &J) -> Result<J, String> {
             Ok(json!({ "text": text, "skipped": skipped, "problems": problems_json(&problems) }))
         }
         "canvas" => {
-            let (text, skipped) = canvas::apply(text(input, "text")?, &updates);
-            Ok(json!({ "text": text, "skipped": skipped }))
+            let (text, skipped, problems) = canvas::apply_reporting(text(input, "text")?, &updates);
+            Ok(json!({ "text": text, "skipped": skipped, "problems": problems_json(&problems) }))
         }
         "table" => {
-            let (rows, skipped) =
-                table::apply(text(input, "schema")?, text(input, "rows")?, &updates);
-            Ok(json!({ "rows": rows, "skipped": skipped }))
+            let (rows, skipped, problems) =
+                table::apply_reporting(text(input, "schema")?, text(input, "rows")?, &updates);
+            Ok(json!({ "rows": rows, "skipped": skipped, "problems": problems_json(&problems) }))
         }
         other => Err(format!("{other:?} isn't a format that keeps actions")),
     }
@@ -302,6 +306,31 @@ fn pairs(input: &J) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
+/// What this device lets a run hold and keep: `{"limits": {"heldBytes": …,
+/// "keptBytes": …}}`. A device may lower a limit, never raise it.
+fn limits_of(input: &J) -> Result<Limits, String> {
+    let mut limits = Limits::default();
+    let Some(asked) = input.get("limits").filter(|l| !l.is_null()) else {
+        return Ok(limits);
+    };
+    let bytes = |name: &str| match asked.get(name).filter(|n| !n.is_null()) {
+        None => Ok(None),
+        Some(n) => n
+            .as_u64()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| format!("limits.{name} is a whole number of bytes, more than 0")),
+    };
+    if let Some(held) = bytes("heldBytes")? {
+        limits.max_run_bytes = limits.max_run_bytes.map(|m| m.min(held));
+        limits.max_bytes = limits.max_bytes.map(|m| m.min(held));
+    }
+    if let Some(kept) = bytes("keptBytes")? {
+        limits.max_kept_bytes = limits.max_kept_bytes.min(kept as usize);
+    }
+    Ok(limits)
+}
+
 fn outcome_of(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<(Outcome, Needs), String> {
     let action = parse_action(text(input, "edn")?).map_err(|e| e.to_string())?;
     let mut run_input = read_input(input.get("input").and_then(J::as_str).unwrap_or("{}"))?;
@@ -317,7 +346,7 @@ fn outcome_of(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<(Outcome
         .get("maxRequests")
         .and_then(J::as_u64)
         .map_or(MAX_REQUESTS, |n| n as usize);
-    let outcome = match run(&action, &run_input, Limits::default(), interrupt) {
+    let outcome = match run(&action, &run_input, limits_of(input)?, interrupt) {
         Outcome::Needs { asked, .. } if answers.len() >= max => Outcome::Failed {
             reason: "limit".into(),
             message: format!("it made more than {max} requests"),
@@ -359,6 +388,9 @@ fn run_op(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String> {
             if let Some(href) = href(request) {
                 j["http"] = http(request, &href, &granted, fetch_timeout);
                 j["href"] = json!(href);
+            }
+            if matches!(get(request, "op"), Some(Value::Keyword(k)) if k == "read") {
+                j["maxBytes"] = json!(READ_BYTES);
             }
             json!({ "status": "needs", "requestEdn": print(request), "request": j, "asked": asked(a) })
         }
@@ -558,7 +590,16 @@ fn answer_op(input: &J) -> Result<J, String> {
             failed("error", format!("{host} answered {status}"))
         }
     } else if let Some(t) = input.get("table") {
-        value(table_shape(t)?)
+        match table_bytes(t) > READ_BYTES {
+            true => failed("error", read_too_large()),
+            false => value(table_shape(t)?),
+        }
+    } else if input
+        .get("text")
+        .and_then(J::as_str)
+        .is_some_and(|t| t.len() as u64 > READ_BYTES)
+    {
+        failed("error", read_too_large())
     } else if let Some(text) = input.get("text").and_then(J::as_str) {
         let path = match get(&request, "path") {
             Some(Value::Str(p)) => p.to_ascii_lowercase(),
@@ -575,6 +616,30 @@ fn answer_op(input: &J) -> Result<J, String> {
         return Err("an answer has failed, status and body, text, table, or value".into());
     };
     Ok(json!({ "answerEdn": print(&answer) }))
+}
+
+fn read_too_large() -> String {
+    format!(
+        "the file is larger than {} MB, the most an action may read",
+        READ_BYTES / 1024 / 1024
+    )
+}
+
+/// What a `.table` takes as text: every table's schema and rows.
+fn table_bytes(t: &J) -> u64 {
+    let len = |j: &J| j.as_str().map_or(0, str::len) as u64;
+    let tables = t.get("tables").and_then(J::as_array).into_iter().flatten();
+    tables
+        .map(|t| {
+            t.get("schema").map_or(0, len)
+                + t.get("rows")
+                    .and_then(J::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(len)
+                    .sum::<u64>()
+        })
+        .sum()
 }
 
 /// What `env/read` gives for a `.table` (`docs/actions/reference.md`,

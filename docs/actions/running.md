@@ -72,7 +72,8 @@ when a run already landed within its window:
 | `[:at …]` | That moment: once it has run, never again |
 | `[:cron …]` | The slot: the run for 09:00 covers 09:00 until the next slot |
 | `[:cron … :tz :local]` | The slot, for each member |
-| `:open`, `:tap`, `[:edit …]`, `[:change …]` | No window: each one is its own run, on the device where it happened |
+| `[:change …]` | `:fresh`, or a minute when none is given; never less than ten seconds |
+| `:open`, `:tap`, `[:edit …]` | No window: each one is its own run, on the device where it happened |
 
 This holds for every runner, Lighthouses included.
 
@@ -80,6 +81,55 @@ Two devices can still start the same run before either sees the
 other's record. Both results are ordinary edits. The one later in the
 log's order stands, and the other is history. At most once per window is
 the aim, not a promise, without a node that's always on.
+
+## Changes
+
+A run on a change can write a file that another action watches, and its
+run a file the first one watches. Left alone they'd run without end, and
+in a workspace every run would reach every member. Decided 30 Nov 2026,
+before any app runs them for anyone else:
+
+- **A run's own write raises nothing in its own document:** neither
+  `[:change …]` nor `[:edit …]`, directly or by way of another action
+  there.
+- **A run on a change waits.** For its `:fresh`, or a minute when none
+  is given, and never less than ten seconds. The time in the marker holds
+  it on every device; each device also keeps its own, since a run that
+  failed writes no time, and a document can say any. A time more than a
+  minute ahead is no record of a run.
+- **A change that comes meanwhile isn't lost.** The runner runs the action
+  once the wait is over.
+- **A chain stops.** A runner knows which files its own runs wrote. A
+  change its runs caused may lead to at most three, one after another,
+  then nothing runs on it, and the values it would have made are marked
+  as out of date, until a person
+  changes the file or ten minutes pass. Several devices can each carry a
+  chain on; the wait bounds that to one run a minute for each place.
+
+## How much may be kept
+
+What a run keeps is in the file, so in every member's copy of it and in
+the workspace's log. Decided 30 Nov 2026; the sizes are a starting point.
+
+- **One value: 64 KB,** as EDN, and as it's written: Markdown's escapes
+  and JSON's can make it larger. What a run shows is held to the same.
+  One past it fails as `:limit` and writes nothing. It's measured before
+  it's printed.
+- **A document's values together: 1 MB,** as written, their markers,
+  inputs and templates counted. One that would pass it isn't written. A
+  document already past it may only shrink. A `.table` has no such total:
+  each of its cells has its own limit, and its rows are its own.
+- **A runner writing a value back checks too,** so none is written by
+  mistake.
+- **A runner may lower a limit, never raise it.** On a phone, what a run
+  may hold is 64 MB.
+- **A document can't read itself,** by any path that leads to it, or each
+  run would keep the last one's text as well as its own.
+- **A file or a `.table` read is at most 5 MB** as text, a `.table`'s
+  schemas and rows together. The runner checks before it reads, and the
+  engine again.
+
+A value can still grow from its own last one (`:last`), as far as its limit.
 
 ## When a run happens
 

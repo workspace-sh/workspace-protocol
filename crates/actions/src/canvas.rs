@@ -21,6 +21,7 @@ use crate::action::parse_action;
 use crate::json::{from_json, to_json};
 use crate::jsonspan::{apply_edits, items, members, set_member};
 use crate::place::{Defined, Doc, Place, Problem, Update};
+use crate::size::{over, too_large, Budget, KEPT_BYTES};
 
 struct Node {
     place: Place,
@@ -35,8 +36,19 @@ pub fn read_doc(text: &str) -> Doc {
 /// `text` with each update's value written into its node. A node that has
 /// changed since the run began is left as it is, and its key returned.
 pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
+    let (out, skipped, _) = apply_reporting(text, updates);
+    (out, skipped)
+}
+
+/// As `apply`, with the nodes whose value is too large to keep, and why. They
+/// are left as they were too.
+pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, Vec<Problem>) {
     let (_, nodes) = scan(text);
     let mut skipped = Vec::new();
+    let mut problems = Vec::new();
+    let was =
+        |n: &Node| crate::markdown::plain_text(&n.place.value).len() + print(&n.place.inputs).len();
+    let mut budget = Budget::new(nodes.iter().map(was).sum());
     let mut edits = Vec::new();
     for u in updates {
         let found = nodes
@@ -53,7 +65,26 @@ pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
         if u.inputs != Value::Nil {
             kept.insert("from".into(), to_json(&u.inputs));
         }
-        let text_json = J::String(crate::markdown::plain_text(&u.keep));
+        let sized = if over(&u.keep, KEPT_BYTES) {
+            Err(too_large("the value", KEPT_BYTES))
+        } else {
+            let value = J::String(crate::markdown::plain_text(&u.keep));
+            let now = value.to_string().len();
+            if now > KEPT_BYTES {
+                Err(too_large("the value, as it's written,", KEPT_BYTES))
+            } else {
+                budget
+                    .take(was(node), now + print(&u.inputs).len())
+                    .map(|()| value)
+            }
+        };
+        let text_json = match sized {
+            Ok(v) => v,
+            Err(message) => {
+                problems.push(problem(u.key.clone(), message));
+                continue;
+            }
+        };
         // Two edits to one object: the second is found in the text the first leaves.
         let one = set_member(text, node.start, "text", &text_json.to_string());
         let two = set_member(text, node.start, "x-kept", &J::Object(kept).to_string());
@@ -65,7 +96,7 @@ pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
             _ => skipped.push(u.key.clone()),
         }
     }
-    (apply_edits(text, edits), skipped)
+    (apply_edits(text, edits), skipped, problems)
 }
 
 fn problem(about: impl Into<String>, message: impl Into<String>) -> Problem {

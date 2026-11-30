@@ -8,9 +8,10 @@
 //! | `[:at …]` | That moment: once it has run, never again |
 //! | `[:cron …]` | The slot: the run for 09:00 covers 09:00 until the next slot |
 //! | `[:cron … :tz :local]` | The slot, for each member |
-//! | document triggers | No window: each one is its own run |
+//! | `[:change …]` | `:fresh`, or a minute; never less than ten seconds |
+//! | other document triggers | No window: each one is its own run |
 
-use jiff::{Span, Timestamp, Zoned};
+use jiff::{SignedDuration, Span, Timestamp, Zoned};
 
 use crate::trigger::Trigger;
 
@@ -26,6 +27,12 @@ pub enum Due {
     },
 }
 
+/// How long an action that gives no `:fresh` waits between runs on a change:
+/// a run writes a file, and another action may watch it.
+pub const CHANGE_FLOOR: SignedDuration = SignedDuration::from_secs(60);
+/// And how long one that does, however short its `:fresh`.
+pub const CHANGE_LEAST: SignedDuration = SignedDuration::from_secs(10);
+
 /// Whether an action is due at `now`. `last_run` is the moment of the latest
 /// run record (the `kept` marker's time, or the run record in the workspace's
 /// log): for a clock, the slot that run was for. `fresh` is the action's
@@ -33,7 +40,9 @@ pub enum Due {
 /// needed only for `:tz :local`.
 ///
 /// A document trigger (`:open`, `:tap`, `[:edit …]`, `[:change …]`) is due
-/// when its event happens; this answers only whether `:fresh` holds it back.
+/// when its event happens; this answers only whether `:fresh` holds it back,
+/// and for `[:change …]`, which a run on another device may have caused,
+/// whether one ran too short a time ago.
 pub fn due(
     trigger: &Trigger,
     fresh: Option<&str>,
@@ -41,6 +50,12 @@ pub fn due(
     now: Timestamp,
     local_zone: Option<&str>,
 ) -> Result<Due, String> {
+    // A record from the future (written by hand, or by a clock far ahead) is no record of a run: a device
+    // keeps its own floor too. One a little ahead is another device's clock.
+    let last_run = match trigger {
+        Trigger::Change(_) => last_run.filter(|l| l.duration_since(now) <= CHANGE_FLOOR),
+        _ => last_run,
+    };
     if let (Some(fresh), Some(last)) = (fresh, last_run) {
         let until = add_duration(last, fresh)?;
         if now < until {
@@ -80,7 +95,24 @@ pub fn due(
             until: None,
             why: "this version doesn't know the trigger",
         }),
-        Trigger::None | Trigger::Open | Trigger::Tap | Trigger::Edit(_) | Trigger::Change(_) => {
+        Trigger::Change(_) => {
+            let floor = if fresh.is_some() {
+                CHANGE_LEAST
+            } else {
+                CHANGE_FLOOR
+            };
+            match last_run
+                .and_then(|l| l.checked_add(floor).ok())
+                .filter(|until| now < *until)
+            {
+                Some(until) => Ok(Due::Later {
+                    until: Some(until),
+                    why: "it ran on a change a moment ago; this change waits for its next run",
+                }),
+                None => Ok(Due::Now { slot: None }),
+            }
+        }
+        Trigger::None | Trigger::Open | Trigger::Tap | Trigger::Edit(_) => {
             Ok(Due::Now { slot: None })
         }
     }

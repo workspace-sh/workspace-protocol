@@ -13,6 +13,7 @@ workspace-edn = { git = "https://github.com/workspace-sh/table-file-format", rev
 jiff = "0.2"
 # Already in the tree through workspace-edn, with the same features, so it is built once.
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+hmac-sha256 = { version = "1", default-features = false }
 
 [profile.release]
 opt-level = 3

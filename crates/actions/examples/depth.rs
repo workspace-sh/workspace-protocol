@@ -25,6 +25,7 @@ fn main() {
                     stack_bytes: depth * 1024,
                     max_bytes: None,
                     max_run_bytes: None,
+                    ..Limits::default()
                 },
                 &mut || false,
             );

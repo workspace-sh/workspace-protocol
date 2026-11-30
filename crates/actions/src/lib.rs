@@ -17,6 +17,7 @@ pub mod jsonspan;
 pub mod markdown;
 pub mod place;
 pub mod plan;
+pub mod size;
 pub mod table;
 pub mod template;
 pub mod trigger;

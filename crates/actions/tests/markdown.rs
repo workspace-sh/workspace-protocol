@@ -426,6 +426,22 @@ fn a_place_in_a_table_row_says_so() {
 }
 
 #[test]
+fn a_value_that_starts_its_line_is_in_it() {
+    // So that a view marks it, and a tap can run it the first time.
+    for (text, apart) in [
+        ("<!--[kept a/b]-->tap me<!--[kept/end]-->", false),
+        ("<!--[kept a/b]-->0<!--[kept/end]--> coffees", false),
+        ("- <!--[kept a/b]-->0<!--[kept/end]-->", false),
+        ("> <!--[kept a/b]-->0<!--[kept/end]-->", false),
+        ("## <!--[kept a/b]-->0<!--[kept/end]-->", false),
+        ("<!--[kept a/b]-->\n<!--[kept/end]-->", true),
+        ("<!--[kept a/b]-->\ntwo\n<!--[kept/end]-->", true),
+    ] {
+        assert_eq!(read_doc(text).places[0].apart, apart, "{text}");
+    }
+}
+
+#[test]
 fn a_value_in_an_html_block_is_html() {
     let put = |doc: &str, v: &str| {
         let d = read_doc(doc);
