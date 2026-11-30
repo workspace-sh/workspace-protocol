@@ -172,7 +172,7 @@ pub fn plan(
         problems: doc.problems.clone(),
         ..Plan::default()
     };
-    for place in &doc.places {
+    for place in doc.places.iter().filter(|p| !p.edited) {
         let Some(defined) = doc.action(&place.action) else {
             out.problems.push(Problem {
                 about: place.key.clone(),

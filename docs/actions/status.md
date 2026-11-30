@@ -66,10 +66,21 @@ Decided 26 Nov 2026:
 - **One native library in Workspace's apps:** the table core and the
   actions engine are built together, so the shared core is in an app once.
 
+Decided 29 Nov 2026:
+
+- **Values that start a line** have only a closing marker, with a check
+  ([In files](./in-files.md)).
+- **How a value is shown** is a template, in EDN ([Templates](./templates.md)).
+- **Documents' actions aren't limited to a workspace.**
+
 ## Open
 
+- Whether a kept value's time stays in its marker. `:at`, `:cron` and
+  `:fresh` use it so that one device runs a window.
+
 - Whether actions on a clock belong only to a workspace, or to documents
-  too (a document's would run only while it's open somewhere).
+  too. The apps run a document's while it's open; this was built before
+  it was decided.
 - `.table`'s button and view actions.
 - `env/write`, and a trigger on new data from a source.
 - How a workspace's own actions are stored, and who may add one.

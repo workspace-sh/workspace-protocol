@@ -90,8 +90,13 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
     let out = doc;
     let skipped: string[] = [];
     if (kept.length > 0) {
-        const applied = op<{ text?: string; rows?: string; skipped: string[] }>(b, "apply", { ...doc, results: kept });
+        const applied = op<{ text?: string; rows?: string; skipped: string[]; problems?: { about: string; message: string }[] }>(b, "apply", { ...doc, results: kept });
         skipped = applied.skipped;
+        // A value its template couldn't show: that run failed, and the place is as it was.
+        for (const p of applied.problems ?? []) {
+            const r = results.find((x) => x.run.key === p.about);
+            if (r) r.outcome = { status: "failed", reason: "failed", message: p.message, suggestions: [], asked: "[]" };
+        }
         out = doc.format === "table" ? { ...doc, rows: applied.rows ?? doc.rows } : { ...doc, text: applied.text ?? doc.text };
     }
     return { doc: out, results, skipped, held: planned.held, ungranted: planned.ungranted, problems: planned.problems };

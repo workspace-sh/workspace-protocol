@@ -89,6 +89,7 @@ not in any one document.
 - [`http.md`](./http.md): how a fetch reaches the network: one client, and the rules it's held to
 - [`running.md`](./running.md): where it runs, its timeout, and one run per window across devices
 - [`syntax.md`](./syntax.md): stored as EDN, shown in other syntaxes
+- [`templates.md`](./templates.md): how a kept value is shown: formatted text, lists, tables
 - [`in-files.md`](./in-files.md): where an action lives in markdown, `.table` and JSON Canvas
 - [`credentials.md`](./credentials.md): connections and credentials, always-on nodes, trust
 - [`prior-art.md`](./prior-art.md): Coda, Notion, Airtable, Excel, Sheets and others, compared

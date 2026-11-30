@@ -184,6 +184,9 @@ fn scan(text: &str) -> (Doc, Vec<Node>) {
                     .map(str::to_string),
                 value: node.get("text").map_or(Value::Nil, from_json),
                 from: None,
+                edited: false,
+                apart: false,
+                marker: String::new(),
             },
             start: a,
         });

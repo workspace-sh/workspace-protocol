@@ -13,7 +13,7 @@ The same action three ways: find a place's coordinates.
 ```clojure
 {:id :geo/place
  :on :open
- :fresh "P1D"
+ :fresh {:days 1}
  :needs {:fetch ["nominatim.openstreetmap.org"]}
  :fn (fn [{:keys [q]} env ctx]
        (let [r (first (env/fetch "https://nominatim.openstreetmap.org/search"
