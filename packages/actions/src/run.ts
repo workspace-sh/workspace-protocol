@@ -50,6 +50,8 @@ export type Perform = (request: Request) => Promise<Performed>;
 export interface PlannedRun {
     key: string;
     action: string;
+    /** The action's content, hashed: what it's granted by. */
+    hash: string;
     edn: string;
     inputs: string;
     input: string;

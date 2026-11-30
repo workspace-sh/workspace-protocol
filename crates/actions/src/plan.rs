@@ -7,7 +7,7 @@ use jiff::Timestamp;
 use workspace_edn::Value;
 
 use crate::action::{parse_action, Needs};
-use crate::place::{Doc, Place, Problem};
+use crate::place::{content_hash, Doc, Place, Problem};
 use crate::trigger::Trigger;
 use crate::window::{due, Due};
 
@@ -30,6 +30,8 @@ pub enum Event {
 pub struct Run {
     pub key: String,
     pub action: String,
+    /// The action's content: what it's granted by.
+    pub hash: String,
     pub edn: String,
     pub request: Value,
     pub ctx: Value,
@@ -52,6 +54,8 @@ pub struct Held {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ungranted {
     pub action: String,
+    /// The action's content: what it would be granted by.
+    pub hash: String,
     pub missing: Needs,
     pub keys: Vec<String>,
 }
@@ -158,7 +162,7 @@ fn within(declared: &Needs, granted: &Needs) -> Needs {
 }
 
 /// What runs for `event`. `grants` says what this device grants each action,
-/// by id. `base_ctx` is what the app knows about this run (its locale, the
+/// by its content (`content_hash`), never its id. `base_ctx` is what the app knows about this run (its locale, the
 /// member, the device, its timeout): every run's `ctx` starts from it.
 pub fn plan(
     doc: &Doc,
@@ -221,13 +225,15 @@ pub fn plan(
                 continue;
             }
         };
-        let granted = grants(&action.id);
+        let hash = content_hash(&defined.edn);
+        let granted = grants(&hash);
         let lacks = missing(&action.needs, &granted);
         if lacks != Needs::default() {
             match out.ungranted.iter_mut().find(|u| u.action == action.id) {
                 Some(u) => u.keys.push(place.key.clone()),
                 None => out.ungranted.push(Ungranted {
                     action: action.id.clone(),
+                    hash,
                     missing: lacks,
                     keys: vec![place.key.clone()],
                 }),
@@ -265,6 +271,7 @@ pub fn plan(
         out.runs.push(Run {
             key: place.key.clone(),
             action: action.id.clone(),
+            hash,
             edn: defined.edn.clone(),
             request: place.inputs.clone(),
             ctx: Value::Map(ctx),

@@ -229,7 +229,14 @@ fn fetch_entries(v: &Value) -> Result<Vec<String>, String> {
     let (Value::Vector(xs) | Value::List(xs) | Value::Set(xs)) = v else {
         return Err(bad());
     };
-    let is_host = |h: &str| !h.is_empty() && !h.contains(['/', ':', '?', '#', '@']);
+    // ASCII alone, so what a person is asked to allow is the name as it is: a
+    // name in another script is written as DNS carries it (`xn--…`), and can't
+    // pass for one it looks like.
+    let is_host = |h: &str| {
+        !h.is_empty()
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
     xs.iter()
         .map(|x| match x {
             Value::Str(s) => match s.split_once(' ') {

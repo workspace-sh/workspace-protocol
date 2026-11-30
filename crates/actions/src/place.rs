@@ -42,6 +42,17 @@ pub struct Defined {
     pub edn: String,
 }
 
+/// What an action is known by when a device grants it anything: the SHA-256
+/// of its EDN as written (UTF-8, the format's escapes undone), in hex. An id
+/// is only a name its author chose, so any other text under it, even by one
+/// character, is another action and is granted nothing by this one's grant.
+pub fn content_hash(edn: &str) -> String {
+    hmac_sha256::Hash::hash(edn.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Something in a document that couldn't be read. Never fatal: the rest of
 /// the document still reads.
 #[derive(Debug, Clone, PartialEq)]

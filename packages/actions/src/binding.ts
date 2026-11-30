@@ -25,6 +25,8 @@ export interface Needs {
 
 export interface Described {
     id: string;
+    /** The action's content, hashed: what a device grants it by. */
+    hash: string;
     on: "open" | "tap" | "edit" | "change" | "at" | "cron" | "none" | "unknown";
     /** The field, file or moment its trigger names, if it names one. */
     of: string | null;

@@ -2,7 +2,7 @@
 // when they keep setting each other off (docs/actions/running.md, Changes).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CHANGE_CHAIN, ChangeLog, hostPerformer, refresh, type Perform } from "../src/index.ts";
+import { CHANGE_CHAIN, ChangeLog, hostPerformer, op, refresh, type Perform } from "../src/index.ts";
 import { findBinding } from "../src/node.ts";
 
 const found = findBinding();
@@ -85,7 +85,8 @@ test("a read is given the most it may hold", async () => {
     let asked = 0;
     const p = hostPerformer(b, { locale: "en-GB", currency: "GBP", readFile: async (_path, max) => ((asked = max), "x".repeat(max + 1)) });
     const t = doc("t/a", "b.md", '{:keep (env/read "b.md")}', ':needs {:read ["b.md"]}');
-    const r = await refresh(b, { format: "markdown", text: t }, { event: { change: "b.md" }, now: new Date(clock), zone: null, grants: { "t/a": { read: ["b.md"] } }, perform: p, timeoutMs: 5000 });
+    const { hash } = op<{ actions: { hash: string }[] }>(b, "read", { format: "markdown", text: t }).actions[0]!;
+    const r = await refresh(b, { format: "markdown", text: t }, { event: { change: "b.md" }, now: new Date(clock), zone: null, grants: { [hash]: { read: ["b.md"] } }, perform: p, timeoutMs: 5000 });
     assert.equal(asked, 5 * 1024 * 1024);
     assert.match(JSON.stringify(r.results[0]!.outcome), /larger than 5 MB/);
 });

@@ -18,7 +18,7 @@ use workspace_edn::{print, read, Value};
 
 use crate::action::{answer_of, parse_action, read_input, run, Limits, Needs, Outcome};
 use crate::json::{from_json, read_json, to_json};
-use crate::place::{Doc, Problem, Update};
+use crate::place::{content_hash, Doc, Problem, Update};
 use crate::plan::{plan, Event};
 use crate::size::READ_BYTES;
 use crate::trigger::Trigger;
@@ -131,7 +131,9 @@ fn describe(edn: &str) -> Result<J, String> {
         Trigger::Cron(..) => ("cron", None),
         Trigger::Unknown(_) => ("unknown", None),
     };
-    Ok(json!({ "id": a.id, "on": on, "of": of, "fresh": a.fresh, "needs": needs_json(&a.needs) }))
+    Ok(
+        json!({ "id": a.id, "hash": content_hash(edn), "on": on, "of": of, "fresh": a.fresh, "needs": needs_json(&a.needs) }),
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -161,7 +163,7 @@ fn problems_json(problems: &[Problem]) -> J {
 
 fn doc_json(doc: &Doc) -> J {
     json!({
-        "actions": doc.actions.iter().map(|a| json!({ "id": a.id, "edn": a.edn })).collect::<Vec<_>>(),
+        "actions": doc.actions.iter().map(|a| json!({ "id": a.id, "hash": content_hash(&a.edn), "edn": a.edn })).collect::<Vec<_>>(),
         "places": doc.places.iter().map(|p| json!({
             "key": p.key, "action": p.action, "inputs": print(&p.inputs), "at": p.at,
             "value": to_json(&p.value), "edited": p.edited, "apart": p.apart, "marker": p.marker,
@@ -214,12 +216,12 @@ fn plan_op(input: &J) -> Result<J, String> {
         &event,
         now,
         zone,
-        &|id| needs_of(grants.and_then(|g| g.get(id))),
+        &|hash| needs_of(grants.and_then(|g| g.get(hash))),
         &base,
     );
     Ok(json!({
         "runs": p.runs.iter().map(|r| json!({
-            "key": r.key, "action": r.action, "edn": r.edn,
+            "key": r.key, "action": r.action, "hash": r.hash, "edn": r.edn,
             "inputs": print(&r.request),
             "input": print(&Value::Map(vec![
                 (Value::Keyword("request".into()), r.request.clone()),
@@ -234,6 +236,7 @@ fn plan_op(input: &J) -> Result<J, String> {
         "ungranted": p.ungranted.iter().map(|u| {
             let mut j = needs_json(&u.missing);
             j["action"] = json!(u.action);
+            j["hash"] = json!(u.hash);
             j["keys"] = json!(u.keys);
             j
         }).collect::<Vec<_>>(),

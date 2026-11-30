@@ -26,6 +26,26 @@ an edit nearby, a moment (`:at`) or a schedule (`:cron`); the
 long a kept value is good for, so an open doesn't refetch what's fresh.
 Nothing runs unless the document declares it and the device grants it.
 
+**A grant is for what an action says, not its name.** An id is only a
+name its author chose, and anyone who can edit a document can write
+another action under it. So a device keeps a grant by the action's
+content, in the document it's in (decided 30 Nov 2026):
+
+- **The content is the SHA-256 of the action's EDN** as it's written
+  (UTF-8, with the format's escapes undone), in hex. The same action has
+  the same hash in Markdown, a canvas and a table. The engine works it
+  out (`hash`), and looks grants up by it alone.
+- **Any change asks again,** a space included. Nothing judges whether a
+  change matters, since that can't be known from outside the code.
+- **An answer is for the action as it was when it was given.** One
+  rewritten afterwards asks again, and one put back as it was doesn't.
+- **Another document asks for itself,** though it holds the same action:
+  the files an action names are found from its document. Allowing it in
+  one says nothing of another.
+- **A site is named in ASCII.** A name in another script is written as
+  DNS carries it (`xn--…`), so one that looks like another reads as what
+  it is. An action that names one any other way isn't read.
+
 **Two kinds of result.**
 
 - `show`: drawn on this device only, never saved.
