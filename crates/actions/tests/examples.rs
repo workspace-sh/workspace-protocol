@@ -388,3 +388,177 @@ fn a_range_too_large_to_hold_is_stopped_before_it_is_made() {
         "it was made before it was stopped"
     );
 }
+
+/// Runs `body` as an action's `:fn` body with no answers, the default limits, and `interrupt`.
+fn run_body(body: &str, interrupt: &mut dyn FnMut() -> bool) -> Outcome {
+    let a = parse_action(&format!("{{:id :t/x :fn (fn [r] {body})}}")).unwrap();
+    run(
+        &a,
+        &input("nil", Needs::default(), vec![]),
+        Limits::default(),
+        interrupt,
+    )
+}
+
+fn failed_reason(out: Outcome) -> (String, String) {
+    match out {
+        Outcome::Failed {
+            reason, message, ..
+        } => (reason, message),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn every_builder_is_charged_before_it_builds_and_the_run_as_a_whole() {
+    // Each of these closed the app before (workspace-protocol#105): doubling a list, holding many
+    // lists each under the cap, and doubling text. Each now stops as :limit, quickly.
+    for body in [
+        "{:keep (count (reduce (fn [a _] (concat a a)) [0] (range 40)))}",
+        "{:keep (count (map (fn [_] (range 5000000)) (range 100)))}",
+        r#"{:keep (count (reduce (fn [a _] (str a a)) "x" (range 40)))}"#,
+        "{:keep (count (reduce (fn [a _] (vector a a a a a a a a)) [] (range 40)))}",
+    ] {
+        let started = std::time::Instant::now();
+        let (reason, _) = failed_reason(run_body(body, &mut never()));
+        assert_eq!(reason, "limit", "{body}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{body} took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_builtin_that_reads_a_large_value_is_stopped_within_it() {
+    // One `=` or `count` of a large list is many steps' work: the runner is asked inside it.
+    for body in [
+        "(let [big (range 4000000)] {:keep (reduce (fn [a _] (and a (= big big))) true (range 2000))})",
+        "(let [big (range 4000000)] {:keep (reduce (fn [a _] (+ a (sum big))) 0 (range 3000))})",
+    ] {
+        let mut asked = 0;
+        let started = std::time::Instant::now();
+        let mut interrupt = || {
+            asked += 1;
+            started.elapsed() > std::time::Duration::from_millis(500)
+        };
+        let (reason, _) = failed_reason(run_body(body, &mut interrupt));
+        assert_eq!(reason, "timeout", "{body}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{body} took {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn reading_a_value_by_name_doesnt_copy_it() {
+    let started = std::time::Instant::now();
+    let out = run_body(
+        "(let [big (range 4000000)] {:keep (reduce (fn [a _] (+ a (count big) (nth big 5))) 0 (range 3000))})",
+        &mut never(),
+    );
+    assert!(
+        matches!(
+            out,
+            Outcome::Done {
+                keep: Some(Value::Int(12_000_015_000)),
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn functions_held_one_inside_another_are_stopped_before_letting_them_go_overflows_the_stack() {
+    for body in [
+        "{:keep (let [f (reduce (fn [a _] (fn [] a)) 0 (range 300000))] 1)}",
+        "{:keep (let [f (reduce (fn [a i] (let [b a c i] (fn [x] (b (+ x c))))) 0 (range 300000))] 1)}",
+    ] {
+        let body = body.to_string();
+        // The smallest stack an engine is run on (iOS's threads).
+        let (reason, _) = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || failed_reason(run_body(&body, &mut never())))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(reason, "limit");
+    }
+}
+
+#[test]
+fn what_is_let_go_is_given_back() {
+    // Each turn makes 3.2 MB and keeps none of it: far past the budget in all, never at once.
+    let out = run_body(
+        "{:keep (reduce (fn [a _] (+ a (count (range 100000)))) 0 (range 1000))}",
+        &mut never(),
+    );
+    assert!(
+        matches!(
+            out,
+            Outcome::Done {
+                keep: Some(Value::Int(100_000_000)),
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    // A list and a map grown an item at a time, each turn replacing the last.
+    let out = run_body(
+        "{:keep (count (reduce (fn [a x] (concat a [x])) [] (range 3000)))}",
+        &mut never(),
+    );
+    assert!(
+        matches!(
+            out,
+            Outcome::Done {
+                keep: Some(Value::Int(3000)),
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    let out = run_body(
+        "{:keep (count (reduce (fn [a x] (assoc a x x)) {} (range 2000)))}",
+        &mut never(),
+    );
+    assert!(
+        matches!(
+            out,
+            Outcome::Done {
+                keep: Some(Value::Int(2000)),
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_mistake_made_with_a_large_value_says_so_briefly() {
+    let (reason, message) = failed_reason(run_body(
+        r#"(let [big (range 4000000)] {:keep (nth big "x")})"#,
+        &mut never(),
+    ));
+    assert_eq!(reason, "failed");
+    assert!(message.len() < 1000, "{} bytes", message.len());
+}
+
+#[test]
+fn ordinary_runs_are_well_inside_the_budget() {
+    let out = run_body(
+        "{:keep (sum (map (fn [x] (* x x)) (filter (fn [x] (> x 2)) (range 100000))))}",
+        &mut never(),
+    );
+    assert!(matches!(out, Outcome::Done { .. }), "{out:?}");
+    let out = run_body(
+        r#"{:keep (count (reduce (fn [a x] (str a x ",")) "" (range 2000)))}"#,
+        &mut never(),
+    );
+    assert!(matches!(out, Outcome::Done { .. }), "{out:?}");
+}
