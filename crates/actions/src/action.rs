@@ -17,6 +17,7 @@
 //! the built-ins in `call_builtin`. There is no mutation, no recursion by
 //! name, and nothing that outlives the run.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use workspace_edn::{print, read, Error, Value};
@@ -35,8 +36,13 @@ pub struct Limits {
     /// release builds and between platforms. Run on a thread with at least
     /// twice this: the default suits a 512 KiB thread, iOS's smallest.
     pub stack_bytes: usize,
-    /// The items of a collection, or bytes of text, one value may hold, or `None` for no cap.
+    /// The bytes one value may take, or `None` for no cap.
     pub max_bytes: Option<u64>,
+    /// The bytes a run may hold at once, in all its values together, or `None`
+    /// for no cap: many values each under `max_bytes` can't add up past it.
+    /// A value is counted once however many names it has, and given back when
+    /// nothing names it any more.
+    pub max_run_bytes: Option<u64>,
 }
 
 impl Default for Limits {
@@ -44,6 +50,7 @@ impl Default for Limits {
         Self {
             stack_bytes: 256 * 1024,
             max_bytes: Some(256 * 1024 * 1024),
+            max_run_bytes: Some(256 * 1024 * 1024),
         }
     }
 }
@@ -83,6 +90,65 @@ fn stack_here() -> usize {
 
 /// How often, in evaluation steps, a run asks the runner whether to stop.
 const INTERRUPT_EVERY: u64 = 1024;
+
+/// What a value's slot takes, the unit a value's size is counted in.
+const SLOT: usize = std::mem::size_of::<Value>();
+
+/// How many bytes a builtin goes through for one step: a builtin that reads or
+/// copies a large value counts as many steps, so the runner is asked whether to
+/// stop within it, not only between the steps around it.
+const BYTES_PER_STEP: usize = 4096;
+
+/// The bytes a value takes: a slot for it and for everything in it, and its text. Found without recursion.
+fn weight(v: &Value) -> usize {
+    match v {
+        Value::Str(s) | Value::Keyword(s) | Value::Symbol(s) | Value::BigInt(s) => {
+            return SLOT + s.len()
+        }
+        v if length(v).is_none() && !matches!(v, Value::Tagged(..)) => return SLOT,
+        _ => {}
+    }
+    let mut total = 0usize;
+    let mut stack: Vec<&Value> = vec![v];
+    while let Some(v) = stack.pop() {
+        total = total.saturating_add(SLOT);
+        match v {
+            Value::Vector(xs) | Value::List(xs) | Value::Set(xs) => stack.extend(xs.iter()),
+            Value::Map(entries) => stack.extend(entries.iter().flat_map(|(k, x)| [k, x])),
+            Value::Tagged(t, x) => {
+                total = total.saturating_add(t.len());
+                stack.push(x);
+            }
+            Value::Str(s) | Value::Keyword(s) | Value::Symbol(s) | Value::BigInt(s) => {
+                total = total.saturating_add(s.len())
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+/// A collection's items, borrowed: none for a map or anything that isn't a list.
+fn seq(v: &Value) -> Option<&[Value]> {
+    match v {
+        Value::Vector(xs) | Value::List(xs) | Value::Set(xs) => Some(xs),
+        Value::Nil => Some(&[]),
+        _ => None,
+    }
+}
+
+/// A list's items, where they are; `list` has made a map's into pairs.
+fn items(v: &Value) -> &[Value] {
+    seq(v).unwrap_or(&[])
+}
+
+/// How many items a collection has, without copying it; none for what isn't one.
+fn length(v: &Value) -> Option<usize> {
+    match v {
+        Value::Map(m) => Some(m.len()),
+        other => seq(other).map(<[Value]>::len),
+    }
+}
 
 /// What an action may ask for: declared by the action in `:needs`, and
 /// granted by this device in the same shape. A request needs both.
@@ -341,6 +407,7 @@ pub fn run(
     limits: Limits,
     interrupt: &mut dyn FnMut() -> bool,
 ) -> Outcome {
+    meter(0);
     let mut m = Machine {
         action,
         input,
@@ -374,8 +441,12 @@ pub fn run(
 
 /// An action returns `{:keep v}`, `{:show v}` or both.
 fn result_parts(v: Val) -> Result<(Option<Value>, Option<Value>), String> {
-    let Val::Data(Value::Map(entries)) = v else {
-        return Err("an action returns a map with :keep or :show".into());
+    let entries = match v {
+        Val::Data(held) => match own(held) {
+            Value::Map(entries) => entries,
+            _ => return Err("an action returns a map with :keep or :show".into()),
+        },
+        _ => return Err("an action returns a map with :keep or :show".into()),
     };
     let (mut keep, mut show) = (None, None);
     for (k, v) in entries {
@@ -555,16 +626,104 @@ fn kw(name: &str) -> Value {
 /// A value while running: data, or a function, which can be passed but never kept.
 #[derive(Debug, Clone)]
 enum Val {
-    Data(Value),
+    Data(Data),
     Fn(Rc<Closure>),
-    Builtin(String),
+    Builtin(&'static str),
+    /// A request to the app, by its verb.
+    Env(String),
 }
+
+/// Bytes counted against a run's meter while something is held, and given back when it goes.
+#[derive(Debug)]
+struct Hold {
+    bytes: u64,
+}
+
+thread_local! {
+    /// The bytes the run on this thread holds now, kept to `limits.max_run_bytes`. A run is one
+    /// thread's, start to end, and nothing it holds outlives it.
+    static METER: Cell<u64> = const { Cell::new(0) };
+}
+
+fn metered() -> u64 {
+    METER.with(Cell::get)
+}
+
+fn meter(bytes: u64) {
+    METER.with(|m| m.set(bytes));
+}
+
+impl Hold {
+    fn take(&mut self, mut other: Hold) {
+        self.bytes += other.bytes;
+        other.bytes = 0;
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        meter(metered().saturating_sub(self.bytes));
+    }
+}
+
+/// A value a run holds. Shared by every name for it, never copied to be read.
+#[derive(Debug)]
+struct Held {
+    value: Value,
+    hold: Hold,
+}
+
+/// A value as it's passed around: a number or a truth as itself, since it's as small as
+/// a share of one; anything else shared and counted.
+#[derive(Debug, Clone)]
+enum Data {
+    Small(Value),
+    Shared(Rc<Held>),
+}
+
+impl Data {
+    fn value(&self) -> &Value {
+        match self {
+            Data::Small(v) => v,
+            Data::Shared(h) => &h.value,
+        }
+    }
+    fn bytes(&self) -> u64 {
+        match self {
+            Data::Small(_) => SLOT as u64,
+            Data::Shared(h) => h.hold.bytes,
+        }
+    }
+}
+
+fn small(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+    )
+}
+
+/// A value taken out of what holds it, copied only if something else still does.
+fn own(held: Data) -> Value {
+    match held {
+        Data::Small(v) => v,
+        Data::Shared(h) => match Rc::try_unwrap(h) {
+            Ok(h) => h.value,
+            Err(shared) => shared.value.clone(),
+        },
+    }
+}
+
+/// How many closures and names may hang one from another. They are let go one
+/// inside the other, so a longer chain could end the thread's stack.
+const MAX_CHAIN: usize = 512;
 
 #[derive(Debug)]
 struct Closure {
     params: Vec<Value>,
     body: Vec<Value>,
     scope: Scope,
+    _hold: Option<Hold>,
 }
 
 /// Names in scope: a chain of frames, innermost first.
@@ -576,15 +735,14 @@ struct Frame {
     name: String,
     value: Val,
     parent: Scope,
+    /// The longest chain that hangs from here.
+    chain: usize,
+    _hold: Hold,
 }
 
 impl Scope {
-    fn with(&self, name: String, value: Val) -> Scope {
-        Scope(Some(Rc::new(Frame {
-            name,
-            value,
-            parent: self.clone(),
-        })))
+    fn chain(&self) -> usize {
+        self.0.as_ref().map_or(0, |f| f.chain)
     }
     fn names(&self) -> Vec<String> {
         let mut out = vec![];
@@ -683,15 +841,17 @@ const BUILTINS: &[&str] = &[
 
 impl<'a> Machine<'a> {
     fn call_action(&mut self) -> R<Val> {
+        let granted = self.input.granted_for(&self.action.needs).to_value();
         let args = [
-            Val::Data(self.input.request.clone()),
-            Val::Data(self.input.granted_for(&self.action.needs).to_value()),
-            Val::Data(self.input.ctx.clone()),
+            self.copied(&self.input.request)?,
+            self.held(granted)?,
+            self.copied(&self.input.ctx)?,
         ];
         let closure = Closure {
             params: self.action.params.clone(),
             body: self.action.body.clone(),
             scope: Scope::default(),
+            _hold: None,
         };
         self.apply_closure(&closure, args[..closure.params.len()].to_vec())
     }
@@ -708,22 +868,139 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
-    /// One value about to be made, of `amount` items or bytes. Only a single
-    /// value past the cap is stopped: a long run that makes many small ones is
-    /// the timeout's to end, not this.
-    fn charge(&mut self, amount: usize) -> R<()> {
-        match self.limits.max_bytes {
-            Some(max) if amount as u64 > max => Err(Stop::Failed(
-                "limit".into(),
-                format!("the action made a value larger than this device allows ({max} bytes)"),
-                vec![],
-            )),
-            _ => Ok(()),
+    /// Nothing held yet, for what's about to be made.
+    fn hold(&self) -> Hold {
+        Hold { bytes: 0 }
+    }
+
+    /// `amount` more bytes about to be held: checked before they are, against
+    /// the cap for one value and for the run. Making them is work too.
+    #[inline]
+    fn grow(&mut self, hold: &mut Hold, amount: usize) -> R<()> {
+        let amount = amount as u64;
+        if let Some(max) = self.limits.max_bytes {
+            if hold.bytes.saturating_add(amount) > max {
+                return Err(Stop::Failed(
+                    "limit".into(),
+                    format!("the action made a value larger than this device allows ({max} bytes)"),
+                    vec![],
+                ));
+            }
+        }
+        if let Some(max) = self.limits.max_run_bytes {
+            if metered().saturating_add(amount) > max {
+                return Err(Stop::Failed(
+                    "limit".into(),
+                    format!("the action held more than this device allows at once ({max} bytes)"),
+                    vec![],
+                ));
+            }
+        }
+        hold.bytes += amount;
+        meter(metered() + amount);
+        self.work(amount as usize)
+    }
+
+    /// A value made, with what it was counted as.
+    fn keep(&self, value: Value, hold: Hold) -> Val {
+        Val::Data(Data::Shared(Rc::new(Held { value, hold })))
+    }
+
+    /// A small value made: counted once it is.
+    fn held(&mut self, value: Value) -> R<Val> {
+        if small(&value) {
+            return Ok(Val::Data(Data::Small(value)));
+        }
+        let mut hold = self.hold();
+        self.grow(&mut hold, weight(&value))?;
+        Ok(self.keep(value, hold))
+    }
+
+    /// A copy of part of a larger value: counted before it's copied.
+    fn copied(&mut self, value: &Value) -> R<Val> {
+        if small(value) {
+            return Ok(Val::Data(Data::Small(value.clone())));
+        }
+        let mut hold = self.hold();
+        self.grow(&mut hold, weight(value))?;
+        Ok(self.keep(value.clone(), hold))
+    }
+
+    /// A value to put in another, which then holds it: moved if nothing else holds it, copied otherwise.
+    fn put(&mut self, v: Val, into: &mut Hold) -> R<Value> {
+        let held = match self.data(v)? {
+            Data::Small(v) => {
+                self.grow(into, SLOT)?;
+                return Ok(v);
+            }
+            Data::Shared(h) => h,
+        };
+        match Rc::try_unwrap(held) {
+            Ok(h) => {
+                // Held already, so the run holds no more than it did.
+                self.grow(into, 0)?;
+                into.take(h.hold);
+                self.grow(into, 0)?;
+                Ok(h.value)
+            }
+            Err(shared) => {
+                self.grow(into, shared.hold.bytes as usize)?;
+                Ok(shared.value.clone())
+            }
         }
     }
 
+    /// A copy of part of a larger value, to put in another.
+    fn part(&mut self, v: &Value, into: &mut Hold) -> R<Value> {
+        self.grow(into, weight(v))?;
+        Ok(v.clone())
+    }
+
+    /// `scope` with one more name.
+    fn with(&mut self, scope: &Scope, name: &str, value: Val) -> R<Scope> {
+        let hangs = match &value {
+            Val::Fn(c) => c.scope.chain(),
+            _ => 0,
+        };
+        let chain = scope.chain().max(hangs) + 1;
+        if chain > MAX_CHAIN {
+            return Err(Stop::Failed(
+                "limit".into(),
+                format!("the action has more than {MAX_CHAIN} names and functions, each inside the last"),
+                vec![],
+            ));
+        }
+        let mut hold = self.hold();
+        self.grow(&mut hold, std::mem::size_of::<Frame>() + name.len())?;
+        Ok(Scope(Some(Rc::new(Frame {
+            name: name.to_string(),
+            value,
+            parent: scope.clone(),
+            chain,
+            _hold: hold,
+        }))))
+    }
+
+    /// Work a builtin does on `bytes` of values: counted as steps, so a long one is still stopped.
+    #[inline]
+    fn work(&mut self, bytes: usize) -> R<()> {
+        if bytes < BYTES_PER_STEP {
+            return Ok(());
+        }
+        let before = self.steps / INTERRUPT_EVERY;
+        self.steps = self.steps.saturating_add((bytes / BYTES_PER_STEP) as u64);
+        if self.steps / INTERRUPT_EVERY != before && (self.interrupt)() {
+            return Err(Stop::Failed(
+                "timeout".into(),
+                "the run was stopped: it took longer than this device allows".into(),
+                vec![],
+            ));
+        }
+        Ok(())
+    }
+
     fn eval_body(&mut self, body: &[Value], scope: &Scope) -> R<Val> {
-        let mut last = Val::Data(Value::Nil);
+        let mut last = self.held(Value::Nil)?;
         for form in body {
             last = self.eval(form, scope)?;
         }
@@ -748,8 +1025,11 @@ impl<'a> Machine<'a> {
                 if let Some(v) = scope.get(name) {
                     return Ok(v);
                 }
-                if BUILTINS.contains(&name.as_str()) || name.starts_with("env/") {
-                    return Ok(Val::Builtin(name.clone()));
+                if let Some(b) = BUILTINS.iter().find(|b| **b == name.as_str()) {
+                    return Ok(Val::Builtin(b));
+                }
+                if let Some(verb) = name.strip_prefix("env/") {
+                    return Ok(Val::Env(verb.to_string()));
                 }
                 let mut known: Vec<String> = BUILTINS
                     .iter()
@@ -760,36 +1040,33 @@ impl<'a> Machine<'a> {
                 fail_suggesting(format!("{name} isn't defined"), closest(name, &known))
             }
             Value::Vector(items) => {
-                let items = self.eval_data(items, scope)?;
-                self.charge(items.len())?;
-                self.made(Value::Vector(items))
+                let (items, hold) = self.eval_data(items, scope)?;
+                self.made(Value::Vector(items), hold)
             }
             Value::Set(items) => {
-                let items = self.eval_data(items, scope)?;
-                self.charge(items.len())?;
-                self.made(Value::Set(dedupe(items)))
+                let (items, hold) = self.eval_data(items, scope)?;
+                self.made(Value::Set(dedupe(items)), hold)
             }
             Value::Map(entries) => {
+                let mut hold = self.hold();
+                self.grow(&mut hold, SLOT)?;
                 let mut out = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
-                    let k = self.eval(k, scope)?;
-                    let k = self.data(k)?;
-                    let v = self.eval(v, scope)?;
-                    let v = self.data(v)?;
+                    let k = self.eval_into(k, scope, &mut hold)?;
+                    let v = self.eval_into(v, scope, &mut hold)?;
                     out.push((k, v));
                 }
-                self.charge(out.len())?;
-                self.made(Value::Map(dedupe_map(out)))
+                self.made(Value::Map(dedupe_map(out)), hold)
             }
-            Value::List(items) if items.is_empty() => Ok(Val::Data(Value::List(vec![]))),
+            Value::List(items) if items.is_empty() => self.held(Value::List(vec![])),
             Value::List(items) => self.eval_list(items, scope),
             Value::Tagged(tag, _) => fail(format!("#{tag} values can't be used in an action")),
-            other => Ok(Val::Data(other.clone())),
+            other => self.copied(other),
         }
     }
 
     /// A value this run just made: held to the nesting cap.
-    fn made(&self, v: Value) -> R<Val> {
+    fn made(&self, v: Value, hold: Hold) -> R<Val> {
         if too_deep(&v) {
             return Err(Stop::Failed(
                 "limit".into(),
@@ -797,19 +1074,30 @@ impl<'a> Machine<'a> {
                 vec![],
             ));
         }
-        Ok(Val::Data(v))
+        Ok(self.keep(v, hold))
     }
 
-    fn eval_data(&mut self, items: &[Value], scope: &Scope) -> R<Vec<Value>> {
+    /// What `form` gives, to put in another value. One written out is copied straight in.
+    fn eval_into(&mut self, form: &Value, scope: &Scope, hold: &mut Hold) -> R<Value> {
+        if matches!(form, Value::Keyword(_) | Value::Str(_)) {
+            self.step()?;
+            return self.part(form, hold);
+        }
+        let v = self.eval(form, scope)?;
+        self.put(v, hold)
+    }
+
+    fn eval_data(&mut self, items: &[Value], scope: &Scope) -> R<(Vec<Value>, Hold)> {
+        let mut hold = self.hold();
+        self.grow(&mut hold, SLOT)?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            let v = self.eval(item, scope)?;
-            out.push(self.data(v)?);
+            out.push(self.eval_into(item, scope, &mut hold)?);
         }
-        Ok(out)
+        Ok((out, hold))
     }
 
-    fn data(&self, v: Val) -> R<Value> {
+    fn data(&self, v: Val) -> R<Data> {
         match v {
             Val::Data(d) => Ok(d),
             _ => fail("a function can't be kept in data"),
@@ -856,7 +1144,7 @@ impl<'a> Machine<'a> {
                 } else if let Some(e) = args.get(2) {
                     self.eval(e, scope)
                 } else {
-                    Ok(Val::Data(Value::Nil))
+                    self.held(Value::Nil)
                 }
             }
             "when" => {
@@ -866,12 +1154,12 @@ impl<'a> Machine<'a> {
                 if truthy(&self.eval(test, scope)?) {
                     self.eval_body(&args[1..], scope)
                 } else {
-                    Ok(Val::Data(Value::Nil))
+                    self.held(Value::Nil)
                 }
             }
             "do" => self.eval_body(args, scope),
             "and" => {
-                let mut last = Val::Data(Value::Bool(true));
+                let mut last = self.held(Value::Bool(true))?;
                 for a in args {
                     last = self.eval(a, scope)?;
                     if !truthy(&last) {
@@ -881,7 +1169,7 @@ impl<'a> Machine<'a> {
                 Ok(last)
             }
             "or" => {
-                let mut last = Val::Data(Value::Nil);
+                let mut last = self.held(Value::Nil)?;
                 for a in args {
                     last = self.eval(a, scope)?;
                     if truthy(&last) {
@@ -897,10 +1185,18 @@ impl<'a> Machine<'a> {
                 for p in params {
                     check_pattern(p).or_else(fail)?;
                 }
+                let mut hold = self.hold();
+                let body = args[1..]
+                    .iter()
+                    .chain(params)
+                    .map(weight)
+                    .fold(0, usize::saturating_add);
+                self.grow(&mut hold, body)?;
                 Ok(Val::Fn(Rc::new(Closure {
                     params: params.clone(),
                     body: args[1..].to_vec(),
                     scope: scope.clone(),
+                    _hold: Some(hold),
                 })))
             }
             _ => unreachable!(),
@@ -911,7 +1207,7 @@ impl<'a> Machine<'a> {
     fn bind(&mut self, pattern: &Value, v: Val, scope: Scope) -> R<Scope> {
         match pattern {
             Value::Symbol(s) if s == "_" => Ok(scope),
-            Value::Symbol(s) => Ok(scope.with(s.clone(), v)),
+            Value::Symbol(s) => self.with(&scope, s, v),
             Value::Map(entries) => {
                 let data = self.data(v)?;
                 let mut scope = scope;
@@ -920,11 +1216,12 @@ impl<'a> Machine<'a> {
                         (Value::Keyword(k), Value::Vector(names)) if k == "keys" => {
                             for n in names {
                                 let Value::Symbol(n) = n else { unreachable!() };
-                                scope = scope.with(n.clone(), Val::Data(lookup(&data, &kw(n))));
+                                let found = self.copied(lookup(data.value(), &kw(n)))?;
+                                scope = self.with(&scope, n, found)?;
                             }
                         }
                         (Value::Keyword(k), Value::Symbol(n)) if k == "as" => {
-                            scope = scope.with(n.clone(), Val::Data(data.clone()))
+                            scope = self.with(&scope, n, Val::Data(data.clone()))?
                         }
                         _ => unreachable!(),
                     }
@@ -933,18 +1230,20 @@ impl<'a> Machine<'a> {
             }
             Value::Vector(names) => {
                 let data = self.data(v)?;
-                let items = match &data {
-                    Value::Vector(xs) | Value::List(xs) => xs.clone(),
-                    Value::Nil => vec![],
-                    _ => return fail(format!("{} can't be taken apart as a list", print(&data))),
+                let items = match data.value() {
+                    Value::Vector(xs) | Value::List(xs) => xs.as_slice(),
+                    Value::Nil => &[],
+                    other => {
+                        return fail(format!(
+                            "{} can't be taken apart as a list",
+                            said(std::slice::from_ref(other))
+                        ))
+                    }
                 };
                 let mut scope = scope;
                 for (i, n) in names.iter().enumerate() {
-                    scope = self.bind(
-                        n,
-                        Val::Data(items.get(i).cloned().unwrap_or(Value::Nil)),
-                        scope,
-                    )?;
+                    let item = self.copied(items.get(i).unwrap_or(&Value::Nil))?;
+                    scope = self.bind(n, item, scope)?;
                 }
                 Ok(scope)
             }
@@ -955,19 +1254,31 @@ impl<'a> Machine<'a> {
     fn apply(&mut self, f: Val, args: Vec<Val>) -> R<Val> {
         match f {
             Val::Fn(c) => self.apply_closure(&c, args),
-            Val::Builtin(name) if name.starts_with("env/") => self.env_call(&name[4..], args),
-            Val::Builtin(name) => self.call_builtin(&name, args),
+            Val::Env(verb) => self.env_call(&verb, args),
+            Val::Builtin(name) => self.call_builtin(name, args),
             // A keyword looks itself up: (:lat r), (:lat r default).
-            Val::Data(k @ Value::Keyword(_)) => {
-                let (m, default) = match args.len() {
-                    1 => (self.data(args[0].clone())?, Value::Nil),
-                    2 => (self.data(args[0].clone())?, self.data(args[1].clone())?),
-                    _ => return fail(format!("{} takes a map and an optional default", print(&k))),
-                };
-                let found = lookup(&m, &k);
-                Ok(Val::Data(if found == Value::Nil { default } else { found }))
+            Val::Data(k) if matches!(k.value(), Value::Keyword(_)) => {
+                if args.is_empty() || args.len() > 2 {
+                    return fail(format!(
+                        "{} takes a map and an optional default",
+                        print(k.value())
+                    ));
+                }
+                let mut args = args.into_iter();
+                let m = self.data(args.next().unwrap())?;
+                let default = args.next().map(|d| self.data(d)).transpose()?;
+                match lookup(m.value(), k.value()) {
+                    Value::Nil => match default {
+                        Some(d) => Ok(Val::Data(d)),
+                        None => self.held(Value::Nil),
+                    },
+                    found => self.copied(found),
+                }
             }
-            Val::Data(other) => fail(format!("{} isn't a function", print(&other))),
+            Val::Data(other) => fail(format!(
+                "{} isn't a function",
+                said(std::slice::from_ref(other.value()))
+            )),
         }
     }
 
@@ -991,7 +1302,12 @@ impl<'a> Machine<'a> {
     // ------------------------------------------------------------------------
 
     fn env_call(&mut self, verb: &str, args: Vec<Val>) -> R<Val> {
-        let args: Vec<Value> = args.into_iter().map(|a| self.data(a)).collect::<R<_>>()?;
+        let mut asking = self.hold();
+        let mut given = Vec::with_capacity(args.len());
+        for a in args {
+            given.push(self.put(a, &mut asking)?);
+        }
+        let args = given;
         let granted = self.input.granted_for(&self.action.needs);
         let refused = |m: String, s: Vec<String>| Err(Stop::Failed("refused".into(), m, s));
         let request = match (verb, args.as_slice()) {
@@ -1198,10 +1514,7 @@ impl<'a> Machine<'a> {
                     self.asked.push((request.clone(), answer_value(answer)));
                 }
                 match answer {
-                    Answer::Value(v) => {
-                        self.charge(print(v).len())?;
-                        Ok(Val::Data(v.clone()))
-                    }
+                    Answer::Value(v) => self.copied(v),
                     Answer::Failed(reason, message) => {
                         Err(Stop::Failed(reason.clone(), message.clone(), vec![]))
                     }
@@ -1215,53 +1528,353 @@ impl<'a> Machine<'a> {
     // ------------------------------------------------------------------------
 
     fn call_builtin(&mut self, name: &str, args: Vec<Val>) -> R<Val> {
+        // Two whole numbers, as most arithmetic is. One that overflows goes on, to say so.
+        if let [Val::Data(Data::Small(Value::Int(a))), Val::Data(Data::Small(Value::Int(b)))] =
+            args.as_slice()
+        {
+            let (a, b) = (*a, *b);
+            let v = match name {
+                "+" => a.checked_add(b).map(Value::Int),
+                "-" => a.checked_sub(b).map(Value::Int),
+                "*" => a.checked_mul(b).map(Value::Int),
+                "<" => Some(Value::Bool((a as f64) < b as f64)),
+                ">" => Some(Value::Bool(a as f64 > b as f64)),
+                "<=" => Some(Value::Bool(a as f64 <= b as f64)),
+                ">=" => Some(Value::Bool(a as f64 >= b as f64)),
+                "=" => Some(Value::Bool(a == b)),
+                _ => None,
+            };
+            if let Some(v) = v {
+                return Ok(Val::Data(Data::Small(v)));
+            }
+        }
+        // Most of what a run does: arithmetic on numbers, which nothing need be counted for.
+        if matches!(name, "+" | "-" | "*" | "/" | "<" | ">" | "<=" | ">=" | "=")
+            && args.iter().all(|a| matches!(a, Val::Data(Data::Small(_))))
+        {
+            let numbers: Vec<Value> = args
+                .into_iter()
+                .filter_map(|a| match a {
+                    Val::Data(Data::Small(v)) => Some(v),
+                    _ => None,
+                })
+                .collect();
+            let v = self.plain(name, &numbers)?;
+            return Ok(Val::Data(Data::Small(v)));
+        }
         // Functions that take a function.
         match name {
             "map" | "filter" => {
                 let [f, xs] = <[Val; 2]>::try_from(args)
                     .or_else(|_| fail(format!("{name} takes a function and a list")))?;
-                let xs = self.items(self.data(xs)?)?;
-                let mut out = Vec::with_capacity(xs.len());
-                for x in xs {
+                let xs = self.list(xs)?;
+                let mut hold = self.hold();
+                self.grow(&mut hold, SLOT)?;
+                let mut out = Vec::new();
+                for x in items(xs.value()) {
                     self.step()?;
-                    let r = self.apply(f.clone(), vec![Val::Data(x.clone())])?;
+                    let x = self.copied(x)?;
                     if name == "map" {
-                        out.push(self.data(r)?);
-                    } else if truthy(&r) {
-                        out.push(x);
+                        let r = self.apply(f.clone(), vec![x])?;
+                        out.push(self.put(r, &mut hold)?);
+                    } else if truthy(&self.apply(f.clone(), vec![x.clone()])?) {
+                        out.push(self.put(x, &mut hold)?);
                     }
                 }
-                self.charge(out.len())?;
-                return self.made(Value::Vector(out));
+                return self.made(Value::Vector(out), hold);
             }
             "reduce" => {
-                let (f, init, xs) = match args.len() {
-                    2 => {
-                        let xs = self.items(self.data(args[1].clone())?)?;
-                        let mut it = xs.into_iter();
-                        let init = it.next().unwrap_or(Value::Nil);
-                        (args[0].clone(), init, it.collect::<Vec<_>>())
-                    }
-                    3 => (
-                        args[0].clone(),
-                        self.data(args[1].clone())?,
-                        self.items(self.data(args[2].clone())?)?,
-                    ),
-                    _ => return fail("reduce takes a function, an optional start and a list"),
+                let (f, init, xs) = match <[Val; 3]>::try_from(args) {
+                    Ok([f, init, xs]) => (f, Some(init), self.list(xs)?),
+                    Err(args) => match <[Val; 2]>::try_from(args) {
+                        Ok([f, xs]) => (f, None, self.list(xs)?),
+                        Err(_) => {
+                            return fail("reduce takes a function, an optional start and a list")
+                        }
+                    },
                 };
-                let mut acc = Val::Data(init);
-                for x in xs {
+                let mut rest = items(xs.value()).iter();
+                let mut acc = match init {
+                    Some(v) => Val::Data(self.data(v)?),
+                    None => self.copied(rest.next().unwrap_or(&Value::Nil))?,
+                };
+                for x in rest {
                     self.step()?;
-                    acc = self.apply(f.clone(), vec![acc, Val::Data(x)])?;
+                    let x = self.copied(x)?;
+                    acc = self.apply(f.clone(), vec![acc, x])?;
                 }
                 return Ok(acc);
             }
             _ => {}
         }
-        let args: Vec<Value> = args.into_iter().map(|a| self.data(a)).collect::<R<_>>()?;
-        let v = match (name, args.as_slice()) {
+        if let ("=", [Val::Data(a), Val::Data(b)]) = (name, args.as_slice()) {
+            if let (Value::Str(a), Value::Str(b)) | (Value::Keyword(a), Value::Keyword(b)) =
+                (a.value(), b.value())
+            {
+                return Ok(Val::Data(Data::Small(Value::Bool(a == b))));
+            }
+        }
+        let held: Vec<Data> = args.into_iter().map(|a| self.data(a)).collect::<R<_>>()?;
+        let size: usize = held
+            .iter()
+            .map(|h| h.bytes() as usize)
+            .fold(0, usize::saturating_add);
+        // What reads its arguments whole does work in proportion to their size.
+        if matches!(
+            name,
+            "=" | "not=" | "contains?" | "sum" | "min" | "max" | "parse-number"
+        ) {
+            self.work(size)?;
+        }
+        // What makes a value out of others: each part counted before it's copied.
+        let mut hold = self.hold();
+        match (name, held.as_slice()) {
+            ("vector", _) => {
+                self.grow(&mut hold, SLOT)?;
+                let mut out = Vec::with_capacity(held.len());
+                for h in held {
+                    out.push(self.put(Val::Data(h), &mut hold)?);
+                }
+                return self.made(Value::Vector(out), hold);
+            }
+            ("hash-map", xs) if xs.len() % 2 == 0 => {
+                self.grow(&mut hold, SLOT)?;
+                let mut out = Vec::with_capacity(xs.len());
+                for h in held {
+                    out.push(self.put(Val::Data(h), &mut hold)?);
+                }
+                let mut pairs = Vec::with_capacity(out.len() / 2);
+                let mut out = out.into_iter();
+                while let (Some(k), Some(v)) = (out.next(), out.next()) {
+                    pairs.push((k, v));
+                }
+                return self.made(Value::Map(dedupe_map(pairs)), hold);
+            }
+            ("assoc", [m, rest @ ..])
+                if matches!(m.value(), Value::Map(_) | Value::Nil)
+                    && rest.len() % 2 == 0
+                    && !rest.is_empty() =>
+            {
+                let mut held = held.into_iter();
+                let mut out = match self.put(Val::Data(held.next().unwrap()), &mut hold)? {
+                    Value::Map(m) => m,
+                    _ => vec![],
+                };
+                while let (Some(k), Some(v)) = (held.next(), held.next()) {
+                    let k = self.put(Val::Data(k), &mut hold)?;
+                    let v = self.put(Val::Data(v), &mut hold)?;
+                    self.work(out.len().saturating_mul(SLOT))?;
+                    out.retain(|(old, _)| !equal(old, &k));
+                    out.push((k, v));
+                }
+                // What it replaced is no longer held.
+                let map = Value::Map(out);
+                let (now, counted) = (weight(&map) as u64, hold.bytes);
+                if now < counted {
+                    hold.bytes = now;
+                    meter(metered().saturating_sub(counted - now));
+                }
+                return self.made(map, hold);
+            }
+            ("concat", _) => {
+                self.grow(&mut hold, SLOT)?;
+                let mut out = vec![];
+                for h in &held {
+                    let xs = self.list(Val::Data(h.clone()))?;
+                    self.grow(&mut hold, xs.bytes() as usize)?;
+                    out.extend(items(xs.value()).iter().cloned());
+                }
+                return Ok(self.keep(Value::Vector(out), hold));
+            }
+            ("rest", [a]) => {
+                let xs = self.list(Val::Data(a.clone()))?;
+                self.grow(&mut hold, xs.bytes() as usize)?;
+                let out = items(xs.value()).iter().skip(1).cloned().collect();
+                return Ok(self.keep(Value::Vector(out), hold));
+            }
+            ("keys" | "vals", [a]) => {
+                if let Value::Map(m) = a.value() {
+                    self.grow(&mut hold, SLOT)?;
+                    let mut out = Vec::with_capacity(m.len());
+                    for (k, v) in m {
+                        let x = self.part(if name == "keys" { k } else { v }, &mut hold)?;
+                        out.push(x);
+                    }
+                    return Ok(self.keep(Value::Vector(out), hold));
+                }
+            }
+            ("range", [n]) => {
+                if let &Value::Int(n) = n.value() {
+                    if n >= 0 {
+                        self.grow(
+                            &mut hold,
+                            (n as usize).saturating_add(1).saturating_mul(SLOT),
+                        )?;
+                        return Ok(self.keep(Value::Vector((0..n).map(Value::Int).collect()), hold));
+                    }
+                }
+            }
+            ("str", _) => {
+                // Text is as long as it's counted, a number shorter; what's printed can be twice
+                // as long, for what's escaped in it. Counted as the most it can be, then as it is.
+                let printed = held.iter().any(|h| length(h.value()).is_some());
+                self.grow(
+                    &mut hold,
+                    if printed {
+                        size.saturating_mul(2)
+                    } else {
+                        size
+                    }
+                    .saturating_add(SLOT),
+                )?;
+                let mut whole = String::new();
+                for h in &held {
+                    match h.value() {
+                        Value::Str(s) => whole.push_str(s),
+                        v => whole.push_str(&text(v)),
+                    }
+                }
+                let (now, counted) = ((SLOT + whole.len()) as u64, hold.bytes);
+                if now < counted {
+                    hold.bytes = now;
+                    meter(metered().saturating_sub(counted - now));
+                }
+                return Ok(self.keep(Value::Str(whole), hold));
+            }
+            // A part of what it's given, which is read where it is.
+            ("first" | "second" | "last" | "nth", [a, rest @ ..]) => {
+                let n = match (name, rest) {
+                    ("nth", [n]) => match n.value() {
+                        Value::Int(n) => Some(*n),
+                        _ => None,
+                    },
+                    ("nth", _) => None,
+                    (_, []) => Some(match name {
+                        "first" => 0,
+                        "second" => 1,
+                        _ => -1,
+                    }),
+                    _ => None,
+                };
+                if let Some(n) = n {
+                    let xs = self.list(Val::Data(a.clone()))?;
+                    let xs = items(xs.value());
+                    let found = if name == "last" {
+                        xs.last()
+                    } else {
+                        usize::try_from(n).ok().and_then(|n| xs.get(n))
+                    };
+                    return self.copied(found.unwrap_or(&Value::Nil));
+                }
+            }
+            ("get", [m, k]) => return self.copied(lookup(m.value(), k.value())),
+            ("get", [m, k, default]) => {
+                return match lookup(m.value(), k.value()) {
+                    Value::Nil => Ok(Val::Data(default.clone())),
+                    v => self.copied(v),
+                }
+            }
+            ("get-in", [m, path]) => {
+                if let Value::Vector(path) = path.value() {
+                    let found = path.iter().fold(m.value(), |at, k| lookup(at, k));
+                    return self.copied(found);
+                }
+            }
+            ("min" | "max", [_, ..]) => {
+                let mut best = &held[0];
+                for x in &held[1..] {
+                    let (a, b) = (number(best.value())?, number(x.value())?);
+                    if (name == "min" && b < a) || (name == "max" && b > a) {
+                        best = x;
+                    }
+                }
+                number(best.value())?;
+                return Ok(Val::Data(best.clone()));
+            }
+            ("count", [a]) => {
+                let n = match a.value() {
+                    Value::Str(s) => s.chars().count(),
+                    v => match length(v) {
+                        Some(n) => n,
+                        None => {
+                            return fail(format!("{} isn't a list", said(std::slice::from_ref(v))))
+                        }
+                    },
+                };
+                return self.held(Value::Int(n as i64));
+            }
+            ("empty?", [a]) => {
+                let empty = match a.value() {
+                    Value::Str(s) => s.is_empty(),
+                    v => match length(v) {
+                        Some(n) => n == 0,
+                        None => {
+                            return fail(format!("{} isn't a list", said(std::slice::from_ref(v))))
+                        }
+                    },
+                };
+                return self.held(Value::Bool(empty));
+            }
+            ("sum", [a]) => {
+                let xs = self.list(Val::Data(a.clone()))?;
+                let mut counted = Vec::with_capacity(items(xs.value()).len());
+                for x in items(xs.value()) {
+                    if !matches!(x, Value::Nil) && *x != Value::Str(String::new()) {
+                        counted.push(self.part(x, &mut hold)?);
+                    }
+                }
+                let total = arithmetic("+", &counted)?;
+                return self.held(total);
+            }
+            ("contains?", [m, k]) => match m.value() {
+                Value::Map(m) => {
+                    return self.held(Value::Bool(m.iter().any(|(mk, _)| equal(mk, k.value()))))
+                }
+                Value::Set(s) => {
+                    return self.held(Value::Bool(s.iter().any(|x| equal(x, k.value()))))
+                }
+                _ => {}
+            },
+            ("=", [a, rest @ ..]) => {
+                return self.held(Value::Bool(
+                    rest.iter().all(|b| equal(a.value(), b.value())),
+                ))
+            }
+            ("not=", [a, b]) => return self.held(Value::Bool(!equal(a.value(), b.value()))),
+            ("nil?", [a]) => return self.held(Value::Bool(*a.value() == Value::Nil)),
+            ("not", [a]) => return self.held(Value::Bool(!truthy_value(a.value()))),
+            ("string?", [a]) => return self.held(Value::Bool(matches!(a.value(), Value::Str(_)))),
+            ("number?", [a]) => {
+                return self.held(Value::Bool(matches!(
+                    a.value(),
+                    Value::Int(_) | Value::Float(_)
+                )))
+            }
+            ("map?", [a]) => return self.held(Value::Bool(matches!(a.value(), Value::Map(_)))),
+            ("vector?", [a]) => {
+                return self.held(Value::Bool(matches!(a.value(), Value::Vector(_))))
+            }
+            _ => {}
+        }
+        // What's left takes numbers or text, and makes one.
+        let mut taken = self.hold();
+        let mut args = Vec::with_capacity(held.len());
+        for h in held {
+            // None of these takes a collection: its first items are enough to say so.
+            if length(h.value()).is_some_and(|n| n > 0) {
+                args.push(shortened(h.value()));
+            } else {
+                args.push(self.put(Val::Data(h), &mut taken)?);
+            }
+        }
+        let v = self.plain(name, &args)?;
+        self.held(v)
+    }
+
+    /// A builtin that takes numbers or text, and makes one.
+    fn plain(&self, name: &str, args: &[Value]) -> R<Value> {
+        Ok(match (name, args) {
             ("=", [a, rest @ ..]) => Value::Bool(rest.iter().all(|b| equal(a, b))),
-            ("not=", [a, b]) => Value::Bool(!equal(a, b)),
             ("<" | ">" | "<=" | ">=", [_, _, ..]) => {
                 let ns = args.iter().map(number).collect::<R<Vec<_>>>()?;
                 Value::Bool(ns.windows(2).all(|w| match name {
@@ -1271,114 +1884,8 @@ impl<'a> Machine<'a> {
                     _ => w[0] >= w[1],
                 }))
             }
-            ("+" | "*", _) => arithmetic(name, &args)?,
-            ("-" | "/", [_, ..]) => arithmetic(name, &args)?,
-            ("not", [a]) => Value::Bool(!truthy_value(a)),
-            ("nil?", [a]) => Value::Bool(*a == Value::Nil),
-            ("string?", [a]) => Value::Bool(matches!(a, Value::Str(_))),
-            ("number?", [a]) => Value::Bool(matches!(a, Value::Int(_) | Value::Float(_))),
-            ("map?", [a]) => Value::Bool(matches!(a, Value::Map(_))),
-            ("vector?", [a]) => Value::Bool(matches!(a, Value::Vector(_))),
-            ("empty?", [a]) => Value::Bool(match a {
-                Value::Nil => true,
-                Value::Str(s) => s.is_empty(),
-                Value::Map(m) => m.is_empty(),
-                other => self.items(other.clone())?.is_empty(),
-            }),
-            ("count", [a]) => Value::Int(match a {
-                Value::Nil => 0,
-                Value::Str(s) => s.chars().count(),
-                Value::Map(m) => m.len(),
-                other => self.items(other.clone())?.len(),
-            } as i64),
-            ("first", [a]) => self
-                .items(a.clone())?
-                .into_iter()
-                .next()
-                .unwrap_or(Value::Nil),
-            ("second", [a]) => self
-                .items(a.clone())?
-                .into_iter()
-                .nth(1)
-                .unwrap_or(Value::Nil),
-            ("last", [a]) => self.items(a.clone())?.pop().unwrap_or(Value::Nil),
-            ("rest", [a]) => Value::Vector(self.items(a.clone())?.into_iter().skip(1).collect()),
-            ("nth", [a, Value::Int(i)]) => self
-                .items(a.clone())?
-                .into_iter()
-                .nth(*i as usize)
-                .unwrap_or(Value::Nil),
-            ("get", [m, k]) => lookup(m, k),
-            ("get", [m, k, default]) => match lookup(m, k) {
-                Value::Nil => default.clone(),
-                v => v,
-            },
-            ("get-in", [m, Value::Vector(path)]) => {
-                path.iter().fold(m.clone(), |at, k| lookup(&at, k))
-            }
-            ("contains?", [Value::Map(m), k]) => Value::Bool(m.iter().any(|(mk, _)| equal(mk, k))),
-            ("contains?", [Value::Set(s), k]) => Value::Bool(s.iter().any(|x| equal(x, k))),
-            ("keys", [Value::Map(m)]) => Value::Vector(m.iter().map(|(k, _)| k.clone()).collect()),
-            ("vals", [Value::Map(m)]) => Value::Vector(m.iter().map(|(_, v)| v.clone()).collect()),
-            ("assoc", [Value::Map(_) | Value::Nil, rest @ ..])
-                if rest.len() % 2 == 0 && !rest.is_empty() =>
-            {
-                let mut out = if let Value::Map(m) = &args[0] {
-                    m.clone()
-                } else {
-                    vec![]
-                };
-                for pair in rest.chunks(2) {
-                    out.retain(|(k, _)| !equal(k, &pair[0]));
-                    out.push((pair[0].clone(), pair[1].clone()));
-                }
-                Value::Map(out)
-            }
-            ("vector", xs) => Value::Vector(xs.to_vec()),
-            ("hash-map", xs) if xs.len() % 2 == 0 => Value::Map(dedupe_map(
-                xs.chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect(),
-            )),
-            ("concat", xs) => {
-                let mut out = vec![];
-                for x in xs {
-                    out.extend(self.items(x.clone())?);
-                }
-                Value::Vector(out)
-            }
-            ("range", [Value::Int(n)]) if *n >= 0 => {
-                // Charged as the bytes it will take, not its count: a count well under the cap
-                // can still be gigabytes of values, which a phone's system ends the app for.
-                self.charge((*n as usize).saturating_mul(std::mem::size_of::<Value>()))?;
-                Value::Vector((0..*n).map(Value::Int).collect())
-            }
-            ("str", xs) => {
-                let mut s = String::new();
-                for x in xs {
-                    s.push_str(&text(x));
-                }
-                self.charge(s.len())?;
-                Value::Str(s)
-            }
-            // Skips empty values, as `.table`'s sum does.
-            ("sum", [xs]) => {
-                let ns: Vec<Value> = self
-                    .items(xs.clone())?
-                    .into_iter()
-                    .filter(|x| !matches!(x, Value::Nil) && *x != Value::Str(String::new()))
-                    .collect();
-                arithmetic("+", &ns)?
-            }
-            ("min" | "max", [_, ..]) => {
-                let mut best = args[0].clone();
-                for x in &args[1..] {
-                    let (a, b) = (number(&best)?, number(x)?);
-                    if (name == "min" && b < a) || (name == "max" && b > a) {
-                        best = x.clone();
-                    }
-                }
-                number(&best)?;
-                best
-            }
+            ("+" | "*", _) => arithmetic(name, args)?,
+            ("-" | "/", [_, ..]) => arithmetic(name, args)?,
             ("round", [x]) => match x {
                 Value::Int(_) => x.clone(),
                 _ => float_or_int(number(x)?.round()),
@@ -1397,28 +1904,32 @@ impl<'a> Machine<'a> {
             },
             ("parse-number", [n @ (Value::Int(_) | Value::Float(_))]) => n.clone(),
             ("parse-number", [_]) => Value::Nil,
-            _ => {
-                return fail(format!(
-                    "{name} can't take {}",
-                    args.iter().map(print).collect::<Vec<_>>().join(" ")
-                ))
-            }
-        };
-        if matches!(name, "vector" | "hash-map" | "assoc") {
-            return self.made(v);
-        }
-        Ok(Val::Data(v))
+            _ => return fail(format!("{name} can't take {}", said(args))),
+        })
     }
 
-    fn items(&self, v: Value) -> R<Vec<Value>> {
-        match v {
-            Value::Vector(xs) | Value::List(xs) | Value::Set(xs) => Ok(xs),
-            Value::Nil => Ok(vec![]),
-            Value::Map(entries) => Ok(entries
-                .into_iter()
-                .map(|(k, v)| Value::Vector(vec![k, v]))
-                .collect()),
-            other => fail(format!("{} isn't a list", print(&other))),
+    /// A list to go through: a map as its `[key value]` pairs, which are made; nil as none.
+    fn list(&mut self, v: Val) -> R<Data> {
+        let held = self.data(v)?;
+        match held.value() {
+            Value::Vector(_) | Value::List(_) | Value::Set(_) | Value::Nil => Ok(held),
+            Value::Map(entries) => {
+                let mut hold = self.hold();
+                self.grow(&mut hold, SLOT + entries.len().saturating_mul(SLOT))?;
+                let mut pairs = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let (k, v) = (self.part(k, &mut hold)?, self.part(v, &mut hold)?);
+                    pairs.push(Value::Vector(vec![k, v]));
+                }
+                Ok(Data::Shared(Rc::new(Held {
+                    value: Value::Vector(pairs),
+                    hold,
+                })))
+            }
+            other => fail(format!(
+                "{} isn't a list",
+                said(std::slice::from_ref(other))
+            )),
         }
     }
 }
@@ -1477,7 +1988,7 @@ pub(crate) fn https_host(url: &str) -> Option<&str> {
 
 fn truthy(v: &Val) -> bool {
     match v {
-        Val::Data(d) => truthy_value(d),
+        Val::Data(d) => truthy_value(d.value()),
         _ => true,
     }
 }
@@ -1488,20 +1999,40 @@ fn truthy_value(v: &Value) -> bool {
 
 /// Equal as values: maps and sets regardless of order, `1` and `1.0` not (as EDN has them).
 fn equal(a: &Value, b: &Value) -> bool {
-    print(a) == print(b)
+    match (a, b) {
+        (Value::Str(a), Value::Str(b)) => a == b,
+        (Value::Keyword(a), Value::Keyword(b)) => a == b,
+        (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::Vector(a), Value::Vector(b)) | (Value::List(a), Value::List(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b))
+        }
+        (Value::Map(m), Value::Map(n)) => {
+            m.len() == n.len()
+                && (m
+                    .iter()
+                    .zip(n)
+                    .all(|((k, v), (l, w))| equal(k, l) && equal(v, w))
+                    || print(a) == print(b))
+        }
+        (Value::Set(x), Value::Set(y)) => {
+            x.len() == y.len()
+                && (x.iter().zip(y).all(|(a, b)| equal(a, b)) || print(a) == print(b))
+        }
+        _ if length(a).is_some() != length(b).is_some() => false,
+        _ => print(a) == print(b),
+    }
 }
 
-fn lookup(m: &Value, k: &Value) -> Value {
+/// What a map or list has at `k`, where it is; nil when it has nothing.
+fn lookup<'v>(m: &'v Value, k: &Value) -> &'v Value {
+    const NIL: &Value = &Value::Nil;
     match (m, k) {
         (Value::Map(entries), _) => entries
             .iter()
             .find(|(mk, _)| equal(mk, k))
-            .map(|(_, v)| v.clone())
-            .unwrap_or(Value::Nil),
-        (Value::Vector(xs), Value::Int(i)) if *i >= 0 => {
-            xs.get(*i as usize).cloned().unwrap_or(Value::Nil)
-        }
-        _ => Value::Nil,
+            .map_or(NIL, |(_, v)| v),
+        (Value::Vector(xs), Value::Int(i)) if *i >= 0 => xs.get(*i as usize).unwrap_or(NIL),
+        _ => NIL,
     }
 }
 
@@ -1525,6 +2056,44 @@ fn dedupe_map(entries: Vec<(Value, Value)>) -> Vec<(Value, Value)> {
     out
 }
 
+/// The first of a large value, to stand for it in a message.
+fn shortened(v: &Value) -> Value {
+    const MOST: usize = 20;
+    match v {
+        Value::Vector(xs) | Value::List(xs) | Value::Set(xs) => {
+            Value::Vector(xs.iter().take(MOST).map(shortened).collect())
+        }
+        Value::Map(m) => Value::Map(
+            m.iter()
+                .take(MOST)
+                .map(|(k, v)| (shortened(k), shortened(v)))
+                .collect(),
+        ),
+        Value::Str(s) => Value::Str(s.chars().take(200).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Arguments as an error message says them: each cut to a few hundred characters, so a
+/// mistake made with a large value doesn't make a message as large.
+fn said(args: &[Value]) -> String {
+    const MOST: usize = 200;
+    args.iter()
+        .map(|a| {
+            let p = if weight(a) > 4096 {
+                print(&shortened(a))
+            } else {
+                print(a)
+            };
+            match p.char_indices().nth(MOST) {
+                Some((at, _)) => format!("{}…", &p[..at]),
+                None => p,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// A value as `str` writes it: text as itself, nil as nothing, anything else printed.
 fn text(v: &Value) -> String {
     match v {
@@ -1539,7 +2108,10 @@ fn number(v: &Value) -> R<f64> {
     match v {
         Value::Int(i) => Ok(*i as f64),
         Value::Float(f) => Ok(*f),
-        other => fail(format!("{} isn't a number", print(other))),
+        other => fail(format!(
+            "{} isn't a number",
+            said(std::slice::from_ref(other))
+        )),
     }
 }
 
