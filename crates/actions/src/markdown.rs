@@ -376,7 +376,7 @@ fn written(
         return one(if body.is_empty() {
             format!("{open}\n{pad}{CLOSE}")
         } else {
-            format!("{open}\n{body}\n{pad}{CLOSE}")
+            format!("{open}\n{body}\n{}{pad}{CLOSE}", after(&body))
         });
     }
     // It ends its paragraph: the text, then the block below it.
@@ -393,7 +393,7 @@ fn written(
         let pad = " ".repeat(if item { text_start(before) } else { 0 });
         let body = indented(&body, &pad);
         return one(if item && template::is_list(v) {
-            format!("{open}\n{body}\n{pad}{CLOSE}")
+            format!("{open}\n{body}\n{}{pad}{CLOSE}", after(&body))
         } else if item {
             format!("{open}\n\n{body}\n\n{pad}{CLOSE}")
         } else {
@@ -412,6 +412,20 @@ fn written(
         one(format!("{value}{close}"))
     } else {
         one(format!("{open}{value}{CLOSE}"))
+    }
+}
+
+/// A blank line after a block that ends in HTML (`</details>`), which Markdown would read the line after
+/// as part of: the closing marker would be in it, not a comment of its own.
+fn after(body: &str) -> &'static str {
+    let html = body
+        .lines()
+        .last()
+        .is_some_and(|l| l.trim_start().starts_with('<'));
+    if html {
+        "\n"
+    } else {
+        ""
     }
 }
 
@@ -1173,7 +1187,7 @@ fn add(
     value: String,
     (start, end): (usize, usize),
     kind: Kind,
-    (edited, apart): (bool, bool),
+    (edited, apart, row_place): (bool, bool, bool),
     row: &[(Value, Value)],
     marker: &str,
 ) {
@@ -1204,6 +1218,7 @@ fn add(
                 from: None,
                 edited,
                 apart,
+                row: row_place,
                 marker: marker.to_string(),
             },
             head,
@@ -1452,7 +1467,7 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                             value,
                             at,
                             Kind::LineStart,
-                            (edited, in_row),
+                            (edited, in_row, in_row),
                             &[],
                             &text[start..end],
                         );
@@ -1469,7 +1484,7 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                                         value,
                                         (start, end),
                                         kind,
-                                        (false, true),
+                                        (false, true, true),
                                         &row,
                                         &text[start..end],
                                     );
@@ -1496,7 +1511,11 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                             (from, end),
                             Kind::Pair(value_from),
                             // First in its line and over several: its marker has a line of its own.
-                            (false, in_row || (first && text[from..end].contains('\n'))),
+                            (
+                                false,
+                                in_row || (first && text[from..end].contains('\n')),
+                                in_row,
+                            ),
                             &[],
                             &text[from..value_from],
                         );
