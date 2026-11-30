@@ -21,6 +21,8 @@ export interface RefreshOptions {
     ctx?: Record<string, unknown>;
     /** What this device grants each action, by id. */
     grants: Record<string, Partial<Needs>>;
+    /** Whether an action may run at all here, whatever it needs: every one, when not given. */
+    mayRun?: (action: string) => boolean;
     perform: Perform;
     /** Each run's timeout. */
     timeoutMs: number;
@@ -70,6 +72,7 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
     const results: Refreshed["results"] = [];
     const kept: { key: string; action: string; inputs: string; at: string; keepEdn: string }[] = [];
     for (const run of planned.runs) {
+        if (o.mayRun && !o.mayRun(run.action)) continue;
         const outcome = await runToEnd(b, run, { timeoutMs: o.timeoutMs }, o.perform);
         const { record } = op<{ record: string }>(b, "record", {
             action: run.action,
