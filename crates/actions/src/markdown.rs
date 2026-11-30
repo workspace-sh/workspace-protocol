@@ -1495,7 +1495,8 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                             value,
                             (from, end),
                             Kind::Pair(value_from),
-                            (false, first || in_row),
+                            // First in its line and over several: its marker has a line of its own.
+                            (false, in_row || (first && text[from..end].contains('\n'))),
                             &[],
                             &text[from..value_from],
                         );
