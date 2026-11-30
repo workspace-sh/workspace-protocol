@@ -2,8 +2,9 @@
 // reads changed): run what the engine says runs, and write what each run
 // keeps back into the document. Each place is its own run with its own
 // result, so one failure leaves the others alone and keeps its last value.
-import { op, type ActionsBinding, type Needs } from "./binding.ts";
-import { runToEnd, type Outcome, type Perform, type PlannedRun } from "./run.ts";
+import { describe, op, type ActionsBinding, type Needs } from "./binding.ts";
+import { CHANGE_CHAIN, ChangeLog } from "./changes.ts";
+import { runToEnd, type Outcome, type Perform, type PlannedRun, type RunLimits } from "./run.ts";
 
 /** A document, as the format keeps it. A `.table` is refreshed one rows file at a time. */
 export type Doc =
@@ -26,7 +27,18 @@ export interface RefreshOptions {
     perform: Perform;
     /** Each run's timeout. */
     timeoutMs: number;
+    /** What this device lets a run hold and keep. */
+    limits?: RunLimits;
+    /**
+     * What this device remembers of runs on changes, kept for as long as the
+     * app runs and shared by every document; this document, by its whole
+     * path; and, for a change, the file that changed, by its.
+     */
+    changes?: { log: ChangeLog; doc: string; cause?: string };
 }
+
+/** What's said of a chain of runs that was stopped. */
+const STOPPED = "the files these actions watch keep changing one another, so they've stopped until one is changed by hand";
 
 export interface Problem {
     about: string;
@@ -64,6 +76,8 @@ export interface Refreshed {
     /** What each action needs that this device hasn't granted: what the app asks about. */
     ungranted: Ungranted[];
     problems: Problem[];
+    /** The change came of runs that keep changing one another's files, so nothing ran on it. */
+    stopped: boolean;
 }
 
 export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): Promise<Refreshed> {
@@ -71,9 +85,27 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
     const planned = op<Planned>(b, "plan", { ...doc, event: o.event, now, zone: o.zone, ctx: o.ctx ?? {}, grants: o.grants });
     const results: Refreshed["results"] = [];
     const kept: { key: string; action: string; inputs: string; at: string; keepEdn: string }[] = [];
+    const changed = typeof o.event === "object" && "change" in o.event;
+    const at = o.now.getTime();
+    const depth = changed && o.changes?.cause !== undefined ? o.changes.log.depthOf(o.changes.cause, at) : 0;
+    if (changed && depth >= CHANGE_CHAIN && planned.runs.length > 0) {
+        const held = planned.runs.map((r) => ({ key: r.key, action: r.action, why: STOPPED, until: null }));
+        return { doc, results, skipped: [], held: [...planned.held, ...held], ungranted: planned.ungranted, problems: planned.problems, stopped: true };
+    }
+    const heldHere: Held[] = [];
     for (const run of planned.runs) {
         if (o.mayRun && !o.mayRun(run.action)) continue;
-        const outcome = await runToEnd(b, run, { timeoutMs: o.timeoutMs }, o.perform);
+        if (changed && o.changes) {
+            const { log, doc: id } = o.changes;
+            const until = log.heldUntil(id, run.key, describe(b, run.edn).fresh !== null, at);
+            if (until !== null) {
+                heldHere.push({ key: run.key, action: run.action, why: "it ran on a change a moment ago; this change waits for its next run", until: new Date(until).toISOString() });
+                continue;
+            }
+            // However it comes out: one that fails leaves nothing in the document to hold it back.
+            log.noteRun(id, run.key, at);
+        }
+        const outcome = await runToEnd(b, run, { timeoutMs: o.timeoutMs, ...(o.limits ? { limits: o.limits } : {}) }, o.perform);
         const { record } = op<{ record: string }>(b, "record", {
             action: run.action,
             key: run.key,
@@ -99,5 +131,6 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
         }
         out = doc.format === "table" ? { ...doc, rows: applied.rows ?? doc.rows } : { ...doc, text: applied.text ?? doc.text };
     }
-    return { doc: out, results, skipped, held: planned.held, ungranted: planned.ungranted, problems: planned.problems };
+    if (out !== doc && o.changes) o.changes.log.noteWrite(o.changes.doc, changed ? depth + 1 : 0, at);
+    return { doc: out, results, skipped, held: [...planned.held, ...heldHere], ungranted: planned.ungranted, problems: planned.problems, stopped: false };
 }

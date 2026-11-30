@@ -13,10 +13,15 @@ export interface HostOptions {
     currency: string;
     /** The clock, for `env/now`. */
     now?: () => Date;
-    /** Read a workspace file by its path relative to the document, as text. */
-    readFile?: (path: string) => Promise<string>;
-    /** Read a `.table` by its path relative to the document. */
-    readTable?: (path: string) => Promise<TableFiles>;
+    /**
+     * Read a workspace file by its path relative to the document, as text.
+     * Throws for one larger than `maxBytes`, before reading it all, and for
+     * the document itself, by whatever path: a document that keeps what it
+     * reads of itself grows with every run.
+     */
+    readFile?: (path: string, maxBytes: number) => Promise<string>;
+    /** Read a `.table` by its path relative to the document, its schemas and rows no larger than `maxBytes` together. */
+    readTable?: (path: string, maxBytes: number) => Promise<TableFiles>;
     /**
      * The proxy the system would send this address through
      * (`http://host:port`), or null for none: for a platform whose proxy is
@@ -44,10 +49,10 @@ export function hostPerformer(b: ActionsBinding, o: HostOptions): Perform {
                 try {
                     if (/\.table$/i.test(r.path)) {
                         if (!o.readTable) return { failed: "denied", message: "this app can't read a table for an action yet" };
-                        return { table: await o.readTable(r.path) };
+                        return { table: await o.readTable(r.path, r.maxBytes) };
                     }
                     if (!o.readFile) return { failed: "denied", message: "this app can't read other files for an action yet" };
-                    return { text: await o.readFile(r.path) };
+                    return { text: await o.readFile(r.path, r.maxBytes) };
                 } catch (e) {
                     return { failed: "error", message: e instanceof Error ? e.message : String(e) };
                 }

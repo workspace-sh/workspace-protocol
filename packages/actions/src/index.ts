@@ -8,8 +8,10 @@ export {
     type Performed,
     type PlannedRun,
     type Request,
+    type RunLimits,
     type RunOptions,
     type TableFiles,
 } from "./run.ts";
+export { CHANGE_CHAIN, CHANGE_FLOOR_MS, CHANGE_LEAST_MS, ChangeLog } from "./changes.ts";
 export { hostPerformer, type HostOptions } from "./perform.ts";
 export { refresh, type Doc, type DocEvent, type Held, type Problem, type Refreshed, type RefreshOptions, type Ungranted } from "./refresh.ts";

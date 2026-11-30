@@ -30,6 +30,7 @@ use crate::canvas::define_all;
 use crate::json::{from_json, to_json};
 use crate::jsonspan::{apply_edits, set_member};
 use crate::place::{Doc, Place, Problem, Update};
+use crate::size::{over, too_large, KEPT_BYTES};
 use crate::trigger::Trigger;
 
 struct Cell {
@@ -79,8 +80,20 @@ pub fn read_doc(schema_text: &str, rows: &str) -> Doc {
 /// `rows` with each update's value written into its cell. A row that has
 /// changed since the run began is left as it is, and its key returned.
 pub fn apply(schema_text: &str, rows: &str, updates: &[Update]) -> (String, Vec<String>) {
+    let (out, skipped, _) = apply_reporting(schema_text, rows, updates);
+    (out, skipped)
+}
+
+/// As `apply`, with the cells whose value is too large to keep, and why. They
+/// are left as they were too.
+pub fn apply_reporting(
+    schema_text: &str,
+    rows: &str,
+    updates: &[Update],
+) -> (String, Vec<String>, Vec<Problem>) {
     let (doc, cells) = scan(schema_text, rows);
     let mut skipped = Vec::new();
+    let mut problems = Vec::new();
     let mut edits = Vec::new();
     // A row's `x-kept` as it will be after every update to that row.
     let mut kept_by_row: Vec<(usize, serde_json::Map<String, J>)> = Vec::new();
@@ -99,8 +112,15 @@ pub fn apply(schema_text: &str, rows: &str, updates: &[Update]) -> (String, Vec<
         if let Some(from) = watched(&doc, &u.action, &u.inputs) {
             entry.insert("from".into(), to_json(&from));
         }
-        let Some(edit) = set_member(rows, cell.start, &cell.field, &to_json(&u.keep).to_string())
-        else {
+        let written = (!over(&u.keep, KEPT_BYTES)).then(|| to_json(&u.keep).to_string());
+        let Some(written) = written.filter(|w| w.len() <= KEPT_BYTES) else {
+            problems.push(Problem {
+                about: u.key.clone(),
+                message: too_large("the value", KEPT_BYTES),
+            });
+            continue;
+        };
+        let Some(edit) = set_member(rows, cell.start, &cell.field, &written) else {
             skipped.push(u.key.clone());
             continue;
         };
@@ -131,7 +151,7 @@ pub fn apply(schema_text: &str, rows: &str, updates: &[Update]) -> (String, Vec<
             edits.push(edit);
         }
     }
-    (apply_edits(rows, edits), skipped)
+    (apply_edits(rows, edits), skipped, problems)
 }
 
 /// What a run's record says it was made from: the cell its `[:edit …]`

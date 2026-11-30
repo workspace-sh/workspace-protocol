@@ -20,7 +20,7 @@ export interface HttpDescription {
 /** A request, as the engine hands it to the host. */
 export type Request =
     | { op: "fetch"; url: string; query?: Record<string, unknown>; /** The whole address, query included. */ href: string; http: HttpDescription }
-    | { op: "read"; path: string }
+    | { op: "read"; path: string; /** The most it may hold: a larger one is answered as a failure, and not read whole. */ maxBytes: number }
     | { op: "now" }
     | { op: "format"; as: string; value: unknown }
     | { op: "locate" }
@@ -62,11 +62,20 @@ export type Outcome =
 
 type Step = Outcome | { status: "needs"; requestEdn: string; request: Request; asked: string };
 
+/** What this device lets a run hold and keep, in bytes. It may lower the engine's limits, never raise them. */
+export interface RunLimits {
+    /** In all its values at once. */
+    heldBytes?: number;
+    /** In what it keeps, or shows. */
+    keptBytes?: number;
+}
+
 export interface RunOptions {
     /** The runner's timeout for the whole run, requests included. */
     timeoutMs: number;
     /** The most requests one run may make; the engine's default when left out. */
     maxRequests?: number;
+    limits?: RunLimits;
 }
 
 export async function runToEnd(
@@ -85,7 +94,7 @@ export async function runToEnd(
         const step = await opWithin<Step>(
             b,
             "run",
-            { edn: run.edn, input: run.input, answers, maxRequests: options.maxRequests },
+            { edn: run.edn, input: run.input, answers, maxRequests: options.maxRequests, limits: options.limits },
             left,
         );
         if (step.status !== "needs") return step;

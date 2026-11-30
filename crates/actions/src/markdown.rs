@@ -43,6 +43,7 @@ use workspace_edn::{print, read, Value};
 
 use crate::action::{closest, evaluate, parse_action};
 use crate::place::{Defined, Doc, Place, Problem, Update};
+use crate::size::{over, too_large, Budget, KEPT_BYTES};
 use crate::template::{self, At};
 
 const CLOSE: &str = "<!--[kept/end]-->";
@@ -203,6 +204,17 @@ pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, 
     let mut skipped = Vec::new();
     let mut problems = Vec::new();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    // The cells of one column share their marker.
+    let mut counted: Vec<(usize, usize)> = Vec::new();
+    for m in &marked {
+        counted.push((m.start, m.end));
+        if let Kind::Cell(from, to) = m.kind {
+            counted.push((from, to));
+        }
+    }
+    counted.sort_unstable();
+    counted.dedup();
+    let mut budget = Budget::new(counted.iter().map(|(a, b)| b - a).sum());
     for u in updates {
         let found = marked
             .iter()
@@ -213,12 +225,29 @@ pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, 
             skipped.push(u.key.clone());
             continue;
         };
-        match shown(&doc, &m.head, &u.keep).and_then(|v| written(text, m, &v, &u.at)) {
-            Ok(mut e) => {
-                // The cells of one column share its marker.
-                e.retain(|e| !edits.contains(e));
-                edits.extend(e);
+        let sized = |mut e: Vec<(usize, usize, String)>| {
+            // The markers are the engine's; the rest is the value as it's written.
+            let markers = m.head.write("kept/end", Some(&u.at), Some("abcdef")).len() + CLOSE.len();
+            let new: usize = e.iter().map(|e| e.2.len()).sum();
+            if new > KEPT_BYTES + markers {
+                return Err(too_large("the value, as it's written,", KEPT_BYTES));
             }
+            // The cells of one column share its marker.
+            e.retain(|e| !edits.contains(e));
+            let was: usize = e.iter().map(|e| e.1 - e.0).sum();
+            budget.take(was, e.iter().map(|e| e.2.len()).sum())?;
+            Ok(e)
+        };
+        let keep = match over(&u.keep, KEPT_BYTES) {
+            true => Err(too_large("the value", KEPT_BYTES)),
+            false => Ok(()),
+        };
+        match keep
+            .and_then(|()| shown(&doc, &m.head, &u.keep))
+            .and_then(|v| written(text, m, &v, &u.at))
+            .and_then(sized)
+        {
+            Ok(e) => edits.extend(e),
             Err(message) => problems.push(Problem {
                 about: u.key.clone(),
                 message,
