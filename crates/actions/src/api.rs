@@ -157,7 +157,7 @@ fn load(input: &J) -> Result<Doc, String> {
 fn problems_json(problems: &[Problem]) -> J {
     problems
         .iter()
-        .map(|p| json!({ "about": p.about, "message": p.message }))
+        .map(|p| json!({ "about": p.about, "message": p.message, "marker": p.marker }))
         .collect()
 }
 

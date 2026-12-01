@@ -248,10 +248,7 @@ pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, 
             .and_then(sized)
         {
             Ok(e) => edits.extend(e),
-            Err(message) => problems.push(Problem {
-                about: u.key.clone(),
-                message,
-            }),
+            Err(message) => problems.push(Problem::new(u.key.clone(), message)),
         }
     }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0));
@@ -1228,10 +1225,13 @@ fn add(
             end,
             kind,
         }),
-        Err(e) => doc.problems.push(Problem {
-            about: head.id,
-            message: format!("a kept marker's inputs can't be read: {e}"),
-        }),
+        Err(e) => doc.problems.push(
+            Problem::new(
+                head.id,
+                format!("a kept marker's inputs can't be read: {e}"),
+            )
+            .at(marker),
+        ),
     }
 }
 
@@ -1311,7 +1311,14 @@ fn column(
     let Some(n) = names.iter().position(|h| *h == name) else {
         return Err(match closest(&name, &names).first() {
             Some(c) => format!("there's no column called {name:?}. Did you mean {c:?}?"),
-            None => format!("there's no column called {name:?}"),
+            None => format!(
+                "there's no column called {name:?}. This table's columns: {}",
+                names
+                    .iter()
+                    .map(|n| format!("{n:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         });
     };
     let mut out = Vec::new();
@@ -1420,40 +1427,46 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                 Comment::Action(src) => {
                     let edn = unescape_comment(src);
                     match parse_action(&edn) {
-                        Ok(a) if doc.action(&a.id).is_some() => doc.problems.push(Problem {
-                            about: a.id.clone(),
-                            message: format!(
+                        Ok(a) if doc.action(&a.id).is_some() => doc.problems.push(Problem::new(
+                            a.id.clone(),
+                            format!(
                                 "this document defines {} twice; the first one is used",
                                 a.id
                             ),
-                        }),
+                        )),
                         Ok(a) => doc.actions.push(Defined {
                             id: a.id,
                             edn: edn.trim().to_string(),
                         }),
-                        Err(e) => doc.problems.push(Problem {
-                            about: edn.trim().chars().take(40).collect(),
-                            message: e.to_string(),
-                        }),
+                        Err(e) => doc.problems.push(Problem::new(
+                            edn.trim().chars().take(40).collect::<String>(),
+                            e.to_string(),
+                        )),
                     }
                 }
                 Comment::Open(inner) | Comment::LineStart(inner) => {
                     let head = match Head::read(inner) {
                         Ok(h) => h,
                         Err(message) => {
-                            doc.problems.push(Problem {
-                                about: inner.chars().take(40).collect(),
-                                message: format!("a kept marker can't be read: {message}"),
-                            });
+                            doc.problems.push(
+                                Problem::new(
+                                    inner.chars().take(40).collect::<String>(),
+                                    format!("a kept marker can't be read: {message}"),
+                                )
+                                .at(&text[start..end]),
+                            );
                             i = end;
                             continue;
                         }
                     };
-                    if let Some((_, _, was)) = open.take() {
-                        doc.problems.push(Problem {
-                            about: was.id,
-                            message: format!("this kept marker has no {CLOSE} before the next one"),
-                        });
+                    if let Some((from, value_from, was)) = open.take() {
+                        doc.problems.push(
+                            Problem::new(
+                                was.id,
+                                format!("this kept marker has no {CLOSE} before the next one"),
+                            )
+                            .at(&text[from..value_from]),
+                        );
                     }
                     if inner.starts_with("kept/end") {
                         let (from, edited) = line_start_value(text, start, head.check.as_deref());
@@ -1495,10 +1508,9 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                                     );
                                 }
                             }
-                            Err(message) => doc.problems.push(Problem {
-                                about: head.id,
-                                message,
-                            }),
+                            Err(message) => doc
+                                .problems
+                                .push(Problem::new(head.id, message).at(&text[start..end])),
                         }
                     } else {
                         open = Some((start, end, head));
@@ -1534,11 +1546,11 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
         }
         i += c.len_utf8();
     }
-    if let Some((_, _, head)) = open {
-        doc.problems.push(Problem {
-            about: head.id,
-            message: format!("this kept marker has no {CLOSE} after it"),
-        });
+    if let Some((from, value_from, head)) = open {
+        doc.problems.push(
+            Problem::new(head.id, format!("this kept marker has no {CLOSE} after it"))
+                .at(&text[from..value_from]),
+        );
     }
     doc.places = marked.iter().map(|m| m.place.clone()).collect();
     (doc, marked)

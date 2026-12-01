@@ -178,10 +178,10 @@ pub fn plan(
     };
     for place in doc.places.iter().filter(|p| !p.edited) {
         let Some(defined) = doc.action(&place.action) else {
-            out.problems.push(Problem {
-                about: place.key.clone(),
-                message: format!("no action {} in this document", place.action),
-            });
+            out.problems.push(Problem::new(
+                place.key.clone(),
+                format!("no action {} in this document", place.action),
+            ));
             continue;
         };
         let Ok(action) = parse_action(&defined.edn) else {
@@ -194,13 +194,13 @@ pub fn plan(
         let last = match place.at.as_deref().map(str::parse::<Timestamp>) {
             Some(Ok(t)) => Some(t),
             Some(Err(_)) => {
-                out.problems.push(Problem {
-                    about: place.key.clone(),
-                    message: format!(
+                out.problems.push(Problem::new(
+                    place.key.clone(),
+                    format!(
                         "{:?} isn't a time; the value is treated as never run",
                         place.at
                     ),
-                });
+                ));
                 None
             }
             None => None,
@@ -218,10 +218,7 @@ pub fn plan(
                 continue;
             }
             Err(message) => {
-                out.problems.push(Problem {
-                    about: action.id.clone(),
-                    message,
-                });
+                out.problems.push(Problem::new(action.id.clone(), message));
                 continue;
             }
         };

@@ -475,3 +475,20 @@ fn a_block_that_ends_in_html_leaves_its_closing_marker_a_line_of_its_own() {
     );
     assert!(list.contains("- a\n<!--[kept/end]-->"), "{list}");
 }
+
+#[test]
+fn a_problem_says_which_marker_it_is_in() {
+    let table = "| A | B |\n|---|---|\n| 1 | |\n\n<!--[kept t/x :column \"Bee\"]-->\n";
+    let doc = read_doc(&with(table));
+    let p = &doc.problems[0];
+    assert_eq!(
+        p.message,
+        "there's no column called \"Bee\". This table's columns: \"A\", \"B\""
+    );
+    assert_eq!(
+        p.marker.as_deref(),
+        Some("<!--[kept t/x :column \"Bee\"]-->")
+    );
+    let doc = read_doc("a <!--[kept t/x]-->1\n");
+    assert_eq!(doc.problems[0].marker.as_deref(), Some("<!--[kept t/x]-->"));
+}
