@@ -423,6 +423,8 @@ fn a_place_in_a_table_row_says_so() {
         .replace('@', "<!--[kept a/b]--><!--[kept/end]-->");
     let rows: Vec<bool> = read_doc(&text).places.iter().map(|p| p.apart).collect();
     assert_eq!(rows, [false, true, false]);
+    let rows: Vec<bool> = read_doc(&text).places.iter().map(|p| p.row).collect();
+    assert_eq!(rows, [false, true, false]);
 }
 
 #[test]
@@ -438,6 +440,7 @@ fn a_value_that_starts_its_line_is_in_it() {
         ("<!--[kept a/b]-->\ntwo\n<!--[kept/end]-->", true),
     ] {
         assert_eq!(read_doc(text).places[0].apart, apart, "{text}");
+        assert!(!read_doc(text).places[0].row, "{text}");
     }
 }
 

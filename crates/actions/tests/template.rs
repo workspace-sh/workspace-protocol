@@ -268,7 +268,7 @@ fn a_column_is_filled_a_row_at_a_time() {
         doc.places[1].inputs,
         read("{:City \"Rome | It\" :Guests \"2\"}").unwrap()
     );
-    assert!(doc.places.iter().all(|p| p.apart));
+    assert!(doc.places.iter().all(|p| p.apart && p.row));
     let us: Vec<Update> = doc
         .places
         .iter()
@@ -445,4 +445,31 @@ fn a_place_says_which_comment_names_it() {
     ));
     let m: Vec<&str> = d.places.iter().map(|p| p.marker.as_str()).collect();
     assert_eq!(m, ["<!--[kept t/x {:q 1}]-->", "<!--[kept/end t/x]-->"]);
+}
+
+#[test]
+fn a_block_that_ends_in_html_leaves_its_closing_marker_a_line_of_its_own() {
+    let t = "<!--[kept t/x :as [:details [:summary \"More\"] [:p value]]]-->\n<!--[kept/end]-->\n\nMine.\n";
+    let (out, problems, _) = after(t, "nil", "\"a\"");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(
+        out.contains("</details>\n\n<!--[kept/end]-->\n\nMine."),
+        "{out}"
+    );
+    // Written again, it's as it was.
+    let (again, _, _) = after(&out, "nil", "\"a\"");
+    assert_eq!(
+        strip(&again)
+            .matches("</details>\n\n<!--[kept/end]")
+            .count(),
+        1,
+        "{again}"
+    );
+    // Any other block keeps its marker on the next line.
+    let (list, _, _) = after(
+        "<!--[kept t/x :as [:ul value]]-->\n<!--[kept/end]-->\n",
+        "nil",
+        "[\"a\"]",
+    );
+    assert!(list.contains("- a\n<!--[kept/end]-->"), "{list}");
 }
