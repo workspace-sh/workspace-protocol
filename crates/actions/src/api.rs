@@ -157,7 +157,7 @@ fn load(input: &J) -> Result<Doc, String> {
 fn problems_json(problems: &[Problem]) -> J {
     problems
         .iter()
-        .map(|p| json!({ "about": p.about, "message": p.message }))
+        .map(|p| json!({ "about": p.about, "message": p.message, "marker": p.marker }))
         .collect()
 }
 
@@ -167,6 +167,7 @@ fn doc_json(doc: &Doc) -> J {
         "places": doc.places.iter().map(|p| json!({
             "key": p.key, "action": p.action, "inputs": print(&p.inputs), "at": p.at,
             "value": to_json(&p.value), "edited": p.edited, "apart": p.apart, "row": p.row, "marker": p.marker,
+            "cell": p.cell.map(|(column, row)| json!({ "column": column, "row": row })),
         })).collect::<Vec<_>>(),
         "problems": problems_json(&doc.problems),
     })

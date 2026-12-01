@@ -248,10 +248,7 @@ pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, 
             .and_then(sized)
         {
             Ok(e) => edits.extend(e),
-            Err(message) => problems.push(Problem {
-                about: u.key.clone(),
-                message,
-            }),
+            Err(message) => problems.push(Problem::new(u.key.clone(), message)),
         }
     }
     edits.sort_by_key(|e| std::cmp::Reverse(e.0));
@@ -1188,6 +1185,7 @@ fn add(
     (start, end): (usize, usize),
     kind: Kind,
     (edited, apart, row_place): (bool, bool, bool),
+    cell: Option<(usize, usize)>,
     row: &[(Value, Value)],
     marker: &str,
 ) {
@@ -1219,6 +1217,7 @@ fn add(
                 edited,
                 apart,
                 row: row_place,
+                cell,
                 marker: marker.to_string(),
             },
             head,
@@ -1226,10 +1225,13 @@ fn add(
             end,
             kind,
         }),
-        Err(e) => doc.problems.push(Problem {
-            about: head.id,
-            message: format!("a kept marker's inputs can't be read: {e}"),
-        }),
+        Err(e) => doc.problems.push(
+            Problem::new(
+                head.id,
+                format!("a kept marker's inputs can't be read: {e}"),
+            )
+            .at(marker),
+        ),
     }
 }
 
@@ -1262,13 +1264,14 @@ fn cells(line: &str, at: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// The cells one marker under a table fills, each with the rest of its row.
+/// The cells one marker under a table fills: where each is in the text, its
+/// column and row (the headings' is 0), and the rest of its row.
 #[allow(clippy::type_complexity)]
 fn column(
     text: &str,
     head: &Head,
     marker: usize,
-) -> Result<Vec<(usize, usize, Vec<(Value, Value)>)>, String> {
+) -> Result<Vec<((usize, usize), (usize, usize), Vec<(Value, Value)>)>, String> {
     let word = |name: &str| -> Result<Option<String>, String> {
         match head.setting(name).map(|s| read(&unescape_comment(s))) {
             None => Ok(None),
@@ -1308,11 +1311,18 @@ fn column(
     let Some(n) = names.iter().position(|h| *h == name) else {
         return Err(match closest(&name, &names).first() {
             Some(c) => format!("there's no column called {name:?}. Did you mean {c:?}?"),
-            None => format!("there's no column called {name:?}"),
+            None => format!(
+                "there's no column called {name:?}. This table's columns: {}",
+                names
+                    .iter()
+                    .map(|n| format!("{n:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         });
     };
     let mut out = Vec::new();
-    for (from, line) in &lines[2..] {
+    for (i, (from, line)) in lines[2..].iter().enumerate() {
         let cs = cells(line, *from);
         let Some(cell) = cs.get(n).copied() else {
             continue;
@@ -1339,7 +1349,7 @@ fn column(
                 };
                 (key, Value::Str(said(*c)))
             });
-        out.push((cell.0, cell.1, of_row.collect()));
+        out.push((cell, (n, i + 1), of_row.collect()));
     }
     match row {
         Some(r) if out.is_empty() => Err(format!("there's no row called {r:?}")),
@@ -1417,40 +1427,46 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                 Comment::Action(src) => {
                     let edn = unescape_comment(src);
                     match parse_action(&edn) {
-                        Ok(a) if doc.action(&a.id).is_some() => doc.problems.push(Problem {
-                            about: a.id.clone(),
-                            message: format!(
+                        Ok(a) if doc.action(&a.id).is_some() => doc.problems.push(Problem::new(
+                            a.id.clone(),
+                            format!(
                                 "this document defines {} twice; the first one is used",
                                 a.id
                             ),
-                        }),
+                        )),
                         Ok(a) => doc.actions.push(Defined {
                             id: a.id,
                             edn: edn.trim().to_string(),
                         }),
-                        Err(e) => doc.problems.push(Problem {
-                            about: edn.trim().chars().take(40).collect(),
-                            message: e.to_string(),
-                        }),
+                        Err(e) => doc.problems.push(Problem::new(
+                            edn.trim().chars().take(40).collect::<String>(),
+                            e.to_string(),
+                        )),
                     }
                 }
                 Comment::Open(inner) | Comment::LineStart(inner) => {
                     let head = match Head::read(inner) {
                         Ok(h) => h,
                         Err(message) => {
-                            doc.problems.push(Problem {
-                                about: inner.chars().take(40).collect(),
-                                message: format!("a kept marker can't be read: {message}"),
-                            });
+                            doc.problems.push(
+                                Problem::new(
+                                    inner.chars().take(40).collect::<String>(),
+                                    format!("a kept marker can't be read: {message}"),
+                                )
+                                .at(&text[start..end]),
+                            );
                             i = end;
                             continue;
                         }
                     };
-                    if let Some((_, _, was)) = open.take() {
-                        doc.problems.push(Problem {
-                            about: was.id,
-                            message: format!("this kept marker has no {CLOSE} before the next one"),
-                        });
+                    if let Some((from, value_from, was)) = open.take() {
+                        doc.problems.push(
+                            Problem::new(
+                                was.id,
+                                format!("this kept marker has no {CLOSE} before the next one"),
+                            )
+                            .at(&text[from..value_from]),
+                        );
                     }
                     if inner.starts_with("kept/end") {
                         let (from, edited) = line_start_value(text, start, head.check.as_deref());
@@ -1468,13 +1484,14 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                             at,
                             Kind::LineStart,
                             (edited, in_row, in_row),
+                            None,
                             &[],
                             &text[start..end],
                         );
                     } else if head.setting("column").is_some() {
                         match column(text, &head, start) {
                             Ok(cells) => {
-                                for (a, b, row) in cells {
+                                for ((a, b), cell, row) in cells {
                                     let value = unescaped(text[a..b].trim());
                                     let kind = Kind::Cell(a, b);
                                     add(
@@ -1485,15 +1502,15 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                                         (start, end),
                                         kind,
                                         (false, true, true),
+                                        Some(cell),
                                         &row,
                                         &text[start..end],
                                     );
                                 }
                             }
-                            Err(message) => doc.problems.push(Problem {
-                                about: head.id,
-                                message,
-                            }),
+                            Err(message) => doc
+                                .problems
+                                .push(Problem::new(head.id, message).at(&text[start..end])),
                         }
                     } else {
                         open = Some((start, end, head));
@@ -1516,6 +1533,7 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                                 in_row || (first && text[from..end].contains('\n')),
                                 in_row,
                             ),
+                            None,
                             &[],
                             &text[from..value_from],
                         );
@@ -1528,11 +1546,11 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
         }
         i += c.len_utf8();
     }
-    if let Some((_, _, head)) = open {
-        doc.problems.push(Problem {
-            about: head.id,
-            message: format!("this kept marker has no {CLOSE} after it"),
-        });
+    if let Some((from, value_from, head)) = open {
+        doc.problems.push(
+            Problem::new(head.id, format!("this kept marker has no {CLOSE} after it"))
+                .at(&text[from..value_from]),
+        );
     }
     doc.places = marked.iter().map(|m| m.place.clone()).collect();
     (doc, marked)

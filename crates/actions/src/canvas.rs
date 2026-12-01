@@ -81,7 +81,7 @@ pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, 
         let text_json = match sized {
             Ok(v) => v,
             Err(message) => {
-                problems.push(problem(u.key.clone(), message));
+                problems.push(Problem::new(u.key.clone(), message));
                 continue;
             }
         };
@@ -99,20 +99,13 @@ pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, 
     (apply_edits(text, edits), skipped, problems)
 }
 
-fn problem(about: impl Into<String>, message: impl Into<String>) -> Problem {
-    Problem {
-        about: about.into(),
-        message: message.into(),
-    }
-}
-
 /// Read an action's EDN into `doc`, returning its id. `named` is the id it's
 /// stored under, when it's stored by id.
 pub(crate) fn define(doc: &mut Doc, edn: &str, named: Option<&str>) -> Option<String> {
     match parse_action(edn) {
         Ok(a) => {
             if named.is_some_and(|n| n != a.id) {
-                doc.problems.push(problem(
+                doc.problems.push(Problem::new(
                     named.unwrap(),
                     format!(
                         "this action is stored as {} and calls itself {}",
@@ -131,7 +124,7 @@ pub(crate) fn define(doc: &mut Doc, edn: &str, named: Option<&str>) -> Option<St
             Some(a.id)
         }
         Err(e) => {
-            doc.problems.push(problem(
+            doc.problems.push(Problem::new(
                 named.map_or_else(|| edn.trim().chars().take(40).collect(), str::to_string),
                 e.to_string(),
             ));
@@ -150,9 +143,10 @@ pub(crate) fn define_all(doc: &mut Doc, actions: Option<&J>) {
             J::String(edn) => {
                 define(doc, edn, Some(id));
             }
-            _ => doc
-                .problems
-                .push(problem(id, "an action in x-actions is its EDN, as text")),
+            _ => doc.problems.push(Problem::new(
+                id,
+                "an action in x-actions is its EDN, as text",
+            )),
         }
     }
 }
@@ -162,7 +156,7 @@ fn scan(text: &str) -> (Doc, Vec<Node>) {
     let mut nodes = Vec::new();
     let start = text.len() - text.trim_start().len();
     let Some((top, _)) = members(text, start) else {
-        doc.problems.push(problem(
+        doc.problems.push(Problem::new(
             "canvas",
             "this isn't a JSON Canvas: it isn't a JSON object",
         ));
@@ -196,7 +190,7 @@ fn scan(text: &str) -> (Doc, Vec<Node>) {
             continue;
         };
         if node.get("type").and_then(J::as_str) != Some("text") {
-            doc.problems.push(problem(
+            doc.problems.push(Problem::new(
                 format!("n:{id}"),
                 "only a text node can keep a value: its text is the value",
             ));
@@ -218,6 +212,7 @@ fn scan(text: &str) -> (Doc, Vec<Node>) {
                 edited: false,
                 apart: false,
                 row: false,
+                cell: None,
                 marker: String::new(),
             },
             start: a,

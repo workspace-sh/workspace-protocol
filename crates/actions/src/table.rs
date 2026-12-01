@@ -45,10 +45,10 @@ fn schema(schema: &str) -> (Doc, Vec<(String, String)>) {
     let mut doc = Doc::default();
     let mut filled = Vec::new();
     let Ok(J::Object(s)) = serde_json::from_str::<J>(schema) else {
-        doc.problems.push(Problem {
-            about: "schema.json".into(),
-            message: "the table's schema isn't a JSON object".into(),
-        });
+        doc.problems.push(Problem::new(
+            "schema.json",
+            "the table's schema isn't a JSON object",
+        ));
         return (doc, filled);
     };
     define_all(&mut doc, s.get("x-actions"));
@@ -60,12 +60,10 @@ fn schema(schema: &str) -> (Doc, Vec<(String, String)>) {
             continue;
         };
         if doc.action(action).is_none() {
-            doc.problems.push(Problem {
-                about: name.into(),
-                message: format!(
-                    "the field {name} names the action {action}, which x-actions doesn't have"
-                ),
-            });
+            doc.problems.push(Problem::new(
+                name,
+                format!("the field {name} names the action {action}, which x-actions doesn't have"),
+            ));
             continue;
         }
         filled.push((name.to_string(), action.to_string()));
@@ -114,10 +112,10 @@ pub fn apply_reporting(
         }
         let written = (!over(&u.keep, KEPT_BYTES)).then(|| to_json(&u.keep).to_string());
         let Some(written) = written.filter(|w| w.len() <= KEPT_BYTES) else {
-            problems.push(Problem {
-                about: u.key.clone(),
-                message: too_large("the value", KEPT_BYTES),
-            });
+            problems.push(Problem::new(
+                u.key.clone(),
+                too_large("the value", KEPT_BYTES),
+            ));
             continue;
         };
         let Some(edit) = set_member(rows, cell.start, &cell.field, &written) else {
@@ -214,6 +212,7 @@ fn scan(schema_text: &str, rows: &str) -> (Doc, Vec<Cell>) {
                     edited: false,
                     apart: false,
                     row: false,
+                    cell: None,
                     marker: String::new(),
                 },
                 start,
