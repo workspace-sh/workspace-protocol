@@ -269,6 +269,8 @@ fn a_column_is_filled_a_row_at_a_time() {
         read("{:City \"Rome | It\" :Guests \"2\"}").unwrap()
     );
     assert!(doc.places.iter().all(|p| p.apart && p.row));
+    let cells: Vec<_> = doc.places.iter().map(|p| p.cell).collect();
+    assert_eq!(cells, [Some((2, 1)), Some((2, 2))]);
     let us: Vec<Update> = doc
         .places
         .iter()

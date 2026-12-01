@@ -214,6 +214,7 @@ fn scan(schema_text: &str, rows: &str) -> (Doc, Vec<Cell>) {
                     edited: false,
                     apart: false,
                     row: false,
+                    cell: None,
                     marker: String::new(),
                 },
                 start,

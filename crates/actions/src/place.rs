@@ -31,6 +31,9 @@ pub struct Place {
     pub apart: bool,
     /// It's in a Markdown table's row: a cell's own marker, or a cell of a column's.
     pub row: bool,
+    /// The cell a marker under a Markdown table fills: its column, and its
+    /// row, the headings' being 0. A view draws a column's mark by it.
+    pub cell: Option<(usize, usize)>,
     /// The comment that names it, as it's written: how a view that's told of
     /// its comments knows which is which. Markdown's only.
     pub marker: String,

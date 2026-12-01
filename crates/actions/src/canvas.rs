@@ -218,6 +218,7 @@ fn scan(text: &str) -> (Doc, Vec<Node>) {
                 edited: false,
                 apart: false,
                 row: false,
+                cell: None,
                 marker: String::new(),
             },
             start: a,
