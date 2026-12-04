@@ -1,0 +1,309 @@
+// The guest's side of a share: open a share link and read, or edit, what it
+// covers, through the relay, on the sharing device itself.
+//
+// This is what the web client's `connect(share)` returns: the files behind
+// the .table library's TableFs interface, the access the link gives, and
+// events for a file changing and for the share ending. Nothing is kept here:
+// every read goes to the sharing device, so a share is open only while that
+// device is online. A dropped connection is tried again once before the share
+// counts as offline.
+//
+// Browser-safe: no host builtins, and nothing from the workspace's
+// replication stack, only the relay client and the share protocol. A
+// browser bundle maps sodium-native to sodium-javascript (sodium-universal's
+// own browser field does) and needs the `events` package.
+
+// First, before anything loads secret-stream: see sodium-browser.ts.
+import './sodium-browser.ts';
+import b4a from 'b4a';
+import Protomux from 'protomux';
+import c from 'compact-encoding';
+import { meet, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
+import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
+
+import { decodeShareLink, type ShareLink } from './link.ts';
+import { CHUNK, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
+
+/** The files a share holds, in the shape of the .table library's TableFs. */
+export interface SharedFs {
+  readText(path: string): Promise<string | null>;
+  writeText(path: string, content: string): Promise<void>;
+  rename(from: string, to: string): Promise<void>;
+  mkdir(path: string): Promise<void>;
+  list(path: string): Promise<{ name: string; directory: boolean }[] | null>;
+  remove(path: string): Promise<void>;
+  readBytes(path: string): Promise<Uint8Array | null>;
+  writeBytes(path: string, bytes: Uint8Array): Promise<void>;
+  size(path: string): Promise<number | null>;
+  readHead(path: string, bytes: number): Promise<Uint8Array | null>;
+  readRange(path: string, start: number, bytes: number): Promise<Uint8Array | null>;
+  stamp(path: string): Promise<string | null>;
+}
+
+/** A share as the web client reads it (its FilesHost). */
+export interface SharedFiles {
+  fs: SharedFs;
+  /** Everything shared is under this folder: "" for the share itself. */
+  root: string;
+  access: Access;
+  onChanged(listener: (path: string) => void): () => void;
+  onClosed(listener: (reason: ClosedReason) => void): () => void;
+  /** Leave the share. */
+  close(): void;
+}
+
+/** A share that could not be opened, and why, in words for the person holding the link. */
+export class ShareUnavailable extends Error {
+  readonly reason: ClosedReason | 'unreadable';
+  constructor(reason: ClosedReason | 'unreadable', message: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+export interface ConnectOptions {
+  /** How long to wait for the sharing device at the relay. */
+  timeoutMs?: number;
+  /** How long to look for it again after the connection drops. */
+  reconnectMs?: number;
+  socket?: RelaySocketFactory;
+  now?: () => number;
+}
+
+interface Session {
+  send(header: Header, data?: Uint8Array | null): void;
+  pending: Map<number, { resolve: (v: { result: unknown; data: Uint8Array }) => void; reject: (e: Error) => void }>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  conn: any;
+}
+
+const WORDS: Record<ClosedReason, string> = {
+  offline: 'The person sharing this is offline.',
+  expired: 'This link has expired.',
+  revoked: 'This link was turned off.',
+};
+
+/** Open a share link: the value after `#share=`, or a URL holding one. */
+export async function connect(share: string | ShareLink, opts: ConnectOptions = {}): Promise<SharedFiles> {
+  let link: ShareLink;
+  try {
+    link = typeof share === 'string' ? decodeShareLink(share) : share;
+  } catch (error) {
+    throw new ShareUnavailable('unreadable', (error as Error).message);
+  }
+  const now = opts.now ?? Date.now;
+  if (link.expiresAt !== null && now() >= link.expiresAt) throw new ShareUnavailable('expired', WORDS.expired);
+  const keyPair = keyPairFromSeed(link.guestSeed);
+
+  const changedListeners = new Set<(path: string) => void>();
+  const closedListeners = new Set<(reason: ClosedReason) => void>();
+  let closedWith: ClosedReason | null = null;
+  let leaving = false;
+  let counter = 0;
+  let access: Access = link.access;
+
+  /** Meet the sharing device and present the grant; resolves once it is ready. */
+  async function open(timeoutMs: number): Promise<Session> {
+    const conn = await meet({
+      url: link.relay,
+      keyPair,
+      remotePublicKey: link.sharer,
+      timeoutMs,
+      ...(opts.socket ? { socket: opts.socket } : {}),
+    });
+    if (!conn) throw new ShareUnavailable('offline', WORDS.offline);
+    return new Promise<Session>((resolve, reject) => {
+      let ready = false;
+      let told: ClosedReason | null = null;
+      const mux = Protomux.from(conn);
+      const channel = mux.createChannel({ protocol: SHARE_PROTOCOL, onclose: () => conn.destroy() });
+      if (!channel) {
+        conn.destroy();
+        return reject(new ShareUnavailable('offline', WORDS.offline));
+      }
+      const session: Session = {
+        conn,
+        pending: new Map(),
+        send: (header, data) => message.send(frame(header, data)),
+      };
+      const message = channel.addMessage({
+        encoding: c.raw,
+        onmessage: (bytes: Uint8Array) => {
+          let header: Header;
+          let data: Uint8Array;
+          try {
+            ({ header, data } = unframe(bytes));
+          } catch {
+            return conn.destroy();
+          }
+          if (header.t === 'ready') {
+            ready = true;
+            if (header.access === 'view' || header.access === 'edit') access = header.access;
+            return resolve(session);
+          }
+          if (header.t === 'closed') {
+            told = (['offline', 'expired', 'revoked'] as const).find((r) => r === header.reason) ?? 'revoked';
+            return;
+          }
+          if (header.t === 'changed' && typeof header.path === 'string') {
+            for (const listener of changedListeners) listener(header.path);
+            return;
+          }
+          if (header.t === 'res' && typeof header.n === 'number') {
+            const waiting = session.pending.get(header.n);
+            if (!waiting) return;
+            session.pending.delete(header.n);
+            if (typeof header.error === 'string') waiting.reject(new Error(header.error));
+            else waiting.resolve({ result: header.result, data: new Uint8Array(data) });
+          }
+        },
+      });
+      conn.once('close', () => {
+        for (const waiting of session.pending.values()) waiting.reject(new Error(WORDS[told ?? 'offline']));
+        session.pending.clear();
+        if (!ready) return reject(new ShareUnavailable(told ?? 'offline', WORDS[told ?? 'offline']));
+        void dropped(told);
+      });
+      conn.on('error', () => {});
+      channel.open();
+      message.send(frame({ t: 'hello', id: link.id }, link.grant));
+    });
+  }
+
+  let current: Promise<Session> = open(opts.timeoutMs ?? 30_000);
+  // A failure to open at all is the caller's: connect rejects with it.
+  await current;
+
+  function finish(reason: ClosedReason): void {
+    if (closedWith) return;
+    closedWith = reason;
+    clearTimeout(expiryTimer);
+    current = Promise.reject(new ShareUnavailable(reason, WORDS[reason]));
+    current.catch(() => {});
+    for (const listener of closedListeners) listener(reason);
+  }
+
+  async function dropped(told: ClosedReason | null): Promise<void> {
+    if (closedWith || leaving) return;
+    if (told) return finish(told);
+    const again = open(opts.reconnectMs ?? 20_000);
+    current = again;
+    again.catch(() => {});
+    try {
+      await again;
+    } catch (error) {
+      finish(error instanceof ShareUnavailable && error.reason !== 'unreadable' ? error.reason : 'offline');
+    }
+  }
+
+  const untilExpiry = link.expiresAt === null ? null : link.expiresAt - now();
+  const expiryTimer = setTimeout(
+    () => {
+      finish('expired');
+      void current.then((s) => s.conn.destroy(), () => {});
+    },
+    untilExpiry !== null && untilExpiry < 2 ** 31 ? untilExpiry : 2 ** 31 - 1,
+  );
+  if (untilExpiry === null || untilExpiry >= 2 ** 31) clearTimeout(expiryTimer);
+
+  async function ask(op: string, args: Record<string, unknown>, data?: Uint8Array): Promise<{ result: unknown; data: Uint8Array }> {
+    if (closedWith) throw new ShareUnavailable(closedWith, WORDS[closedWith]);
+    const session = await current;
+    const n = ++counter;
+    return new Promise((resolve, reject) => {
+      session.pending.set(n, { resolve, reject });
+      try {
+        session.send({ t: 'req', n, op, ...args }, data ?? null);
+      } catch (error) {
+        session.pending.delete(n);
+        reject(error as Error);
+      }
+    });
+  }
+
+  async function readRange(path: string, start: number, bytes: number): Promise<Uint8Array | null> {
+    const parts: Uint8Array[] = [];
+    let at = start;
+    let left = bytes;
+    for (;;) {
+      const { result, data } = await ask('read', { path, start: at, bytes: Math.min(left, CHUNK) });
+      if (result === null) return null;
+      parts.push(data);
+      at += data.length;
+      left -= data.length;
+      const size = (result as { size: number }).size;
+      if (left <= 0 || data.length === 0 || at >= size) break;
+    }
+    return parts.length === 1 ? parts[0]! : new Uint8Array(b4a.concat(parts));
+  }
+
+  async function readBytes(path: string): Promise<Uint8Array | null> {
+    const first = await ask('read', { path, start: 0, bytes: CHUNK });
+    if (first.result === null) return null;
+    const size = (first.result as { size: number }).size;
+    if (first.data.length >= size) return first.data;
+    const rest = await readRange(path, first.data.length, size - first.data.length);
+    return new Uint8Array(b4a.concat([first.data, rest ?? new Uint8Array(0)]));
+  }
+
+  async function writeBytes(path: string, bytes: Uint8Array): Promise<void> {
+    let offset = 0;
+    do {
+      const piece = bytes.subarray(offset, offset + CHUNK);
+      const last = offset + piece.length >= bytes.length;
+      await ask('write', { path, offset, last }, piece);
+      offset += piece.length;
+    } while (offset < bytes.length);
+  }
+
+  const fs: SharedFs = {
+    async readText(path) {
+      const bytes = await readBytes(path);
+      return bytes === null ? null : new TextDecoder().decode(bytes);
+    },
+    writeText: (path, content) => writeBytes(path, new TextEncoder().encode(content)),
+    async rename(from, to) {
+      await ask('rename', { from, to });
+    },
+    async mkdir(path) {
+      await ask('mkdir', { path });
+    },
+    async list(path) {
+      return (await ask('list', { path })).result as { name: string; directory: boolean }[] | null;
+    },
+    async remove(path) {
+      await ask('remove', { path });
+    },
+    readBytes,
+    writeBytes,
+    async size(path) {
+      return (await ask('size', { path })).result as number | null;
+    },
+    readHead: (path, bytes) => readRange(path, 0, bytes),
+    readRange,
+    async stamp(path) {
+      return (await ask('stamp', { path })).result as string | null;
+    },
+  };
+
+  return {
+    fs,
+    root: '',
+    get access() {
+      return access;
+    },
+    onChanged(listener) {
+      changedListeners.add(listener);
+      return () => changedListeners.delete(listener);
+    },
+    onClosed(listener) {
+      closedListeners.add(listener);
+      return () => closedListeners.delete(listener);
+    },
+    close() {
+      leaving = true;
+      clearTimeout(expiryTimer);
+      void current.then((s) => s.conn.destroy(), () => {});
+    },
+  };
+}
