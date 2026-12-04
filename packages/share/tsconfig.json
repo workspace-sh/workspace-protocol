@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "types": ["node"],
+    "paths": {
+      "react-native": ["../p2p-runtime/src/stubs/react-native.d.ts"]
+    }
+  },
+  "include": ["src", "tests", "../p2p-runtime/src/ambient.d.ts"]
+}

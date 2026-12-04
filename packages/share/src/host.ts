@@ -1,0 +1,199 @@
+// The sharing side of live share, as an application: it makes shares of a
+// folder on this device, holds each one open at a relay for as long as it is
+// on, and serves its files to the browser holding its link.
+//
+// It is built only from the libraries: the link format and the file service
+// from @workspace.sh/workspace's share modules, the grant from
+// ucan-boundary, and the relay client from p2p-runtime. A share is live only
+// while this runs; nothing is copied anywhere else.
+//
+// The relay pairs two connections per meeting, so each share keeps one
+// connection waiting there under the meeting key it shares with its guest,
+// and opens the next as soon as one ends or the relay lets a wait go.
+
+import b4a from 'b4a';
+import sodium from 'sodium-universal';
+import { meet, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
+import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
+import { issueShareGrant, principalFromSeed, type Did } from '@workspace.sh/ucan-boundary';
+import {
+  ShareScope,
+  encodeShareLink,
+  serveShare,
+  type Access,
+  type ServedShare,
+  type ShareFs,
+  type ShareLink,
+} from '@workspace.sh/workspace/share';
+
+export interface SharingOptions {
+  /** This device's identity seed: 32 bytes. */
+  seed: Uint8Array;
+  /** The relay shares are held open at, e.g. wss://relay.example */
+  relay: string;
+  /** The folder shares are made from. */
+  fs: ShareFs;
+  /** How long one wait at the relay lasts before it is opened again. */
+  waitMs?: number;
+  socket?: RelaySocketFactory;
+  now?: () => number;
+}
+
+export interface NewShare {
+  /** What it covers, relative to the folder: "" for all of it. */
+  paths: string[];
+  access: Access;
+  /** When it ends, in milliseconds since epoch; null for never. */
+  expiresAt: number | null;
+}
+
+export interface Share {
+  readonly id: string;
+  readonly link: ShareLink;
+  /** The value that follows `#share=` in the web client's address. */
+  readonly fragment: string;
+  /** Turn the share off: its guest is told and the link stops working. */
+  revoke(): void;
+  /** Whether it is still on. */
+  readonly on: boolean;
+}
+
+export interface Sharing {
+  readonly did: Did;
+  share(opts: NewShare): Promise<Share>;
+  /** A file in the folder changed; every share covering it tells its guest. */
+  changed(path: string): void;
+  /** Stop sharing everything: guests see the sharer go offline. */
+  close(): Promise<void>;
+}
+
+const random = (n: number) => {
+  const out = b4a.alloc(n);
+  sodium.randombytes_buf(out);
+  return out as Uint8Array;
+};
+
+export async function startSharing(opts: SharingOptions): Promise<Sharing> {
+  const now = opts.now ?? Date.now;
+  const keyPair = keyPairFromSeed(opts.seed);
+  const principal = await principalFromSeed(opts.seed);
+  const did = principal.did();
+  const live = new Set<{ served: ServedShare | null; stop(): void; done: Promise<void> }>();
+  let closed = false;
+
+  async function share(spec: NewShare): Promise<Share> {
+    if (closed) throw new Error('sharing has stopped');
+    const scope = new ShareScope(spec.paths);
+    const id = b4a.toString(random(16), 'hex');
+    const guestSeed = random(32);
+    const guestKey = keyPairFromSeed(guestSeed).publicKey;
+    const guest = didFromPublicKey(guestKey) as Did;
+    const grant = await issueShareGrant({ sharer: principal, guest, id, access: spec.access, expiresAt: spec.expiresAt });
+    const link: ShareLink = {
+      relay: opts.relay,
+      sharer: keyPair.publicKey,
+      guestSeed,
+      grant,
+      id,
+      paths: [...scope.paths],
+      access: spec.access,
+      expiresAt: spec.expiresAt,
+    };
+
+    let on = true;
+    let waiting: RelaySocket | null = null;
+    const expired = () => spec.expiresAt !== null && now() >= spec.expiresAt;
+    const factory: RelaySocketFactory = (url) => {
+      const make =
+        opts.socket ??
+        ((u: string) => new (globalThis as unknown as { WebSocket: new (u: string) => RelaySocket }).WebSocket(u));
+      waiting = make(url);
+      return waiting;
+    };
+    const entry = {
+      served: null as ServedShare | null,
+      stop() {
+        on = false;
+        try {
+          waiting?.close(1000);
+        } catch {
+          /* already closed */
+        }
+      },
+      done: Promise.resolve(),
+    };
+
+    entry.done = (async () => {
+      let backoff = 1000;
+      while (on && !closed && !expired()) {
+        const started = now();
+        const conn = await meet({
+          url: opts.relay,
+          keyPair,
+          remotePublicKey: guestKey,
+          timeoutMs: opts.waitMs ?? 70_000,
+          socket: factory,
+        });
+        waiting = null;
+        if (!conn) {
+          // A relay that turned the wait down at once is down or refusing:
+          // wait a little longer each time before asking again.
+          if (now() - started < 1000 && on && !closed) {
+            await new Promise((r) => setTimeout(r, backoff));
+            backoff = Math.min(backoff * 2, 30_000);
+          }
+          continue;
+        }
+        backoff = 1000;
+        const served = serveShare({
+          connection: conn,
+          fs: opts.fs,
+          id,
+          paths: scope.paths,
+          access: spec.access,
+          sharer: did,
+          guest,
+          isOn: () => on && !closed,
+        });
+        entry.served = served;
+        await served.ended;
+        entry.served = null;
+      }
+      live.delete(entry);
+    })();
+    live.add(entry);
+
+    return {
+      id,
+      link,
+      fragment: encodeShareLink(link),
+      get on() {
+        return on && !closed && !expired();
+      },
+      revoke() {
+        if (!on) return;
+        on = false;
+        entry.served?.end('revoked');
+        entry.stop();
+      },
+    };
+  }
+
+  return {
+    did,
+    share,
+    changed(path) {
+      for (const entry of live) entry.served?.changed(path);
+    },
+    async close() {
+      closed = true;
+      const ending = [...live].map((entry) => {
+        entry.stop();
+        // To the guest, the sharer went offline.
+        entry.served?.end('offline');
+        return entry.done;
+      });
+      await Promise.all(ending);
+    },
+  };
+}

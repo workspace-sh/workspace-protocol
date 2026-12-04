@@ -1,0 +1,115 @@
+# Live share
+
+A share link opens a folder, or some of its files, in a browser: the
+Workspace web client. The files are read, and edited when the link allows
+it, on the sharing device itself, through a relay. Nothing is copied into the
+browser or onto a server, so a share is open only while the sharing device is
+online.
+
+Status: first version, December 2026. View and edit while the sharer is
+online.
+
+## The parts
+
+| Part | Where | What it does |
+|---|---|---|
+| Link | `@workspace.sh/workspace/share` (`link.ts`) | Everything a guest needs, in the URL fragment |
+| Grant | `@workspace.sh/ucan-boundary` | A UCAN delegation from the sharing device to the guest's key |
+| Guest | `@workspace.sh/workspace/share/guest` | `connect(link)`: the files as a TableFs, the access, change and close events. Browser-safe |
+| File service | `@workspace.sh/workspace/share` (`serve.ts`) | The sharing device's side of one guest connection |
+| Folder | `@workspace.sh/workspace/share/folder` | A folder on the sharing device as the share's files |
+| Sharing application | `@workspace.sh/share` | Holds a device's shares open at a relay and serves them |
+| Relay | `@workspace.sh/relay` | Unchanged: pairs two connections by meeting key |
+
+## The link
+
+`<web client>#share=<value>`. The value is base64url JSON holding:
+
+- the relay's URL;
+- the sharing device's public key;
+- a key seed made for this share's guest;
+- the grant, signed by the sharing device to the guest's key: the share's
+  id, `share/view` or `share/edit`, and the expiry;
+- what the share covers, its access and expiry, for the page to show.
+
+The fragment never reaches a server, the web client's host included. Whoever
+holds the link holds the guest key, so the link is as secret as the access
+it gives.
+
+## Meeting
+
+A browser cannot open UDP, so it cannot hole-punch. Both sides use the relay
+devices already fall back to:
+
+1. The meeting key is a Diffie-Hellman exchange between the guest key and
+   the sharing device's key, hashed with the hour (`p2p-runtime/relay.ts`,
+   the same as between two devices). Only those two can compute it.
+2. The sharing device keeps one connection waiting at the relay under that
+   key for each share that is on, and opens the next when one ends or the
+   relay lets a wait go.
+3. The browser opens a WebSocket under the same key, and the relay pairs
+   them.
+4. Both run Noise (`@hyperswarm/secret-stream`) end to end over the pipe,
+   and each checks the other is the key it expected. The relay passes bytes
+   it cannot read.
+
+## The share protocol
+
+One Protomux channel, `workspace-share/v1`, carrying frames of a JSON header
+and optional bytes:
+
+| From | Frame | |
+|---|---|---|
+| guest | `hello` | the share's id, and the grant |
+| sharer | `ready` | the access the grant gives, its expiry |
+| guest | `req` | `list`, `size`, `stamp`, `read` (a range), `write` (a piece), `mkdir`, `rename`, `remove` |
+| sharer | `res` | the answer, with bytes for a read |
+| sharer | `changed` | a covered file changed |
+| sharer | `closed` | `expired` or `revoked`, then the connection ends |
+
+The relay limits a frame to 1 MiB, so reads and writes move in pieces of
+256 KiB. A guest writes at most 64 MiB to one file.
+
+## What the sharing device checks
+
+On `hello`, the grant: signed by this device, straight to this guest's key
+(never passed on), for this share, and not expired.
+
+On every request:
+
+- the share is still on, and the grant has not expired, whatever the guest's
+  clock says;
+- the path is one the share covers or is under one. It is relative, with no
+  `..`, no backslash and no `.workspace` part. A folder above what is shared
+  lists only the names that lead to it;
+- a write comes from an edit grant, and does not remove or move what was
+  shared itself;
+- the folder adapter follows no symbolic links, because a link inside a
+  shared folder could otherwise lead to files the share does not cover.
+
+A write goes to the file in the shared folder, so the workspace's watcher
+saves it as the sharing device's own edit, as if it had been made there.
+
+## What a guest key cannot reach
+
+A share connection is never handed to the workspace's gate or to
+replication. The only channel the sharing device opens on it is the share
+protocol: a guest that opens `hypercore/alpha`, or a workspace's auth or
+request channel, gets no answer. The guest's key is not a member, and its
+meeting key is not one any member's device waits under.
+
+## How a share ends
+
+| Reason | When |
+|---|---|
+| `revoked` | The sharing device turned the share off, or the grant did not check out |
+| `expired` | The grant's expiry passed. Both sides keep time, and the sharing device's clock decides |
+| `offline` | The sharing device stopped sharing, or the connection dropped and one more try did not reach it |
+
+## Not yet
+
+- A single-file `.table` is served as the file it is, not in its folder form.
+- One guest at a time per link: the relay pairs two connections per meeting.
+- Holding a share open while the sharing device is offline (a Lighthouse
+  could, later).
+- WebRTC directly between browser and device, past the relay.
