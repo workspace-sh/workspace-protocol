@@ -19,7 +19,7 @@ workspace_ops::call("operations", "{}");
 
 workspace_ops::call("run", r#"{"name": "document_read",
   "input": {"workspace": "Work", "path": "Notes/Plan.md"}, "have": {}}"#);
-// → {"needs": [{"key": "workspaces", "want": "workspaces"}]}
+// → {"needs": [{"want": "workspaces", "key": "workspaces"}]}
 ```
 
 ## An operation only asks
@@ -29,8 +29,8 @@ what it needs from the app; the app does that its own way and runs the
 operation again with the answers in `have`, until it gets a result:
 
 ```text
-run  →  {"needs": [{"key": "text:/Users/me/Work/Notes/Plan.md", "want": "text", "path": "…"}]}
-run  →  {"needs": [{"key": "save:/Users/me/Work/Notes/Plan.md", "want": "save", "path": "…", "text": "…", "basedOn": "…"}]}
+run  →  {"needs": [{"want": "text", "path": "…", "key": "text:/Users/me/Work/Notes/Plan.md"}]}
+run  →  {"needs": [{"want": "save", "path": "…", "text": "…", "basedOn": "…", "key": "save:/Users/me/Work/Notes/Plan.md"}]}
 run  →  {"ok": true, "result": {"path": "Notes/Plan.md", "revision": "…", "changed": true}}
 ```
 
