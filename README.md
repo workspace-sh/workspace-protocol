@@ -236,8 +236,12 @@ workspace was distributed.
 │   │       ├── folder.ts                ← writeBundleFolder / readBundleFolder
 │   │       ├── key-delivery.ts          ← publishDelivery / scanDeliveries (#9)
 │   │       └── membership.ts            ← verifyMembership (#10)
-│   └── workspace/                       ← @workspace.sh/workspace (app-facing SDK)
-│       └── src/index.ts                 ← Workspace.create / open / invite / write
+│   ├── workspace/                       ← @workspace.sh/workspace (app-facing SDK)
+│   │   └── src/
+│   │       ├── index.ts                 ← Workspace.create / open / invite / write
+│   │       └── share/                   ← live share: link, guest connect, file service
+│   ├── relay/                           ← @workspace.sh/relay, the blind relay (an application)
+│   └── share/                           ← @workspace.sh/share, the sharing side of live share (an application)
 └── apps/
     ├── node/                            ← smoke harness over real Hyperswarm
     ├── macos/native/                    ← P2PRuntimeModule (Obj-C++ TurboModule)
@@ -253,7 +257,7 @@ each with its own index:
 
 - [Format](./docs/format/README.md): the `.workspace` on-disk shape and the `workspace://` URI scheme
 - [Sync](./docs/sync/README.md): blocks, merging, multi-writer, many workspaces in one runtime
-- [Network](./docs/network/README.md): discovery and network conditions
+- [Network](./docs/network/README.md): discovery, network conditions and live share
 - [Lighthouse](./docs/lighthouse/README.md): always-on peers a workspace opts into
 - [Permissions and identity](./docs/permissions/README.md): UCAN, joining, recovery, prior art
 - [Security](./docs/security/README.md): the threat model and risks
