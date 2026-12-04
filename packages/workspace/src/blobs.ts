@@ -33,9 +33,9 @@
 // A blob is split into fixed-size chunks, each appended as one block. The
 // reference returned carries the chunk indices, so reading is direct — no
 // scan, no index block, no lookup table. The reference is what the document
-// log stores, and it is small regardless of blob size.
+// log stores: about 5 bytes per chunk, so 19 KiB for a 256 MiB file.
 
-import { sha256Hex } from '@workspace.sh/p2p-runtime';
+import { sha256Hex, sha256Stream } from '@workspace.sh/p2p-runtime';
 import type { Log } from '@workspace.sh/p2p-runtime';
 
 /**
@@ -46,13 +46,17 @@ import type { Log } from '@workspace.sh/p2p-runtime';
 export const CHUNK_BYTES = 64 * 1024;
 
 /**
- * 64 MiB. A cap exists because a Hypercore log is the wrong home for a video
- * — every byte replicates to every peer that fetches the blob, and there is
- * no partial-file streaming here. Chosen to comfortably clear the images and
- * PDFs a workspace actually contains while refusing the case that would make
- * sync unusable. Raise it when there is a reason, not by default.
+ * 256 MiB. Memory no longer sets this: a file moves through in chunks, and on
+ * a Mac under Node the peak while storing stayed between 90 and 165 MiB above
+ * the start for files from 64 MiB to 1 GiB. What a large file still costs is
+ * proportional to its size and paid by every device: it is held twice (the log
+ * and the folder's transport form, one file per chunk), every open replays
+ * that transport form (2.2 to 3.1 s for 256 MiB on that Mac, 9.2 s for 1 GiB,
+ * and a phone will be slower), and its reference, which lists each chunk, is
+ * re-read on every pass (19 KiB at 256 MiB, 85 KiB at 1 GiB). Raise it when
+ * replay no longer grows with the log, not by default.
  */
-export const MAX_BLOB_BYTES = 64 * 1024 * 1024;
+export const MAX_BLOB_BYTES = 256 * 1024 * 1024;
 
 /**
  * A pointer to blob content, small enough to live in a document entry.
@@ -75,6 +79,11 @@ export interface BlobRef {
    * render without sniffing, and is not trusted for anything security-bearing.
    */
   contentType?: string;
+  /**
+   * The blob log it is in, hex, when that isn't the manifest's: each writer
+   * of a multi-writer workspace writes to its own.
+   */
+  log?: string;
 }
 
 export class BlobSizeError extends Error {
@@ -172,6 +181,90 @@ export async function readBlob(log: Log, ref: BlobRef): Promise<Uint8Array> {
   const actual = sha256Hex(out);
   if (actual !== ref.id) throw new BlobIntegrityError(ref.id, actual);
   return out;
+}
+
+/**
+ * Append content that arrives a chunk at a time, for a file too large to hold.
+ *
+ * The caller hashed the file first, so identical content costs nothing. It is
+ * hashed again as it is appended: a file that changed in between has written
+ * chunks no reference will ever name, which wastes them and harms nothing, and
+ * this throws rather than return a reference to content that never existed.
+ * `source` must yield `CHUNK_BYTES` at a time, and fresh memory each time.
+ */
+export async function writeBlobChunks(
+  log: Log,
+  source: AsyncIterable<Uint8Array>,
+  expected: {id: string; size: number},
+  options: {contentType?: string; seen?: Map<string, BlobRef>} = {},
+): Promise<BlobRef> {
+  if (expected.size > MAX_BLOB_BYTES) throw new BlobSizeError(expected.size);
+  const cached = options.seen?.get(expected.id);
+  if (cached) return cached;
+
+  const hash = sha256Stream();
+  const chunks: number[] = [];
+  let size = 0;
+  for await (const chunk of source) {
+    size += chunk.byteLength;
+    if (size > expected.size) throw new BlobIntegrityError(expected.id, 'content longer than declared size');
+    hash.update(chunk);
+    chunks.push(await log.append(chunk) - 1);
+  }
+  if (size !== expected.size) {
+    throw new BlobIntegrityError(expected.id, `content shorter than declared size (${size}/${expected.size})`);
+  }
+  const actual = hash.digestHex();
+  if (actual !== expected.id) throw new BlobIntegrityError(expected.id, actual);
+
+  const ref: BlobRef = {
+    v: 1,
+    id: expected.id,
+    size,
+    chunks,
+    ...(options.contentType === undefined ? {} : {contentType: options.contentType}),
+  };
+  options.seen?.set(expected.id, ref);
+  return ref;
+}
+
+/**
+ * Read a blob a chunk at a time. The last step checks the hash and throws on a
+ * mismatch, so a caller must not treat the content as good until the iteration
+ * has finished. `stallMs` limits the wait for any one chunk rather than the
+ * whole read, as a large file on a slow connection is not a stuck one.
+ */
+export async function* readBlobChunks(
+  log: Log,
+  ref: BlobRef,
+  options: {stallMs?: number} = {},
+): AsyncGenerator<Uint8Array> {
+  if (ref.size > MAX_BLOB_BYTES) throw new BlobSizeError(ref.size);
+  const hash = sha256Stream();
+  let offset = 0;
+  for (const index of ref.chunks) {
+    const chunk = await withinStall(log.get(index), options.stallMs);
+    offset += chunk.byteLength;
+    if (offset > ref.size) throw new BlobIntegrityError(ref.id, 'content longer than declared size');
+    hash.update(chunk);
+    yield chunk;
+  }
+  if (offset !== ref.size) {
+    throw new BlobIntegrityError(ref.id, `content shorter than declared size (${offset}/${ref.size})`);
+  }
+  const actual = hash.digestHex();
+  if (actual !== ref.id) throw new BlobIntegrityError(ref.id, actual);
+}
+
+function withinStall<T>(work: Promise<T>, ms: number | undefined): Promise<T> {
+  if (ms === undefined) return work;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('no peer has it yet')), ms);
+    work.then(
+      value => (clearTimeout(timer), resolve(value)),
+      error => (clearTimeout(timer), reject(error)),
+    );
+  });
 }
 
 /** Whether `value` is a well-formed blob reference. */

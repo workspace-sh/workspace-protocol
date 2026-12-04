@@ -35,18 +35,33 @@ import c from 'compact-encoding';
 // equivalent; it is a direct dependency for that reason.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 import hypercoreCryptoModule from 'hypercore-crypto';
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+import Autobase from 'autobase';
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+import ProtomuxWakeup from 'protomux-wakeup';
 
 import type {
+  BaseNode,
+  BaseOptions,
   ConnectionAuth,
   CreateRuntimeOptions,
   Did,
   Log,
   LogKey,
+  MultiLog,
   P2PRuntime,
+  RecordKeyPair,
+  RelayOptions,
+  RequestHandling,
+  SignedRecord,
   TopicId,
 } from './types.ts';
+import { MAX_REQUEST_BYTES, REQUEST_TIMEOUT_MS } from './types.ts';
 import { didFromPublicKey } from './did.ts';
+import { sha256 } from './hash.ts';
 import { flushLogToDir, hydrateLogFromDir } from './transport-form.ts';
+import { routeOf, type PeerRoute } from './route.ts';
+import { meet, type RelaySocketFactory } from './relay.ts';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const hypercoreCrypto = hypercoreCryptoModule as any;
@@ -54,19 +69,449 @@ const hypercoreCrypto = hypercoreCryptoModule as any;
 // How long to wait for a peer's membership proof before dropping a gated
 // connection. Generous — covers a slow handshake, well short of hanging.
 const AUTH_TIMEOUT_MS = 10_000;
+/** The largest welcome accepted from a connection; a manifest and attestation are about 2 KB. */
+const MAX_WELCOME_BYTES = 16 * 1024;
+/** The channel a device with no grant asks to join on (docs/permissions/join-by-link.md). */
+const REQUEST_PROTOCOL = 'workspace/request@1';
+
+// ----------------------------------------------------------------------------
+// One swarm per device
+// ----------------------------------------------------------------------------
+//
+// A device runs one runtime per open workspace, and every one of them derives
+// the SAME Noise keypair from the device's identity. Given a swarm each, they
+// all announce that one key from their own server, and an inbound connection
+// is routed to whichever the DHT reaches — not necessarily the workspace it
+// was meant for. That workspace's gate then saw a proof for a workspace it is
+// not, refused it, and destroyed a connection another workspace was using
+// (workspace-sh/workspace#525).
+//
+// So the swarm belongs to the device, not to the workspace: one per identity
+// and DHT, shared by every runtime on it, which is what makes "one connection
+// per peer, not per workspace" true in the code as well as in the design
+// (spike many-workspaces.md).
+
+interface SharedSwarm {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  swarm: any;
+  /** Every runtime currently using it; each is offered every connection. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  members: Set<(conn: any) => void>;
+  /** Connections nobody has admitted yet, with the deadline that drops them. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  pending: Map<any, ReturnType<typeof setTimeout>>;
+  /**
+   * Every live connection, admitted or not.
+   *
+   * A workspace opened while the device is already talking to a peer has to be
+   * offered that connection: the swarm will not make a second one to a peer it
+   * is already connected to, so without this the second workspace waits for a
+   * connection that will never come and reports nobody online (#525).
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  connections: Set<any>;
+  /** Hands a connection that did not come from the swarm (a relayed one) to the same path. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  offer: (conn: any) => void;
+  /** Meets this device's peers through a relay; made by the first runtime that asks. */
+  relay: RelayManager | null;
+}
+
+/** The longest a device waits between relay attempts to a peer that does not come. */
+const RELAY_BACKOFF_MAX_MS = 2 * 60 * 1000;
+const RELAY_TICK_MS = 5_000;
+/** How soon a relayed device's direct path is tried again, doubling up to the longest. */
+const DIRECT_RETRY_MIN_MS = 30_000;
+const DIRECT_RETRY_MAX_MS = 5 * 60 * 1000;
+
+/**
+ * Try a direct connection to a relayed device again. After a few failed
+ * attempts the swarm waits about ten minutes between tries, and a network
+ * change doesn't clear that count, so a few failures while a phone moved
+ * networks could leave it relayed long after a direct path was there.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function retryDirectTo(swarm: any, publicKey: Uint8Array, hex: string): void {
+  const info = swarm?.peers?.get?.(hex) as {attempts?: number} | undefined;
+  if (info) info.attempts = 0;
+  swarm?.joinPeer?.(publicKey);
+}
+
+/**
+ * Meets this device's peers through a relay when the swarm has not connected
+ * them. One per device, like the swarm: every workspace open on it adds the
+ * devices it expects, and each device is met once, over one connection that
+ * all of them share.
+ */
+class RelayManager {
+  private readonly wanted = new Set<RelayOptions>();
+  private readonly firstWanted = new Map<string, number>();
+  private readonly inFlight = new Set<string>();
+  private readonly failures = new Map<string, number>();
+  private readonly notBefore = new Map<string, number>();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly relayed = new Set<any>();
+  private readonly timer: ReturnType<typeof setInterval>;
+  /** The next round, when one is due sooner than the interval's. */
+  private soon: ReturnType<typeof setTimeout> | null = null;
+  private soonAt = Infinity;
+  private readonly onSwarmUpdate = () => this.wake();
+  /** When each relayed device's direct path is next tried, and how long the wait is now. */
+  private readonly directRetries = new Map<string, {at: number; wait: number}>();
+  /** On a new network every relayed device is worth trying straight away. */
+  private readonly onNetworkChange = () => {
+    const at = Date.now() + 2_000;
+    for (const retry of this.directRetries.values()) {
+      retry.at = at;
+      retry.wait = DIRECT_RETRY_MIN_MS;
+    }
+    this.wake(2_000);
+  };
+  private stopped = false;
+  private readonly made: SharedSwarm;
+  private readonly keyPair: { publicKey: Uint8Array; secretKey: Uint8Array };
+
+  constructor(made: SharedSwarm, keyPair: { publicKey: Uint8Array; secretKey: Uint8Array }) {
+    this.made = made;
+    this.keyPair = keyPair;
+    this.timer = setInterval(() => this.tick(), RELAY_TICK_MS);
+    if (typeof this.timer.unref === 'function') this.timer.unref();
+    // A direct attempt that ended is a reason to look now: see directFailed.
+    this.made.swarm?.on?.('update', this.onSwarmUpdate);
+    this.made.swarm?.dht?.on?.('network-change', this.onNetworkChange);
+  }
+
+  add(opts: RelayOptions): () => void {
+    this.wanted.add(opts);
+    this.wake();
+    return () => {
+      this.wanted.delete(opts);
+    };
+  }
+
+  get idle(): boolean {
+    return this.wanted.size === 0;
+  }
+
+  private connected(hex: string): boolean {
+    for (const conn of this.made.connections) {
+      const key = (conn as { remotePublicKey?: Uint8Array }).remotePublicKey;
+      if (key && b4a.toString(b4a.from(key), 'hex') === hex) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Run a round after `delayMs`, rather than on the interval's next beat. The
+   * interval alone started a device's grace up to a beat late and ended it up
+   * to a beat late, so a 20 s grace measured 25 to 30 s.
+   */
+  wake(delayMs = 0): void {
+    if (this.stopped) return;
+    const at = Date.now() + delayMs;
+    if (this.soon !== null && this.soonAt <= at) return;
+    if (this.soon !== null) clearTimeout(this.soon);
+    this.soonAt = at;
+    this.soon = setTimeout(() => {
+      this.soon = null;
+      this.soonAt = Infinity;
+      this.tick();
+    }, delayMs);
+    if (typeof this.soon.unref === 'function') this.soon.unref();
+  }
+
+  /**
+   * The swarm found this device and its direct attempt failed, as a hole-punch
+   * that cannot succeed does. The grace is there to give a direct connection
+   * the chance to form first, and this one has had it. The swarm keeps
+   * retrying, and a direct connection still ends a relayed one.
+   */
+  private directFailed(hex: string): boolean {
+    const info = this.made.swarm?.peers?.get?.(hex) as { attempts?: number; proven?: boolean } | undefined;
+    return info !== undefined && (info.attempts ?? 0) > 0 && info.proven !== true;
+  }
+
+  private retryDirect(now: number): void {
+    for (const conn of this.relayed) {
+      const key = conn.remotePublicKey as Uint8Array | undefined;
+      if (!key) continue;
+      const hex = b4a.toString(b4a.from(key), 'hex');
+      let retry = this.directRetries.get(hex);
+      if (!retry) this.directRetries.set(hex, (retry = {at: now + DIRECT_RETRY_MIN_MS, wait: DIRECT_RETRY_MIN_MS}));
+      if (now < retry.at) continue;
+      retryDirectTo(this.made.swarm, key, hex);
+      retry.wait = Math.min(retry.wait * 2, DIRECT_RETRY_MAX_MS);
+      retry.at = now + retry.wait;
+    }
+  }
+
+  private tick(): void {
+    if (this.stopped) return;
+    const now = Date.now();
+    this.retryDirect(now);
+    let next = Infinity;
+    const self = b4a.toString(b4a.from(this.keyPair.publicKey), 'hex');
+    for (const opts of this.wanted) {
+      if (opts.urls.length === 0) continue;
+      let peers: Uint8Array[];
+      try {
+        peers = opts.peers?.() ?? [];
+      } catch {
+        continue;
+      }
+      for (const peer of peers) {
+        const hex = b4a.toString(b4a.from(peer), 'hex');
+        if (hex === self || this.inFlight.has(hex)) continue;
+        if (this.connected(hex)) {
+          this.failures.delete(hex);
+          this.firstWanted.delete(hex);
+          continue;
+        }
+        if (!this.firstWanted.has(hex)) this.firstWanted.set(hex, now);
+        const graceEnds = this.firstWanted.get(hex)! + (opts.graceMs ?? 20_000);
+        if (now < graceEnds && !this.directFailed(hex)) {
+          next = Math.min(next, graceEnds);
+          continue;
+        }
+        const notBefore = this.notBefore.get(hex) ?? 0;
+        if (notBefore > now) {
+          next = Math.min(next, notBefore);
+          continue;
+        }
+        void this.attempt(hex, b4a.from(peer), opts);
+      }
+    }
+    if (next !== Infinity) this.wake(Math.max(0, next - now));
+  }
+
+  private async attempt(hex: string, peer: Uint8Array, opts: RelayOptions): Promise<void> {
+    this.inFlight.add(hex);
+    try {
+      for (const url of opts.urls) {
+        if (this.stopped || this.connected(hex)) return;
+        const conn = await meet({
+          url,
+          keyPair: this.keyPair,
+          remotePublicKey: peer,
+          ...(opts.socket ? { socket: opts.socket as RelaySocketFactory } : {}),
+        });
+        if (conn === null) continue;
+        if (this.stopped || this.connected(hex)) {
+          conn.destroy();
+          return;
+        }
+        this.failures.delete(hex);
+        this.relayed.add(conn);
+        // Keep looking for a direct path while relayed: the swarm retries this
+        // device by key (hole-punching included), and a direct connection,
+        // when it comes, ends this one (supersedeRelayed).
+        this.made.swarm?.joinPeer?.(peer);
+        conn.once('close', () => {
+          this.made.swarm?.leavePeer?.(peer);
+          this.relayed.delete(conn);
+          this.directRetries.delete(hex);
+          // Try again soon: the other device may still be there, and only the relay's path went.
+          this.notBefore.set(hex, Date.now() + RELAY_TICK_MS);
+        });
+        this.made.offer(conn);
+        return;
+      }
+      // Nobody came on any relay. Back off, but not so far that two devices
+      // that come online at different times keep missing each other.
+      const n = (this.failures.get(hex) ?? 0) + 1;
+      this.failures.set(hex, n);
+      const wait = Math.min(RELAY_BACKOFF_MAX_MS, 5_000 * 2 ** (n - 1));
+      const retryIn = wait * (0.75 + Math.random() * 0.5);
+      this.notBefore.set(hex, Date.now() + retryIn);
+      this.wake(retryIn);
+    } finally {
+      this.inFlight.delete(hex);
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.made.swarm?.dht?.off?.('network-change', this.onNetworkChange);
+    clearInterval(this.timer);
+    if (this.soon !== null) clearTimeout(this.soon);
+    this.soon = null;
+    this.made.swarm?.off?.('update', this.onSwarmUpdate);
+    for (const conn of this.relayed) {
+      try {
+        conn.destroy();
+      } catch {
+        /* already gone */
+      }
+    }
+    this.relayed.clear();
+  }
+}
+
+/**
+ * A direct connection to a device ends the relayed one to it: the relay is
+ * for when no direct path exists, and once one does the devices use it. The
+ * workspaces have already been offered the direct connection, so replication
+ * carries on over it.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function supersedeRelayed(made: Pick<SharedSwarm, 'connections'>, conn: any): void {
+  if (conn?.relayed === true || conn?.remotePublicKey === undefined) return;
+  const key = b4a.toString(b4a.from(conn.remotePublicKey), 'hex');
+  for (const other of made.connections) {
+    if (other === conn || other?.relayed !== true || other.remotePublicKey === undefined) continue;
+    if (b4a.toString(b4a.from(other.remotePublicKey), 'hex') !== key) continue;
+    try {
+      other.destroy();
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+const sharedSwarms = new Map<string, SharedSwarm>();
+
+/** Where WORKSPACE_P2P_PORT asks the DHT to listen; see listenPort. */
+export const PORT_ENV = 'WORKSPACE_P2P_PORT';
+
+/**
+ * The UDP port the DHT listens on, from WORKSPACE_P2P_PORT, or undefined for
+ * any free one.
+ *
+ * For a host meant to be reached from anywhere, such as a lighthouse: with
+ * its port forwarded (or on a machine with a public address) the DHT finds
+ * it is not firewalled, and tells peers so. Peers then dial it directly
+ * rather than hole-punching, which is what a phone on a mobile network needs:
+ * its carrier's NAT often defeats the punch.
+ */
+function listenPort(): number | undefined {
+  const env = typeof process === 'undefined' ? undefined : process.env?.[PORT_ENV];
+  if (env === undefined || env === '') return undefined;
+  const port = Number(env);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`${PORT_ENV} must be a port number, got "${env}"`);
+  }
+  return port;
+}
+
+/**
+ * The swarm for this identity and DHT, made once and shared.
+ *
+ * `onConnection` is called for every connection the swarm has, including ones
+ * that arrived before this runtime joined: a workspace opened second must
+ * still meet the peers the first one is already talking to.
+ */
+function acquireSwarm(
+  keyPair: { publicKey: Uint8Array; secretKey: Uint8Array },
+  bootstrap: Array<{ host: string; port: number }> | undefined,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  onConnection: (conn: any) => void,
+): { shared: SharedSwarm; release: () => Promise<void> } {
+  const id = `${b4a.toString(b4a.from(keyPair.publicKey), 'hex')}|${
+    bootstrap ? JSON.stringify(bootstrap) : 'public'
+  }`;
+  let shared = sharedSwarms.get(id);
+  if (shared === undefined) {
+    const port = listenPort();
+    const swarm = new Hyperswarm({ keyPair, ...(bootstrap ? { bootstrap } : {}), ...(port ? { port } : {}) });
+    const made: SharedSwarm = {
+      swarm,
+      members: new Set(),
+      pending: new Map(),
+      connections: new Set(),
+      offer: (conn) => accept(conn),
+      relay: null,
+    };
+    const accept = (conn: unknown) => {
+      // Nobody has admitted it yet. If nobody does, it goes: with the gate no
+      // longer destroying connections, this is what stops a peer holding one
+      // open on a topic it has no access to.
+      const timer = setTimeout(() => {
+        made.pending.delete(conn);
+        try {
+          (conn as { destroy(err?: Error): void }).destroy(new Error('no workspace admitted this peer'));
+        } catch {
+          /* already gone */
+        }
+      }, AUTH_TIMEOUT_MS);
+      if (typeof timer.unref === 'function') timer.unref();
+      made.pending.set(conn, timer);
+      made.connections.add(conn);
+      if (typeof (conn as { once?: (e: string, cb: () => void) => void }).once === 'function') {
+        (conn as { once: (e: string, cb: () => void) => void }).once('close', () => {
+          const t = made.pending.get(conn);
+          if (t !== undefined) clearTimeout(t);
+          made.pending.delete(conn);
+          made.connections.delete(conn);
+        });
+      }
+      for (const member of made.members) member(conn);
+      supersedeRelayed(made, conn);
+    };
+    swarm.on('connection', accept);
+    sharedSwarms.set(id, made);
+    shared = made;
+  }
+  const here = shared;
+  here.members.add(onConnection);
+  // Including connections another workspace is already replicating over.
+  for (const conn of here.connections) onConnection(conn);
+  return {
+    shared: here,
+    release: async () => {
+      here.members.delete(onConnection);
+      if (here.members.size > 0) return;
+      sharedSwarms.delete(id);
+      here.relay?.stop();
+      here.relay = null;
+      for (const timer of here.pending.values()) clearTimeout(timer);
+      here.pending.clear();
+      here.connections.clear();
+      await here.swarm.destroy();
+    },
+  };
+}
+
+/** Called by a runtime that has admitted `conn`, so it is no longer nobody's. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function noteAdmitted(shared: SharedSwarm | null, conn: any): void {
+  if (shared === null) return;
+  const timer = shared.pending.get(conn);
+  if (timer === undefined) return;
+  clearTimeout(timer);
+  shared.pending.delete(conn);
+}
 
 // ----------------------------------------------------------------------------
 // Log wrapper around a Hypercore
 // ----------------------------------------------------------------------------
 
+/**
+ * Blocks from `from` on that no connected peer is known to have. A peer only
+ * announces its unbroken copy from block 0, and one following an Autobase
+ * writer can hold recent blocks without the oldest, so what this device has
+ * sent counts too.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function unsharedBlocks(core: any, from: number, sent: ReadonlySet<number>): number {
+  let start = from;
+  for (const peer of core.peers ?? []) start = Math.max(start, peer.remoteContiguousLength as number);
+  let count = 0;
+  for (let index = start; index < core.length; index++) if (!sent.has(index)) count++;
+  return count;
+}
+
 class NodeLog implements Log {
   private listeners = new Set<() => void>();
+  private readonly sharedFrom: number;
+  private readonly sentBlocks = new Set<number>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly core: any;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   constructor(core: any) {
     this.core = core;
+    this.sharedFrom = core.length as number;
+    core.on('upload', (index: number) => this.sentBlocks.add(index));
     core.on('append', () => {
       for (const cb of this.listeners) cb();
     });
@@ -80,6 +525,9 @@ class NodeLog implements Log {
   }
   get length(): number {
     return this.core.length;
+  }
+  get unshared(): number {
+    return unsharedBlocks(this.core, this.sharedFrom, this.sentBlocks);
   }
   get contiguousLength(): number {
     return this.core.contiguousLength as number;
@@ -97,6 +545,19 @@ class NodeLog implements Log {
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   }
 
+  keepDownloaded(onReadable: () => void): () => void {
+    // Live, from block 0 to whatever the log grows to.
+    const range = this.core.download({ start: 0, end: -1 });
+    const readable = () => onReadable();
+    this.core.on('download', readable);
+    this.core.on('append', readable);
+    return () => {
+      this.core.off('download', readable);
+      this.core.off('append', readable);
+      range.destroy();
+    };
+  }
+
   on(event: 'append', cb: () => void): () => void {
     if (event !== 'append') throw new Error(`unknown event: ${String(event)}`);
     this.listeners.add(cb);
@@ -111,8 +572,163 @@ class NodeLog implements Log {
 }
 
 // ----------------------------------------------------------------------------
+// Multi-writer base (Autobase): workspace-sh/workspace docs/internal/multi-writer-plan.md
+// ----------------------------------------------------------------------------
+
+const hex = (b: Uint8Array): string => b4a.toString(b, 'hex');
+
+class NodeBase implements MultiLog {
+  private sharedFrom: number | null = null;
+  private readonly sentBlocks = new Set<number>();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly base: any;
+  private readonly updateListeners = new Set<() => void>();
+  private readonly writableListeners = new Set<() => void>();
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  constructor(store: any, bootstrap: Uint8Array | null, opts: BaseOptions, wakeup: any) {
+    if (opts.encryptionKey.length !== 32) {
+      throw new Error(`a base's encryption key must be 32 bytes, got ${opts.encryptionKey.length}`);
+    }
+    this.base = new Autobase(store, bootstrap, {
+      encryptionKey: b4a.from(opts.encryptionKey),
+      // A device that is not yet a writer can append, and apply decides.
+      optimistic: true,
+      // Acks merge causal forks, so the order settles without anyone writing.
+      ackInterval: 1000,
+      wakeup,
+      valueEncoding: 'binary',
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      open: (viewStore: any) => ({
+        data: viewStore.get({ name: 'data', valueEncoding: 'binary' }),
+        system: viewStore.get({ name: 'system', valueEncoding: 'binary' }),
+      }),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      apply: async (nodes: any[], views: any, host: any) => {
+        const plain: BaseNode[] = nodes.map(n => ({
+          value: n.value === null ? null : new Uint8Array(n.value),
+          from: hex(n.from.key),
+          length: n.length,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          heads: (n.heads ?? []).map((h: any) => ({ key: hex(h.key), length: h.length })),
+          optimistic: n.optimistic === true,
+        }));
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const wrap = (core: any) => ({
+          get length() {
+            return core.length as number;
+          },
+          get: async (i: number) => new Uint8Array(await core.get(i)),
+          append: async (block: Uint8Array) => {
+            await core.append(b4a.from(block));
+          },
+        });
+        await opts.apply(
+          plain,
+          { data: wrap(views.data), system: wrap(views.system) },
+          {
+            addWriter: (key, o) => host.addWriter(b4a.from(key, 'hex'), { indexer: o.indexer }),
+            removeWriter: key => host.removeWriter(b4a.from(key, 'hex')),
+            ackWriter: key => host.ackWriter(b4a.from(key, 'hex')),
+          },
+        );
+      },
+    });
+    this.base.on('update', () => {
+      for (const cb of this.updateListeners) cb();
+    });
+    const writable = () => {
+      for (const cb of this.writableListeners) cb();
+    };
+    this.base.on('writable', writable);
+    this.base.on('unwritable', writable);
+    // An apply that throws must not take the process down: it is reported,
+    // and the base stops applying until it is reopened.
+    this.base.on('error', (error: unknown) => {
+      // eslint-disable-next-line no-console
+      console.warn('[p2p] base:', error instanceof Error ? error.message : String(error));
+    });
+  }
+
+  async ready(): Promise<void> {
+    await this.base.ready();
+    if (this.sharedFrom !== null) return;
+    this.sharedFrom = this.base.local.length as number;
+    this.base.local.on('upload', (index: number) => this.sentBlocks.add(index));
+  }
+
+  get key(): LogKey {
+    return hex(this.base.key);
+  }
+  get localWriterKey(): LogKey {
+    return hex(this.base.local.key);
+  }
+  /** Of what this device has written since it opened the base. */
+  get unshared(): number | undefined {
+    return this.sharedFrom === null ? undefined : unsharedBlocks(this.base.local, this.sharedFrom, this.sentBlocks);
+  }
+  get writable(): boolean {
+    return this.base.writable === true;
+  }
+  get length(): number {
+    return this.base.view.data.length as number;
+  }
+
+  async get(index: number): Promise<Uint8Array> {
+    return new Uint8Array(await this.base.view.data.get(index));
+  }
+
+  get systemLength(): number {
+    return this.base.view.system.length as number;
+  }
+
+  async getSystem(index: number): Promise<Uint8Array> {
+    return new Uint8Array(await this.base.view.system.get(index));
+  }
+
+  async append(block: Uint8Array, opts: { optimistic?: boolean } = {}): Promise<void> {
+    await this.base.append(b4a.from(block), opts.optimistic ? { optimistic: true } : undefined);
+  }
+
+  async update(): Promise<void> {
+    await this.base.update();
+  }
+
+  on(event: 'update' | 'writable', cb: () => void): () => void {
+    const set =
+      event === 'update' ? this.updateListeners : event === 'writable' ? this.writableListeners : null;
+    if (set === null) throw new Error(`unknown event: ${String(event)}`);
+    set.add(cb);
+    return () => {
+      set.delete(cb);
+    };
+  }
+
+  async close(): Promise<void> {
+    await this.base.close();
+  }
+}
+
+// ----------------------------------------------------------------------------
 // Runtime
 // ----------------------------------------------------------------------------
+
+interface NetworkInterface {
+  readonly host: string;
+  readonly family: number;
+  readonly internal: boolean;
+}
+
+/**
+ * An address another device could reach: not loopback, not link-local, and for
+ * IPv6 a global one. A phone in Airplane Mode keeps link-local and private
+ * tunnel addresses on interfaces that lead nowhere.
+ */
+function isReachableAddress({host, family, internal}: NetworkInterface): boolean {
+  if (internal) return false;
+  if (family === 4) return !host.startsWith('169.254.');
+  return /^[23]/.test(host);
+}
 
 export class NodeRuntime implements P2PRuntime {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -125,6 +741,15 @@ export class NodeRuntime implements P2PRuntime {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private joinedTopics = new Map<string, any>();
   private logs = new Map<string, NodeLog>();
+  private bases = new Map<string, NodeBase>();
+  /**
+   * Announces bases' writers to the peers this runtime replicates with. One
+   * for every base it opens, added to every stream it replicates over: with
+   * only the store replicating, a new writer's core never reached anyone
+   * (multi-writer plan § 6, finding 4).
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly wakeup: any = new ProtomuxWakeup();
   private didCache: Did | null = null;
   /** Connections replicating now. Lifetime: each until it closes. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -136,8 +761,31 @@ export class NodeRuntime implements P2PRuntime {
   private captureStore: any = null;
   private opened = false;
   private bootstrap: Array<{ host: string; port: number }> | undefined;
+  /** The device's swarm, shared with every other workspace open on it. */
+  private shared: SharedSwarm | null = null;
+  private releaseSwarm: (() => Promise<void>) | null = null;
+  /** Names this workspace's channel on a shared connection; see `scope`. */
+  private scope: string | undefined;
+  /** Connections this runtime has armed, so each is armed once. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private armed = new WeakSet<any>();
+  /**
+   * The channels this runtime has open on shared connections.
+   *
+   * Closing a runtime has to close them. The connection belongs to the device
+   * and outlives any one workspace, so a channel left behind keeps that
+   * workspace's name taken on it: the next runtime for the same workspace —
+   * a workspace closed and reopened, or joined after being declined — cannot
+   * open its own, and waits on an exchange nothing will answer (#525).
+   */
+  private channels = new Set<{ close(): void }>();
   private auth: ConnectionAuth | undefined;
   private identitySeed: Uint8Array | undefined;
+  private relayOptions: RelayOptions | undefined;
+  private relayPeers: Uint8Array[] = [];
+  private relayAllowed = true;
+  private relayUrls: string[] | null = null;
+  private releaseRelay: (() => void) | null = null;
 
   constructor(opts: CreateRuntimeOptions = {}) {
     this.wantSwarm = opts.swarm !== false;
@@ -149,7 +797,9 @@ export class NodeRuntime implements P2PRuntime {
       this.storagePath = s;
     }
     this.bootstrap = opts.bootstrap;
+    this.scope = opts.scope;
     this.auth = opts.auth;
+    this.relayOptions = opts.relay;
     if (opts.identitySeed && opts.identitySeed.length !== 32) {
       throw new Error(`identitySeed must be 32 bytes, got ${opts.identitySeed.length}`);
     }
@@ -189,30 +839,50 @@ export class NodeRuntime implements P2PRuntime {
     // regardless, because the DID comes from the corestore primaryKey — the
     // swarm merely reuses it as its Noise identity.
     if (this.wantSwarm) {
-      this.swarm = new Hyperswarm({
-        keyPair,
-        ...(this.bootstrap ? { bootstrap: this.bootstrap } : {}),
-      });
-      this.swarm.on('connection', (conn: unknown) => {
-        if (!this.auth) {
-          // Open swarm (default): every connection replicates immediately.
-          this.admit(conn);
-          this.store.replicate(conn);
-          return;
-        }
-        // Gated: exchange + verify membership proofs before replicating.
-        this._gatedReplicate(conn).catch(() => {
-          try {
-            (conn as { destroy(err?: Error): void }).destroy(new Error('auth failed'));
-          } catch {
-            /* already gone */
-          }
+      const held = acquireSwarm(keyPair, this.bootstrap, (conn: unknown) => this.onConnection(conn));
+      this.shared = held.shared;
+      this.releaseSwarm = held.release;
+      this.swarm = held.shared.swarm;
+      if (this.relayOptions && this.relayOptions.urls.length > 0) {
+        held.shared.relay ??= new RelayManager(held.shared, keyPair);
+        const given = this.relayOptions;
+        // eslint-disable-next-line @typescript-eslint/no-this-alias
+        const runtime = this;
+        this.releaseRelay = held.shared.relay.add({
+          ...given,
+          // Read each round: the workspace's rule can change while it is open.
+          get urls() {
+            return runtime.relayUsable ? (runtime.relayUrls ?? given.urls) : [];
+          },
+          peers: () => (this.relayAllowed ? (given.peers?.() ?? this.relayPeers) : []),
         });
-      });
+      }
     }
 
     this.didCache = didFromPublicKey(keyPair.publicKey);
     this.opened = true;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private onConnection(conn: any): void {
+    // A workspace set to direct connections only takes no part in a relayed
+    // one, even one another workspace on this device made.
+    if (conn.relayed === true && !this.relayUsable) return;
+    // Nor one through a relay other than those the workspace names.
+    if (conn.relayed === true && this.relayUrls !== null && !this.relayUrls.includes(conn.relayUrl)) return;
+    if (!this.auth) {
+      // Open swarm (default): every connection replicates immediately.
+      noteAdmitted(this.shared, conn);
+      this.admit(conn);
+      this.replicate(conn);
+      return;
+    }
+    // Gated: exchange + verify membership proofs before replicating.
+    this._gatedReplicate(conn).catch(() => {
+      // The connection is not ours to destroy: other workspaces may be
+      // replicating over it. An exchange that fails leaves this workspace
+      // not admitting this peer, and nothing else (#525).
+    });
   }
 
   // Gate a connection behind the membership-proof exchange. Opens a dedicated
@@ -224,27 +894,91 @@ export class NodeRuntime implements P2PRuntime {
   private async _gatedReplicate(conn: any): Promise<void> {
     const auth = this.auth!;
     const mux = Protomux.from(conn);
+    const requests = auth.requests;
+    // A device with no grant has no proof to present. It opens a request
+    // channel instead, and the member it reaches decides on that, not on a
+    // proof it cannot make (docs/permissions/join-by-link.md § Requests and the gate).
+    const asking = requests?.ask === true;
+
+    // Named by the workspace, so two workspaces meeting the same peer over one
+    // connection have one channel each rather than colliding on a single one
+    // (#525). Without a scope this is the unnamed channel, as before.
+    const channelId = this.scope === undefined ? null : sha256(b4a.from(this.scope));
+
+    // A workspace opened later, on either side, opens its channel later — and
+    // this side may by then have given up on this connection, because the
+    // exchange has a deadline. So answer the remote opening it even then.
+    // Without this, whichever device opened its workspace second waits on a
+    // gate that has already closed and is told nobody is online.
+    //
+    // Answered for a peer this side has already admitted, too. The remote
+    // opens the channel again only when its own end is new: it closed this
+    // workspace and opened it again while the connection stayed up for
+    // another one. Its new runtime has not seen this side's proof and its
+    // store's channels went with the old one, so the exchange runs again and
+    // this side replicates over the connection again. Without it the
+    // reopened workspace waits for ever on a peer it is already connected to.
+    if (!this.armed.has(conn)) {
+      this.armed.add(conn);
+      mux.pair({ protocol: 'workspace/auth@1', id: channelId }, () => {
+        void this._gatedReplicate(conn).catch(() => {
+          /* a failed exchange leaves this workspace not admitting this peer */
+        });
+      });
+    }
+
+    // Nothing to present yet: a device joining from a link builds its runtime
+    // before it has found its grant. An empty proof is not a proof, and a peer
+    // that refuses one has no reason to ask again — so wait, and come back
+    // through `refreshAuth` when there is something to say.
+    if (!asking && auth.localProof.length === 0) {
+      return;
+    }
+
+    const channel = mux.createChannel({
+      protocol: 'workspace/auth@1',
+      ...(channelId === null ? {} : { id: channelId }),
+      onclose: () => this.channels.delete(channel as { close(): void }),
+    });
+    // This workspace already has a channel on this connection.
+    if (channel === null) return;
+    this.channels.add(channel);
 
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      // This workspace gives up on this peer; the connection is left to the
+      // workspaces that may still be using it, and the shared swarm drops it
+      // if none of them admitted it (#525).
       try {
-        conn.destroy(new Error('membership proof timed out'));
+        channel.close();
       } catch {
         /* already gone */
       }
     }, AUTH_TIMEOUT_MS);
     if (typeof timer.unref === 'function') timer.unref();
 
-    const channel = mux.createChannel({ protocol: 'workspace/auth@1' });
-    if (channel === null) {
-      // A channel for this protocol is already open on the muxer — treat as
-      // a protocol error and drop.
-      clearTimeout(timer);
-      conn.destroy(new Error('auth channel already open'));
-      return;
-    }
+    const closeChannel = () => {
+      try {
+        channel.close();
+      } catch {
+        /* already gone */
+      }
+    };
+
+    // A welcome can arrive before this side has finished verifying the proof
+    // that came ahead of it. It is held until then, and dropped with the
+    // channel if the proof fails.
+    let verified = false;
+    let heldWelcome: Uint8Array | null = null;
+    const deliverWelcome = (bytes: Uint8Array) => {
+      try {
+        auth.onWelcome?.(conn.remotePublicKey as Uint8Array, bytes);
+      } catch {
+        /* a bad welcome is the receiver's to report; it does not end the connection */
+      }
+    };
 
     const message = channel.addMessage({
       encoding: c.raw,
@@ -255,30 +989,129 @@ export class NodeRuntime implements P2PRuntime {
         Promise.resolve(auth.verify(conn.remotePublicKey as Uint8Array, remoteProof))
           .then((ok) => {
             if (ok) {
+              verified = true;
+              noteAdmitted(this.shared, conn);
               this.admit(conn);
-              this.store.replicate(conn);
-            } else conn.destroy(new Error('workspace membership rejected'));
+              this.replicate(conn);
+              const welcome = auth.welcome?.() ?? null;
+              if (welcome !== null) welcomeMessage.send(welcome);
+              if (heldWelcome !== null) deliverWelcome(heldWelcome);
+              heldWelcome = null;
+            } else {
+              // Refused by THIS workspace. The connection belongs to the
+              // device, not to a workspace, and another one may be
+              // replicating over it, so only the channel closes (#525).
+              closeChannel();
+            }
           })
           .catch(() => {
-            try {
-              conn.destroy(new Error('membership verify error'));
-            } catch {
-              /* already gone */
-            }
+            closeChannel();
           });
       },
     });
 
+    // Sent only after this side admits the connection; see above.
+    const welcomeMessage = channel.addMessage({
+      encoding: c.raw,
+      onmessage: (bytes: Uint8Array) => {
+        if (bytes.length > MAX_WELCOME_BYTES) return;
+        if (verified) deliverWelcome(bytes);
+        else if (heldWelcome === null) heldWelcome = bytes;
+      },
+    });
+
     channel.open();
-    message.send(auth.localProof);
+    if (asking) this._openRequestChannel(conn, mux, requests!, timer);
+    else if (requests?.accepts?.() === true) {
+      // Paired, not opened: the asking device opens it, and only while this
+      // workspace answers requests at all.
+      mux.pair({ protocol: REQUEST_PROTOCOL }, () => {
+        this._openRequestChannel(conn, mux, requests, timer);
+      });
+    }
+    // A device that is asking presents no proof: sending an empty one would be
+    // refused at the gate, and the connection dropped before it could ask.
+    if (!asking) message.send(auth.localProof);
+  }
+
+  /**
+   * Open the request channel on `conn` and hand it to `requests.onChannel`.
+   *
+   * The connection is never admitted and never replicates: this is the one
+   * exchange that happens outside the gate, so it gets its own deadline in
+   * place of the gate's and drops the connection when it ends.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private _openRequestChannel(
+    conn: any,
+    mux: Protomux,
+    requests: RequestHandling,
+    authTimer: ReturnType<typeof setTimeout>,
+  ): void {
+    clearTimeout(authTimer);
+    // Off the shared swarm's admission deadline too: it drops a connection no
+    // workspace admitted within 10 s, and a request is never admitted. Under
+    // it a request died while its code was being read, and the asker started
+    // again with a new one (an iPhone, 5 Nov). `deadline` below is its limit.
+    noteAdmitted(this.shared, conn);
+    let closed = false;
+    const listeners: Array<(bytes: Uint8Array) => void> = [];
+    const closers: Array<() => void> = [];
+    const end = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(deadline);
+      for (const cb of closers) cb();
+      try {
+        conn.destroy();
+      } catch {
+        /* already gone */
+      }
+    };
+    const deadline = setTimeout(end, REQUEST_TIMEOUT_MS);
+    if (typeof deadline.unref === 'function') deadline.unref();
+
+    const channel = mux.createChannel({ protocol: REQUEST_PROTOCOL, onclose: end });
+    if (channel === null) {
+      end();
+      return;
+    }
+    const message = channel.addMessage({
+      encoding: c.raw,
+      onmessage: (bytes: Uint8Array) => {
+        if (closed || bytes.length > MAX_REQUEST_BYTES) return;
+        for (const cb of listeners) cb(bytes);
+      },
+    });
+    channel.open();
+
+    requests.onChannel({
+      remotePublicKey: conn.remotePublicKey as Uint8Array,
+      send: (bytes: Uint8Array) => {
+        if (closed) return;
+        if (bytes.length > MAX_REQUEST_BYTES) throw new Error('a request message is at most 8192 bytes');
+        message.send(bytes);
+      },
+      onMessage: (cb) => listeners.push(cb),
+      onClose: (cb) => closers.push(cb),
+      close: end,
+    });
   }
 
   /**
    * Count `conn` as a peer until it closes.
    *
-   * Counted at the point replication starts, so the number means "peers this
-   * device is exchanging blocks with" and a connection refused at the gate
-   * never appears in it.
+   * Counted at the point THIS device starts replicating, so the number means
+   * "peers this device has admitted". A connection this device refused at the
+   * gate never appears in it.
+   *
+   * It is not "peers exchanging blocks", and the difference is visible the
+   * moment the two ends disagree. The gate is mutual and each half decides
+   * alone: a revoked device is refused by the admin, has no reason to refuse
+   * the admin in return — the root is not revoked — and so admits it and
+   * counts 1 while nothing replicates in either direction
+   * (workspace-sh/workspace#545). A count of 1 means this device said yes,
+   * not that anyone said yes back.
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private admit(conn: any): void {
@@ -296,8 +1129,141 @@ export class NodeRuntime implements P2PRuntime {
     for (const cb of this.peerListeners) cb(count);
   }
 
+  /**
+   * Present this device's proof again, to every peer that has not admitted it.
+   *
+   * For a proof that arrives after the connection did: joining from a link
+   * finds the grant on the DHT while the runtime is already talking to peers.
+   * Without this the exchange has already happened, with nothing to present,
+   * and neither side has a reason to try again.
+   */
+  refreshAuth(): void {
+    if (this.shared === null || !this.auth) return;
+    for (const conn of this.shared.connections) {
+      if (this.peers.has(conn)) continue;
+      void this._gatedReplicate(conn).catch(() => {
+        /* a failed exchange leaves this workspace not admitting this peer */
+      });
+    }
+  }
+
+  async refreshDiscovery(): Promise<void> {
+    await Promise.all(
+      [...this.joinedTopics.values()].map((discovery: { refresh(): Promise<void> }) =>
+        discovery.refresh().catch(() => {
+          /* a lookup that fails is the case this exists to retry */
+        }),
+      ),
+    );
+  }
+
   peerCount(): number {
     return this.peers.size;
+  }
+
+  peerKeys(): string[] {
+    const keys: string[] = [];
+    for (const conn of this.peers) {
+      const key = (conn as { remotePublicKey?: Uint8Array }).remotePublicKey;
+      if (key !== undefined) keys.push(b4a.toString(b4a.from(key), 'hex'));
+    }
+    return keys;
+  }
+
+  setRelayPeers(keys: Uint8Array[]): void {
+    this.relayPeers = keys.map((k) => b4a.from(k));
+    this.shared?.relay?.wake();
+  }
+
+  /**
+   * Relays count for this workspace only when the device gave it some and the
+   * workspace allows them: the stricter of the two wins.
+   */
+  private get relayUsable(): boolean {
+    return this.relayAllowed && (this.relayOptions?.urls.length ?? 0) > 0;
+  }
+
+  setRelayUrls(urls: string[] | null): void {
+    const next = urls === null ? null : [...urls];
+    if (JSON.stringify(next) === JSON.stringify(this.relayUrls)) return;
+    this.relayUrls = next;
+    // A relayed connection through a relay the workspace no longer names is
+    // dropped; the next round meets the device through one it does.
+    if (next === null) return;
+    for (const conn of [...this.peers]) {
+      if (conn.relayed !== true || next.includes(conn.relayUrl)) continue;
+      try {
+        conn.destroy();
+      } catch {
+        /* already gone */
+      }
+    }
+  }
+
+  setRelayAllowed(allowed: boolean): void {
+    if (this.relayAllowed === allowed) return;
+    this.relayAllowed = allowed;
+    if (this.relayUsable) {
+      // Relayed connections it refused may still be open for another workspace.
+      for (const conn of this.shared?.connections ?? []) {
+        if (conn.relayed === true && !this.peers.has(conn)) this.onConnection(conn);
+      }
+      return;
+    }
+    if (allowed) return;
+    // Replication runs over the whole connection, so the only way to stop
+    // this workspace using a relayed one is to end it. Another workspace that
+    // allows relays meets that device again on its next round.
+    for (const conn of [...this.peers]) {
+      if ((conn as { relayed?: boolean }).relayed !== true) continue;
+      try {
+        conn.destroy();
+      } catch {
+        /* already gone */
+      }
+    }
+  }
+
+  peerRoutes(): Record<string, PeerRoute> {
+    const routes: Record<string, PeerRoute> = {};
+    for (const conn of this.peers) {
+      const c = conn as { remotePublicKey?: Uint8Array; relayed?: boolean; rawStream?: { remoteHost?: string | null } | null };
+      if (c.remotePublicKey === undefined) continue;
+      // Read now, not at admission: the stream a connection runs over can
+      // change after it is made.
+      const key = b4a.toString(b4a.from(c.remotePublicKey), 'hex');
+      // A direct route wins over a relayed one to the same device while both are open.
+      if (c.relayed === true && routes[key] !== undefined) continue;
+      routes[key] = c.relayed === true ? 'relay' : routeOf(c.rawStream?.remoteHost);
+    }
+    return routes;
+  }
+
+  peerRelays(): Record<string, string> {
+    const routes = this.peerRoutes();
+    const relays: Record<string, string> = {};
+    for (const conn of this.peers) {
+      const c = conn as { remotePublicKey?: Uint8Array; relayed?: boolean; relayUrl?: string };
+      if (c.remotePublicKey === undefined || c.relayed !== true || typeof c.relayUrl !== 'string') continue;
+      const key = b4a.toString(b4a.from(c.remotePublicKey), 'hex');
+      // Only where the relay is the route: a direct path to the same device wins.
+      if (routes[key] === 'relay' && relays[key] === undefined) relays[key] = c.relayUrl;
+    }
+    return relays;
+  }
+
+  hasNetwork(): boolean {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const interfaces = (this.swarm as any)?.dht?.io?.networkInterfaces?.interfaces as NetworkInterface[] | undefined;
+    return interfaces === undefined ? true : interfaces.some(isReachableAddress);
+  }
+
+  onNetworkChanged(cb: () => void): () => void {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const dht = (this.swarm as any)?.dht;
+    if (!dht) return () => undefined;
+    dht.on('network-change', cb);
+    return () => dht.off('network-change', cb);
   }
 
   onPeersChanged(cb: (count: number) => void): () => void {
@@ -312,11 +1278,16 @@ export class NodeRuntime implements P2PRuntime {
     return this.didCache;
   }
 
-  async createLog(): Promise<Log> {
+  async createLog(named?: string): Promise<Log> {
     if (!this.opened) throw new Error('Runtime not ready');
-    const name = `log/${randomName()}`;
+    const name = `log/${named ?? randomName()}`;
     const core = this.store.get({ name, valueEncoding: 'binary' });
     await core.ready();
+    const existing = this.logs.get(b4a.toString(core.key, 'hex'));
+    if (existing) {
+      await core.close();
+      return existing;
+    }
     const log = new NodeLog(core);
     this.logs.set(log.key, log);
     return log;
@@ -333,7 +1304,34 @@ export class NodeRuntime implements P2PRuntime {
     return log;
   }
 
-  async joinTopic(topic: TopicId): Promise<void> {
+  /** Replicate over an admitted connection: the store, and the bases' writer announcements. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private replicate(conn: any): void {
+    const stream = this.store.replicate(conn);
+    this.wakeup.addStream(stream);
+  }
+
+  async createBase(opts: BaseOptions): Promise<MultiLog> {
+    if (!this.opened) throw new Error('Runtime not ready');
+    const base = new NodeBase(this.store.namespace(`base/${randomName()}`), null, opts, this.wakeup);
+    await base.ready();
+    this.bases.set(base.key, base);
+    return base;
+  }
+
+  async openBase(key: LogKey, opts: BaseOptions): Promise<MultiLog> {
+    if (!this.opened) throw new Error('Runtime not ready');
+    const existing = this.bases.get(key);
+    if (existing) return existing;
+    // Named by its key, so this device's input core for it is the same one
+    // each time the base is opened.
+    const base = new NodeBase(this.store.namespace(`base/${key}`), b4a.from(key, 'hex'), opts, this.wakeup);
+    await base.ready();
+    this.bases.set(key, base);
+    return base;
+  }
+
+  async joinTopic(topic: TopicId, opts: { announce?: boolean } = {}): Promise<void> {
     if (!this.opened) throw new Error('Runtime not ready');
     if (this.joinedTopics.has(topic)) return;
     const buf = b4a.from(topic, 'hex');
@@ -347,9 +1345,46 @@ export class NodeRuntime implements P2PRuntime {
         'joinTopic requires a swarm — this runtime was created with `swarm: false` and is local-only',
       );
     }
-    const discovery = this.swarm.join(buf, { server: true, client: true });
+    const announce = opts.announce !== false;
+    const discovery = this.swarm.join(buf, { server: announce, client: true });
     this.joinedTopics.set(topic, discovery);
     await discovery.flushed();
+  }
+
+  async putRecord(value: Uint8Array): Promise<string> {
+    const { hash } = await this.requireDht().immutablePut(b4a.from(value));
+    return b4a.toString(hash, 'hex');
+  }
+
+  async getRecord(hash: string): Promise<Uint8Array | null> {
+    const target = b4a.from(hash, 'hex');
+    if (target.length !== 32) throw new Error(`a record hash is 32 bytes (64 hex chars), got ${target.length}`);
+    // HyperDHT checks the value against the hash before returning it.
+    const found = await this.requireDht().immutableGet(target);
+    return found === null ? null : new Uint8Array(found.value);
+  }
+
+  async putSignedRecord(keyPair: RecordKeyPair, value: Uint8Array, seq: number): Promise<void> {
+    await this.requireDht().mutablePut(
+      { publicKey: b4a.from(keyPair.publicKey), secretKey: b4a.from(keyPair.secretKey) },
+      b4a.from(value),
+      { seq },
+    );
+  }
+
+  async getSignedRecord(publicKey: Uint8Array): Promise<SignedRecord | null> {
+    // HyperDHT returns only values whose signature verifies against the key.
+    const found = await this.requireDht().mutableGet(b4a.from(publicKey), { latest: true });
+    return found === null ? null : { value: new Uint8Array(found.value), seq: found.seq };
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private requireDht(): any {
+    if (!this.opened) throw new Error('Runtime not ready');
+    if (this.swarm === null) {
+      throw new Error('DHT records require a swarm — this runtime was created with `swarm: false` and is local-only');
+    }
+    return this.swarm.dht;
   }
 
   /** See P2PRuntime.replicates — false when built with `swarm: false`. */
@@ -385,6 +1420,24 @@ export class NodeRuntime implements P2PRuntime {
   }
 
   async close(): Promise<void> {
+    for (const base of this.bases.values()) {
+      try {
+        await base.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.bases.clear();
+    // The bases' writer announcements ride channels on connections that other
+    // workspaces keep open. Left open, a channel belongs to nobody: the peer
+    // stays paired with it, and this workspace, opened again, cannot open its
+    // own (one channel per base per connection), so its writes are never
+    // announced and never fetched.
+    try {
+      this.wakeup.destroy();
+    } catch {
+      /* ignore */
+    }
     for (const log of this.logs.values()) {
       try {
         await log.close();
@@ -392,12 +1445,26 @@ export class NodeRuntime implements P2PRuntime {
         /* ignore */
       }
     }
-    if (this.swarm) {
+    for (const channel of this.channels) {
       try {
-        await this.swarm.destroy();
+        channel.close();
+      } catch {
+        /* already gone */
+      }
+    }
+    this.channels.clear();
+    this.releaseRelay?.();
+    this.releaseRelay = null;
+    if (this.releaseSwarm) {
+      try {
+        // Destroys the swarm only when this was the last workspace using it.
+        await this.releaseSwarm();
       } catch {
         /* ignore */
       }
+      this.releaseSwarm = null;
+      this.shared = null;
+      this.swarm = null;
     }
     if (this.captureStore) {
       try {
@@ -432,6 +1499,8 @@ export class NodeRuntime implements P2PRuntime {
     }
     const a = this.store.replicate(true);
     const b = other.store.replicate(false);
+    this.wakeup.addStream(a);
+    other.wakeup.addStream(b);
     a.pipe(b).pipe(a);
     return async () => {
       a.destroy();

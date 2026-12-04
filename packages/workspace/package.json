@@ -11,6 +11,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./relays": {
+      "types": "./src/relays.ts",
+      "default": "./src/relays.ts"
+    },
     "./remote-node": {
       "types": "./src/ipc/remote.node.ts",
       "default": "./src/ipc/remote.node.ts"
@@ -56,6 +60,9 @@
     "@workspace.sh/portable-bootstrap": "*",
     "@workspace.sh/ucan-boundary": "*",
     "b4a": "1.8.0",
+    "bare-abort-controller": "^1.1.2",
+    "bare-encoding": "^1.0.3",
+    "bare-ws": "^3.3.0",
     "sodium-universal": "^5.0.1"
   },
   "devDependencies": {

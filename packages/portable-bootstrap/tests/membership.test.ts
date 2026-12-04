@@ -17,6 +17,16 @@ import {
   workspaceIdForRoot,
   type CapabilityDescriptor,
 } from '../src/index.ts';
+/**
+ * For a workspace with nothing revoked.
+ *
+ * `isRevoked` is required rather than optional, so that forgetting it cannot
+ * type-check on the one path where absence would admit a revoked peer
+ * (workspace-sh/workspace#548). Naming it here keeps that a statement at every
+ * call site rather than a stray `() => false`.
+ */
+const nobodyRevoked = () => false;
+
 
 const require = createRequire(import.meta.url);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -72,6 +82,7 @@ test('valid member: accepted, verdict carries the verified DID + capability', as
     remotePublicKey: memberKp.publicKey,
     rootDid: root.did(),
     resource,
+    isRevoked: nobodyRevoked,
   });
 
   assert.equal(verdict.ok, true);
@@ -97,6 +108,7 @@ test('replay: a proof for member A presented on member B-authenticated connectio
     remotePublicKey: attackerKp.publicKey, // attacker's authenticated identity
     rootDid: root.did(),
     resource,
+    isRevoked: nobodyRevoked,
   });
 
   assert.equal(verdict.ok, false);
@@ -161,6 +173,7 @@ test('expired: a UCAN whose expiration is in the past is rejected', async () => 
     remotePublicKey: memberKp.publicKey,
     rootDid: root.did(),
     resource,
+    isRevoked: nobodyRevoked,
   });
 
   assert.equal(verdict.ok, false);
@@ -185,6 +198,7 @@ test('wrong root: a UCAN delegated by a non-root issuer is rejected', async () =
     remotePublicKey: memberKp.publicKey,
     rootDid: root.did(),
     resource,
+    isRevoked: nobodyRevoked,
   });
 
   assert.equal(verdict.ok, false);
@@ -211,6 +225,7 @@ test('forged root: a UCAN naming the real root as issuer but signed by another k
     remotePublicKey: eveKp.publicKey,
     rootDid: root.did(),
     resource,
+    isRevoked: nobodyRevoked,
   });
 
   assert.equal(verdict.ok, false);
@@ -229,6 +244,7 @@ test('garbage proof: undecodable UCAN bytes are rejected, not thrown', async () 
     remotePublicKey: memberKp.publicKey,
     rootDid: root.did(),
     resource,
+    isRevoked: nobodyRevoked,
   });
   assert.equal(verdict.ok, false);
   assert.match(verdict.reason!, /undecodable proof/);
@@ -245,6 +261,7 @@ test('bad remote key: a wrong-length public key is rejected, not thrown', async 
     remotePublicKey: new Uint8Array(16), // not a 32-byte ed25519 key
     rootDid: root.did(),
     resource,
+    isRevoked: nobodyRevoked,
   });
   assert.equal(verdict.ok, false);
   assert.match(verdict.reason!, /bad remote key/);
@@ -269,6 +286,7 @@ test('other workspace: a genuine root-signed proof for a different resource is r
     remotePublicKey: memberKp.publicKey,
     rootDid: root.did(),
     resource,
+    isRevoked: nobodyRevoked,
   });
   assert.equal(verdict.ok, false);
   assert.match(verdict.reason!, /not a workspace capability on/);
@@ -288,6 +306,7 @@ test('other capability: a genuine root-signed proof for a non-workspace capabili
     remotePublicKey: memberKp.publicKey,
     rootDid: root.did(),
     resource,
+    isRevoked: nobodyRevoked,
   });
   assert.equal(verdict.ok, false);
   assert.match(verdict.reason!, /not a workspace capability on/);

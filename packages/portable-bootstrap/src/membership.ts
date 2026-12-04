@@ -24,6 +24,7 @@
 // docs/security/threat-model.md.
 
 import {
+  chainHolders,
   fromBytes as ucanFromBytes,
   validateDelegation,
   type RootForResource,
@@ -66,11 +67,23 @@ export interface VerifyMembershipInput {
   /** Override "now" in whole seconds — for tests. */
   now?: number;
   /**
-   * Optional revocation check. Returns true if the given DID has been
-   * revoked (e.g. it appears in a revocation block on the key delivery log).
-   * A revoked peer is rejected even with an otherwise-valid UCAN.
+   * Whether this DID has been revoked — typically because a revocation block
+   * for it is on the key delivery log. A revoked peer is refused even with an
+   * otherwise-valid UCAN.
+   *
+   * REQUIRED, and deliberately not defaulted. A caller with no revocations to
+   * check passes `() => false`, which is a statement; leaving it out would be
+   * an omission, and the two are indistinguishable once the compiler stops
+   * asking. This field was optional while nothing passed it, and a call site
+   * that forgot it would have admitted revoked members and type-checked
+   * perfectly (workspace-sh/workspace#548).
+   *
+   * That is the same shape as the missing `scope` that made `askToJoin` fail
+   * to join anything (#536): a field whose ABSENCE compiles, on a path where
+   * absence fails open. The gate is the wrong place to be able to forget
+   * something.
    */
-  isRevoked?: (did: Did) => boolean;
+  isRevoked: (did: Did) => boolean;
 }
 
 export interface MembershipVerdict {
@@ -91,7 +104,7 @@ export interface MembershipVerdict {
  *   1. Derive the peer's DID from the authenticated Noise key.
  *   2. Require the proof's UCAN audience to equal that DID — this is the
  *      binding that defeats replay of a sniffed UCAN.
- *   3. Reject if the DID is revoked.
+ *   3. Reject if the DID is revoked, or if a DID that delegated the proof is.
  *   4. Validate the delegation chain terminates at the workspace root and is
  *      unexpired (UCAN expiry is whole-seconds — handled by the boundary).
  *   5. Require the granted capability to be a workspace capability on THIS
@@ -127,8 +140,14 @@ export async function verifyMembership(
     };
   }
 
-  if (input.isRevoked?.(peerDid)) {
+  if (input.isRevoked(peerDid)) {
     return { ok: false, reason: `peer ${peerDid} is revoked` };
+  }
+  // A grant one member passed on to another device stands only while that
+  // member does: revoking it ends what it delegated.
+  const through = chainHolders(ucan).slice(1, -1).find((did) => input.isRevoked(did));
+  if (through !== undefined) {
+    return { ok: false, reason: `the proof was delegated by ${through}, which is revoked` };
   }
 
   const rootForResource: RootForResource = () => input.rootDid;

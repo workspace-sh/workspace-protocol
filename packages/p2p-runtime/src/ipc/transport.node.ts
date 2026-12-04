@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 import { LineDecoder } from './framing.ts';
-import type { Transport } from './transport.ts';
+import type { Transport } from './transport-contract.ts';
 
 // Default child entrypoint — resolved relative to this file so it works
 // regardless of the CWD when tests run.

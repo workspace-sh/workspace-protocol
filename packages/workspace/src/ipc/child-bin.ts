@@ -9,9 +9,13 @@
 // WORKSPACE_P2P_BOOTSTRAP, read from the environment the child inherits,
 // chooses the DHT for requests that name none: unset for the public DHT,
 // `none` for no DHT, or `host:port[,…]` for a private one (./bootstrap.ts).
+// WORKSPACE_RELAYS chooses the relays: unset for Workspace's own (none on a
+// private DHT), `none` for no relay, or a comma-separated list of wss:// URLs
+// (../relays.ts).
 
 import { BOOTSTRAP_ENV, parseBootstrap } from './bootstrap.ts';
 import { WorkspaceChild } from './child.ts';
+import { RELAYS_ENV, parseRelays } from '../relays.ts';
 
 const bootstrap = parseBootstrap(process.env[BOOTSTRAP_ENV]);
 if (bootstrap !== undefined) {
@@ -20,11 +24,14 @@ if (bootstrap !== undefined) {
   );
 }
 
+const relays = parseRelays(process.env[RELAYS_ENV], { privateDht: bootstrap !== undefined });
+process.stderr.write(`[ws-child] relays: ${relays.length === 0 ? 'none' : relays.join(', ')}\n`);
+
 const child = new WorkspaceChild(
   (s) => {
     process.stdout.write(s);
   },
-  { bootstrap },
+  { bootstrap, relays },
 );
 
 process.stdin.setEncoding('utf8');

@@ -1,0 +1,312 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+
+import {sha256Hex} from '@workspace.sh/p2p-runtime';
+
+import type {BlobRef} from '../src/blobs.ts';
+import {CHUNK_BYTES, readBlobChunks, writeBlobChunks} from '../src/blobs.ts';
+import {newFileMemory, syncWorkingFiles} from '../src/files.ts';
+
+const TEXT = ['.md', '.json'];
+const bytes = (s: string) => new TextEncoder().encode(s);
+const refOf = (s: string): BlobRef => ({v: 1, id: sha256Hex(bytes(s)), size: s.length, chunks: [0]});
+
+function host(blobs = new Map<string, Uint8Array>(), canWrite = true, statePath: string | null = null) {
+  const folder = mkdtempSync(join(tmpdir(), 'files-'));
+  mkdirSync(join(folder, '.workspace'));
+  const clock = {at: 1_000_000};
+  return {
+    folder,
+    canWrite,
+    clock,
+    now: () => clock.at,
+    hashes: new Map(),
+    memory: newFileMemory(statePath),
+    writeChunks: async (source: AsyncIterable<Uint8Array>, expected: {id: string; size: number}) => {
+      const parts: Uint8Array[] = [];
+      for await (const c of source) parts.push(c);
+      const all = new Uint8Array(Buffer.concat(parts));
+      blobs.set(expected.id, all);
+      return {v: 1 as const, id: expected.id, size: expected.size, chunks: [0]};
+    },
+    readChunks: async function* (r: BlobRef) {
+      const b = blobs.get(r.id);
+      if (!b) throw new Error('missing');
+      yield b;
+    },
+  };
+}
+
+const CONFIRM_MS = 10_000;
+/** Two passes far enough apart for an absence to count. */
+async function settle(h: ReturnType<typeof host>, input: Parameters<typeof syncWorkingFiles>[1]) {
+  await syncWorkingFiles(h, input);
+  h.clock.at += CONFIRM_MS;
+  return syncWorkingFiles(h, input);
+}
+
+test('a new image is taken in, and text, hidden files and tables are not', async () => {
+  const h = host();
+  mkdirSync(join(h.folder, 'a.textbundle/assets'), {recursive: true});
+  writeFileSync(join(h.folder, 'a.textbundle/assets/p.jpg'), 'img');
+  writeFileSync(join(h.folder, 'a.textbundle/text.md'), 'text');
+  writeFileSync(join(h.folder, '.DS_Store'), 'x');
+  writeFileSync(join(h.folder, 'm.table'), 'db');
+  const r = await syncWorkingFiles(h, {live: [], seen: {}, textExtensions: TEXT});
+  assert.deepEqual(r.added.map(f => f.path), ['a.textbundle/assets/p.jpg']);
+});
+test('of a table, its attachments are taken in and nothing else', async () => {
+  const h = host();
+  mkdirSync(join(h.folder, 'T.table/tables/tasks/attachments'), {recursive: true});
+  writeFileSync(join(h.folder, 'T.table/tables/tasks/attachments/p.jpg'), 'img');
+  writeFileSync(join(h.folder, 'T.table/index.sqlite'), 'cache');
+  const r = await syncWorkingFiles(h, {live: [], seen: {}, textExtensions: TEXT});
+  assert.deepEqual(r.added.map(f => f.path), ['T.table/tables/tasks/attachments/p.jpg']);
+});
+test('a file the log holds is fetched into place', async () => {
+  const h = host(new Map([[refOf('img').id, bytes('img')]]));
+  const r = await syncWorkingFiles(h, {live: [{path: 'x/p.jpg', ref: refOf('img')}], seen: {'x/p.jpg': [refOf('img').id]}, textExtensions: TEXT});
+  assert.equal(r.fetched, 1);
+  assert.equal(readFileSync(join(h.folder, 'x/p.jpg'), 'utf8'), 'img');
+});
+test('an older version on disk is replaced', async () => {
+  const h = host(new Map([[refOf('new').id, bytes('new')]]));
+  writeFileSync(join(h.folder, 'p.jpg'), 'old');
+  const r = await syncWorkingFiles(h, {live: [{path: 'p.jpg', ref: refOf('new')}], seen: {'p.jpg': [refOf('old').id, refOf('new').id]}, textExtensions: TEXT});
+  assert.equal(r.added.length, 0);
+  assert.equal(readFileSync(join(h.folder, 'p.jpg'), 'utf8'), 'new');
+});
+test('a local edit the log has never held is kept and taken in', async () => {
+  const h = host(new Map([[refOf('theirs').id, bytes('theirs')]]));
+  writeFileSync(join(h.folder, 'p.jpg'), 'mine');
+  const r = await syncWorkingFiles(h, {live: [{path: 'p.jpg', ref: refOf('theirs')}], seen: {'p.jpg': [refOf('theirs').id]}, textExtensions: TEXT});
+  assert.equal(r.added[0]!.ref.id, refOf('mine').id);
+  assert.equal(readFileSync(join(h.folder, 'p.jpg'), 'utf8'), 'mine');
+});
+test('a file deleted on another device goes, and an unrelated one stays', async () => {
+  const h = host();
+  writeFileSync(join(h.folder, 'gone.jpg'), 'old');
+  const r = await syncWorkingFiles({...h, canWrite: false}, {live: [], seen: {'gone.jpg': [refOf('old').id]}, textExtensions: TEXT});
+  assert.equal(r.removed, 1);
+  assert.equal(existsSync(join(h.folder, 'gone.jpg')), false);
+});
+test('a file no peer can supply yet is pending, not an error', async () => {
+  const h = host();
+  const r = await syncWorkingFiles(h, {live: [{path: 'p.jpg', ref: refOf('img')}], seen: {'p.jpg': [refOf('img').id]}, textExtensions: TEXT});
+  assert.equal(r.pending, 1);
+});
+
+const one = (path: string, c: string) => ({live: [{path, ref: refOf(c)}], seen: {[path]: [refOf(c).id]}, textExtensions: TEXT});
+
+test('a file this device held and lost is a deletion, after a second look', async () => {
+  const h = host();
+  writeFileSync(join(h.folder, 'keep.jpg'), 'k');
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  const input = {live: [{path: 'p.jpg', ref: refOf('img')}, {path: 'keep.jpg', ref: refOf('k')}], seen: {'p.jpg': [refOf('img').id], 'keep.jpg': [refOf('k').id]}, textExtensions: TEXT};
+  await syncWorkingFiles(h, input);
+  rmSync(join(h.folder, 'p.jpg'));
+  assert.deepEqual((await syncWorkingFiles(h, input)).deleted, [], 'one look is not enough');
+  h.clock.at += CONFIRM_MS;
+  assert.deepEqual((await syncWorkingFiles(h, input)).deleted, ['p.jpg']);
+  assert.equal(existsSync(join(h.folder, 'p.jpg')), false);
+});
+test('a fresh join fetches everything and deletes nothing', async () => {
+  const h = host(new Map([[refOf('img').id, bytes('img')]]));
+  const r = await settle(h, one('a/p.jpg', 'img'));
+  assert.deepEqual(r.deleted, []);
+  assert.equal(readFileSync(join(h.folder, 'a/p.jpg'), 'utf8'), 'img');
+});
+test('a fetch cut off leaves nothing recorded, so it is fetched again rather than deleted', async () => {
+  const blobs = new Map<string, Uint8Array>();
+  const h = host(blobs);
+  const input = one('p.jpg', 'img');
+  assert.equal((await settle(h, input)).pending, 1);
+  blobs.set(refOf('img').id, bytes('img'));
+  const r = await syncWorkingFiles(h, input);
+  assert.equal(r.fetched, 1);
+  assert.deepEqual(r.deleted, []);
+});
+test('what a device has held survives a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'files-state-'));
+  const path = join(dir, 'files/w.json');
+  const h = host(new Map(), true, path);
+  writeFileSync(join(h.folder, 'keep.jpg'), 'k');
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  const input = {live: [{path: 'p.jpg', ref: refOf('img')}, {path: 'keep.jpg', ref: refOf('k')}], seen: {'p.jpg': [refOf('img').id], 'keep.jpg': [refOf('k').id]}, textExtensions: TEXT};
+  await syncWorkingFiles(h, input);
+  rmSync(join(h.folder, 'p.jpg'));
+  const after = {...h, memory: newFileMemory(path), hashes: new Map()};
+  await syncWorkingFiles(after, input);
+  h.clock.at += CONFIRM_MS;
+  assert.deepEqual((await syncWorkingFiles(after, input)).deleted, ['p.jpg']);
+});
+test('a state file that cannot be read means fetching, not deleting', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'files-state-'));
+  const path = join(dir, 'w.json');
+  writeFileSync(path, '{not json');
+  const h = host(new Map([[refOf('img').id, bytes('img')]]), true, path);
+  writeFileSync(join(h.folder, 'keep.jpg'), 'k');
+  const r = await settle(h, one('p.jpg', 'img'));
+  assert.deepEqual(r.deleted, []);
+  assert.equal(existsSync(join(h.folder, 'p.jpg')), true);
+});
+test('a folder that has lost its .workspace, or lists empty, deletes nothing', async () => {
+  const h = host();
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  const input = one('p.jpg', 'img');
+  await syncWorkingFiles(h, input);
+  rmSync(join(h.folder, 'p.jpg'));
+  assert.deepEqual((await settle(h, input)).deleted, [], 'lists empty');
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  await syncWorkingFiles(h, input);
+  rmSync(h.folder, {recursive: true});
+  mkdirSync(h.folder);
+  const r = await settle(h, input);
+  assert.deepEqual(r.deleted, [], 'not a workspace now');
+  assert.equal(r.pending, 1);
+});
+test('a file iCloud has evicted is neither deleted nor fetched over', async () => {
+  const h = host(new Map([[refOf('img').id, bytes('img')]]));
+  writeFileSync(join(h.folder, 'keep.jpg'), 'k');
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  const input = {live: [{path: 'p.jpg', ref: refOf('img')}, {path: 'keep.jpg', ref: refOf('k')}], seen: {'p.jpg': [refOf('img').id], 'keep.jpg': [refOf('k').id]}, textExtensions: TEXT};
+  await syncWorkingFiles(h, input);
+  renameSync(join(h.folder, 'p.jpg'), join(h.folder, '.p.jpg.icloud'));
+  const r = await settle(h, input);
+  assert.deepEqual(r.deleted, []);
+  assert.equal(r.fetched, 0);
+  assert.equal(existsSync(join(h.folder, 'p.jpg')), false);
+});
+test('a held file a peer has since edited is fetched, not deleted', async () => {
+  const h = host(new Map([[refOf('new').id, bytes('new')]]));
+  writeFileSync(join(h.folder, 'keep.jpg'), 'k');
+  writeFileSync(join(h.folder, 'p.jpg'), 'old');
+  const keep = {path: 'keep.jpg', ref: refOf('k')};
+  await syncWorkingFiles(h, {live: [{path: 'p.jpg', ref: refOf('old')}, keep], seen: {'p.jpg': [refOf('old').id], 'keep.jpg': [keep.ref.id]}, textExtensions: TEXT});
+  rmSync(join(h.folder, 'p.jpg'));
+  const r = await settle(h, {live: [{path: 'p.jpg', ref: refOf('new')}, keep], seen: {'p.jpg': [refOf('old').id, refOf('new').id], 'keep.jpg': [keep.ref.id]}, textExtensions: TEXT});
+  assert.deepEqual(r.deleted, []);
+  assert.equal(readFileSync(join(h.folder, 'p.jpg'), 'utf8'), 'new');
+});
+test('a device that cannot write puts a deleted file back', async () => {
+  const h = host(new Map([[refOf('img').id, bytes('img')]]), false);
+  writeFileSync(join(h.folder, 'keep.jpg'), 'k');
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  const input = {live: [{path: 'p.jpg', ref: refOf('img')}, {path: 'keep.jpg', ref: refOf('k')}], seen: {'p.jpg': [refOf('img').id], 'keep.jpg': [refOf('k').id]}, textExtensions: TEXT};
+  await syncWorkingFiles(h, input);
+  rmSync(join(h.folder, 'p.jpg'));
+  const r = await settle(h, input);
+  assert.deepEqual(r.deleted, []);
+  assert.equal(existsSync(join(h.folder, 'p.jpg')), true);
+});
+test('the same content at a new path is a move, with nothing stored again', async () => {
+  const h = host();
+  mkdirSync(join(h.folder, 'b'));
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  const input = one('p.jpg', 'img');
+  await syncWorkingFiles(h, input);
+  renameSync(join(h.folder, 'p.jpg'), join(h.folder, 'b/p.jpg'));
+  const r = await syncWorkingFiles(h, input);
+  assert.deepEqual(r.moved, [{from: 'p.jpg', to: 'b/p.jpg'}]);
+  assert.deepEqual(r.added, []);
+  assert.deepEqual(r.deleted, []);
+});
+test('a copy keeps its original and shares its blob', async () => {
+  let writes = 0;
+  const h = host();
+  const writeChunks = h.writeChunks;
+  h.writeChunks = async (s, e) => (writes++, writeChunks(s, e));
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  writeFileSync(join(h.folder, 'copy.jpg'), 'img');
+  const r = await syncWorkingFiles(h, one('p.jpg', 'img'));
+  assert.deepEqual(r.added.map(f => f.path), ['copy.jpg']);
+  assert.deepEqual(r.moved, []);
+  assert.equal(writes, 0);
+});
+test('a file moved in the log is renamed here rather than downloaded', async () => {
+  const h = host();
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  await syncWorkingFiles(h, one('p.jpg', 'img'));
+  const r = await syncWorkingFiles(h, {live: [{path: 'b/p.jpg', ref: refOf('img')}], seen: {'p.jpg': [refOf('img').id], 'b/p.jpg': [refOf('img').id]}, textExtensions: TEXT});
+  assert.equal(r.fetched, 1);
+  assert.equal(r.pending, 0, 'nothing needed from a peer');
+  assert.equal(existsSync(join(h.folder, 'p.jpg')), false);
+  assert.equal(readFileSync(join(h.folder, 'b/p.jpg'), 'utf8'), 'img');
+});
+test('a file the log dropped and someone restored is taken back in', async () => {
+  const h = host();
+  writeFileSync(join(h.folder, 'keep.jpg'), 'k');
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  const keep = {path: 'keep.jpg', ref: refOf('k')};
+  const seen = {'p.jpg': [refOf('img').id], 'keep.jpg': [keep.ref.id]};
+  await syncWorkingFiles(h, {live: [{path: 'p.jpg', ref: refOf('img')}, keep], seen, textExtensions: TEXT});
+  rmSync(join(h.folder, 'p.jpg'));
+  await syncWorkingFiles(h, {live: [keep], seen, textExtensions: TEXT});
+  writeFileSync(join(h.folder, 'p.jpg'), 'img');
+  const r = await syncWorkingFiles(h, {live: [keep], seen, textExtensions: TEXT});
+  assert.deepEqual(r.added.map(f => f.path), ['p.jpg']);
+  assert.equal(r.removed, 0);
+  assert.equal(existsSync(join(h.folder, 'p.jpg')), true);
+});
+test('a corrupted fetch never reaches the path, and leaves no temporary file', async () => {
+  const h = host();
+  h.readChunks = async function* () {
+    yield bytes('half');
+    throw new Error('hash mismatch');
+  };
+  const r = await syncWorkingFiles(h, one('p.jpg', 'img'));
+  assert.equal(r.pending, 1);
+  assert.deepEqual(readdirSync(h.folder).filter(n => n !== '.workspace'), []);
+});
+
+function memoryLog() {
+  const blocks: Uint8Array[] = [];
+  return {
+    key: 'k', writable: true,
+    get length() { return blocks.length; },
+    append: async (b: Uint8Array) => blocks.push(new Uint8Array(b)),
+    get: async (i: number) => blocks[i]!,
+    on: () => () => {},
+    blocks,
+  };
+}
+async function* pieces(content: Uint8Array) {
+  for (let at = 0; at < content.length; at += CHUNK_BYTES) yield content.slice(at, at + CHUNK_BYTES);
+}
+test('a blob written and read in chunks round-trips, across chunk boundaries', async () => {
+  for (const size of [0, 1, CHUNK_BYTES - 1, CHUNK_BYTES, CHUNK_BYTES + 1, CHUNK_BYTES * 3 + 7]) {
+    const content = new Uint8Array(size).map((_, i) => i % 251);
+    const log = memoryLog();
+    const ref = await writeBlobChunks(log as never, pieces(content), {id: sha256Hex(content), size});
+    assert.equal(ref.chunks.length, Math.ceil(size / CHUNK_BYTES));
+    const out: Uint8Array[] = [];
+    for await (const c of readBlobChunks(log as never, ref)) out.push(c);
+    assert.deepEqual(new Uint8Array(Buffer.concat(out)), content);
+  }
+});
+test('a file that changed while being stored is refused', async () => {
+  const content = bytes('changed');
+  await assert.rejects(writeBlobChunks(memoryLog() as never, pieces(content), {id: sha256Hex(bytes('original')), size: content.length}));
+});
+test('a chunk altered in the log fails the read at its end', async () => {
+  const content = new Uint8Array(CHUNK_BYTES + 5).fill(7);
+  const log = memoryLog();
+  const ref = await writeBlobChunks(log as never, pieces(content), {id: sha256Hex(content), size: content.length});
+  log.blocks[1]![0] = 8;
+  await assert.rejects((async () => { for await (const _ of readBlobChunks(log as never, ref)); })());
+});
+test('a large file on disk goes in and comes back byte for byte', async () => {
+  const blobs = new Map<string, Uint8Array>();
+  const h = host(blobs);
+  const content = new Uint8Array(CHUNK_BYTES * 5 + 123).map((_, i) => (i * 31) % 256);
+  writeFileSync(join(h.folder, 'big.bin'), content);
+  const r = await syncWorkingFiles(h, {live: [], seen: {}, textExtensions: TEXT});
+  assert.equal(r.added[0]!.ref.id, sha256Hex(content));
+  assert.deepEqual(blobs.get(sha256Hex(content)), content);
+  const other = host(blobs);
+  await syncWorkingFiles(other, {live: r.added, seen: {'big.bin': [sha256Hex(content)]}, textExtensions: TEXT});
+  assert.equal(sha256Hex(new Uint8Array(readFileSync(join(other.folder, 'big.bin')))), sha256Hex(content));
+});
