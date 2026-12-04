@@ -66,7 +66,7 @@
     "map is inert (Node only consults `imports` for `#`-prefixed specifiers) and",
     "`fs` / `os` / `path` resolve to the builtins as usual.",
     "This is what lets runtime.node.ts pack into a Bare worklet bundle. Import the",
-    "UNPREFIXED specifiers in source \u2014 `node:fs` bypasses this map entirely and",
+    "UNPREFIXED specifiers in source — `node:fs` bypasses this map entirely and",
     "breaks the mobile bundle (#229)."
   ],
   "imports": {

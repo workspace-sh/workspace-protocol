@@ -2,7 +2,7 @@
   "name": "@workspace.sh/workspace",
   "version": "0.0.0",
   "private": true,
-  "description": "App-facing Workspace SDK. One object composing the proven primitives \u2014 create/open a workspace, invite members, read/write the encrypted log \u2014 so the app codes against a single surface instead of wiring crypto by hand.",
+  "description": "App-facing Workspace SDK. One object composing the proven primitives — create/open a workspace, invite members, read/write the encrypted log — so the app codes against a single surface instead of wiring crypto by hand.",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -44,7 +44,7 @@
       "default": "./src/share/folder.ts"
     }
   },
-  "_imports_note": "Host builtins, mapped per host. Under Bare there is no `fs` builtin \u2014 `bare-fs` IS the filesystem module \u2014 so this is correct resolution rather than a workaround, and the `bare` condition scopes it to that host. watcher.ts imports these unprefixed and relies on this map; it previously relied on the GLOBAL bare-pack override instead, which works only while this package is bundled by this repo's own build (#335).",
+  "_imports_note": "Host builtins, mapped per host. Under Bare there is no `fs` builtin — `bare-fs` IS the filesystem module — so this is correct resolution rather than a workaround, and the `bare` condition scopes it to that host. watcher.ts imports these unprefixed and relies on this map; it previously relied on the GLOBAL bare-pack override instead, which works only while this package is bundled by this repo's own build (#335).",
   "imports": {
     "fs": {
       "bare": "bare-fs",
