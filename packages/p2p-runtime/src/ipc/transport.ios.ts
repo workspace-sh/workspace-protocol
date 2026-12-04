@@ -13,11 +13,11 @@
 // binding, so `runtime.android.ts` imports this module directly rather than
 // duplicating it under a second extension.
 
-import type { Transport } from './transport.ts';
+import type { Transport } from './transport-contract.ts';
 
 /** The slice of `react-native-bare-kit`'s Worklet we depend on. */
 export interface BareWorklet {
-  start(filename: string, source: ArrayBuffer | Uint8Array | string): void;
+  start(filename: string, source: ArrayBuffer | Uint8Array | string | null): void;
   terminate(): Promise<void> | void;
   readonly IPC: {
     write(data: Uint8Array | string): void;
@@ -42,6 +42,7 @@ export class BareTransport implements Transport {
   private exitListeners = new Set<(code: number | null) => void>();
   private _closed = false;
   private decoder = new TextDecoder();
+  private encoder = new TextEncoder();
   // Bare's IPC is a byte stream, not a message channel: a write on the worklet
   // side can arrive here split across reads, or several coalesced into one.
   // Same problem stdio has, and it gets the same fix — buffer until newline.
@@ -61,7 +62,7 @@ export class BareTransport implements Transport {
    * Listeners are attached before `start` so the first line can't be missed —
    * the worklet begins executing immediately.
    */
-  async start(bundle: ArrayBuffer | Uint8Array | string): Promise<void> {
+  async start(bundle: ArrayBuffer | Uint8Array | string | null): Promise<void> {
     this.worklet.IPC.on('data', (data: Uint8Array) => {
       this.buffer += typeof data === 'string' ? data : this.decoder.decode(data);
       const parts = this.buffer.split('\n');
@@ -97,7 +98,9 @@ export class BareTransport implements Transport {
 
   send(line: string): void {
     if (this._closed) return;
-    this.worklet.IPC.write(line);
+    // Bytes, not the string: react-native-bare-kit's IPC writes `data.buffer`,
+    // which a string does not have.
+    this.worklet.IPC.write(this.encoder.encode(line));
   }
 
   onMessage(cb: (msg: unknown) => void): () => void {

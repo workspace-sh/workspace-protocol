@@ -19,6 +19,7 @@
 //   - issueDelegation — sign a delegation, optionally on top of a parent chain
 //   - validateDelegation — verify a chain back to the resource's root
 //   - toBytes / fromBytes — transport-friendly serialisation
+//   - chainHolders — every DID a chain passed through, the root first
 //   - WHOLE_SECOND_FLOOR — UCAN times are whole seconds
 
 import * as dagCbor from '@ipld/dag-cbor';
@@ -358,6 +359,18 @@ export async function validateDelegation(
     audience: token.meta.audience,
     capability,
   };
+}
+
+/**
+ * Every DID the chain passed through, in order: the root, each holder that
+ * delegated on, and last the audience the token was issued to. A grant made
+ * straight from the root is `[root, audience]`.
+ */
+export function chainHolders(token: DelegationToken): Did[] {
+  const chain = chainOf(token);
+  const root = chain.at(-1);
+  if (!root) return [];
+  return [root.iss as Did, ...[...chain].reverse().map((d) => d.aud as Did)];
 }
 
 // ---------------------------------------------------------------------------

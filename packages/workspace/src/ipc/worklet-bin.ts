@@ -23,9 +23,13 @@
 
 // Bare provides no TextEncoder/TextDecoder globals, and this file runs inside
 // the Bare worklet on iOS/Android. b4a covers both hosts (#243).
+// First: the web globals Bare leaves to modules (./bare-globals.ts).
+import './bare-globals.ts';
 import b4a from 'b4a';
 
 import { WorkspaceChild } from './child.ts';
+import { bareRelaySocket } from './bare-relay-socket.ts';
+import { WORKSPACE_RELAYS } from '../relays.ts';
 
 declare const BareKit: {
   IPC: {
@@ -35,9 +39,18 @@ declare const BareKit: {
   };
 };
 
-const child = new WorkspaceChild((s) => {
-  BareKit.IPC.write(s);
-});
+// Workspace's own relays, as the macOS child uses by default
+// (child-bin.ts). Bare has no global WebSocket, so the relay client is
+// handed one over bare-ws (./bare-relay-socket.ts).
+const relays = [...WORKSPACE_RELAYS];
+console.log(`[ws-worklet] relays: ${relays.join(', ')}`);
+
+const child = new WorkspaceChild(
+  (s) => {
+    BareKit.IPC.write(s);
+  },
+  { relays, relaySocket: bareRelaySocket },
+);
 
 BareKit.IPC.on('data', (data) => {
   const chunk = typeof data === 'string' ? data : b4a.toString(data, 'utf8');

@@ -1,0 +1,479 @@
+// Images and other files that aren't text, kept the same on every device.
+//
+// The document log holds text. A file like an image goes in this device's blob
+// log, and the log records a reference to it (`op: 'file'`). This runs in the
+// process that owns the logs and reads and writes the folder itself, so a
+// large image never crosses the app's bridge as text, and is only ever in
+// memory a chunk at a time.
+//
+// A file on disk that differs from the log is either an older version or new
+// work. The hashes the log has held at that path tell which: one it has held
+// is old and is replaced (or removed, if the log has since dropped the path),
+// and one it has never held is taken in. Of a `.table`, only its attachments
+// are handled here: they are whole files, where the rest of the bundle is
+// meant to merge per field.
+//
+// ## A missing file: deleted here, or not arrived yet
+//
+// iOS has no folder watcher, so a file the log holds and the disk doesn't is
+// all a pass can see, and it means opposite things: on a device that has never
+// had the file it is one to fetch, and on a device that had it, someone removed
+// it. So each device records what it has actually held, in its own storage
+// rather than the folder, which is copied and may be synced by iCloud:
+//
+// - Never held: fetch it. A fresh join, or a fetch cut off by the app being
+//   killed, since a file is only recorded once it is in place.
+// - Held this version and now gone: deleted or moved here, and said so in the
+//   log. Unless the same content is at a new path, which makes it a move.
+// - Held an older version: a peer has edited it since. The edit is kept over a
+//   deletion that never saw it, and the file is fetched.
+//
+// A deletion replicates and removes the file from every device, so anything
+// short of certainty is left alone: a folder that can't be read or lists empty,
+// a subfolder that can't be read, a file iCloud has evicted, and an absence
+// seen only once. Losing track costs a file coming back, never a file gone.
+//
+// A file the log dropped and this device let go of can reappear with the same
+// content: restored from Recently Deleted, or moved back. That is someone
+// wanting it, where the same content on a device that hasn't yet applied the
+// deletion is a leftover. The record of what was let go tells them apart.
+
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises';
+
+import b4a from 'b4a';
+import { sha256Stream } from '@workspace.sh/p2p-runtime';
+
+import { CHUNK_BYTES, MAX_BLOB_BYTES, type BlobRef } from './blobs.ts';
+import type { SyncFilesInput, SyncFilesResult, TrackedFile } from './files-types.ts';
+import { isWatchablePath } from './paths.ts';
+
+export type { SyncFilesInput, SyncFilesResult, TrackedFile };
+
+/** What this device knows of its own folder, kept across restarts. */
+interface FileState {
+  /** The version of each file this device has had in place. */
+  held: Record<string, string>;
+  /** Versions this device has seen leave a path, so their return reads as a restore. */
+  released: Record<string, string[]>;
+}
+
+/** What the pass keeps between runs for one open workspace. */
+export interface FileMemory {
+  /** Where the state is saved; null keeps it for this session only. */
+  path: string | null;
+  state: FileState | null;
+  /** When each held file was first found missing. */
+  absentSince: Map<string, number>;
+}
+
+export function newFileMemory(path: string | null): FileMemory {
+  return { path, state: null, absentSince: new Map() };
+}
+
+interface FilesHost {
+  folder: string;
+  canWrite: boolean;
+  writeChunks(source: AsyncIterable<Uint8Array>, expected: { id: string; size: number }): Promise<BlobRef>;
+  readChunks(ref: BlobRef, stallMs: number): AsyncIterable<Uint8Array>;
+  /** What was hashed, so an unchanged file isn't read again. */
+  hashes: Map<string, { size: number; mtimeMs: number; id: string }>;
+  memory: FileMemory;
+  now?: () => number;
+}
+
+/** How long one chunk may take to arrive before the file is left for a later pass. */
+const CHUNK_STALL_MS = 20_000;
+/** A file must stay missing this long, across two passes, before it counts as deleted. */
+const ABSENCE_CONFIRM_MS = 10_000;
+/** An interrupted fetch's temporary file older than this is removed. */
+const STALE_TEMPORARY_MS = 60 * 60 * 1000;
+const TEMPORARY_PREFIX = '.tmp-';
+
+/** Whether this path could hold a shared file: content, not hidden, and not a `.table`. */
+export function isSharedFilePath(path: string, textExtensions: readonly string[]): boolean {
+  if (!isWatchablePath(path)) return false;
+  const segments = path.split('/');
+  if (segments.some(s => s === '..' || s === '.' || s === '' || s.startsWith('.'))) return false;
+  const table = segments.findIndex(s => s.toLowerCase().endsWith('.table'));
+  if (table !== -1 && !(segments[table + 1] === 'tables' && segments[table + 3] === 'attachments' && segments.length > table + 4)) {
+    return false;
+  }
+  if (table !== -1) return true;
+  const lower = path.toLowerCase();
+  return !textExtensions.some(extension => lower.endsWith(extension));
+}
+
+interface FolderScan {
+  /** False when the folder itself can't be read, or isn't a workspace right now. */
+  readable: boolean;
+  /** Whether the top of the folder lists anything but hidden entries. */
+  hasEntries: boolean;
+  files: string[];
+  /** Paths and folders that may hold files this scan couldn't see. */
+  unsure: Set<string>;
+  temporaries: string[];
+}
+
+/** The name iCloud gives the stand-in for an evicted file, or null. */
+function evictedName(name: string): string | null {
+  return name.startsWith('.') && name.endsWith('.icloud') && name.length > '..icloud'.length
+    ? name.slice(1, -'.icloud'.length)
+    : null;
+}
+
+async function scanFolder(root: string): Promise<FolderScan> {
+  const scan: FolderScan = { readable: true, hasEntries: false, files: [], unsure: new Set(), temporaries: [] };
+  try {
+    if (!(await stat(`${root}/.workspace`)).isDirectory()) scan.readable = false;
+  } catch {
+    scan.readable = false;
+  }
+  if (!scan.readable) return scan;
+
+  const walk = async (at: string): Promise<void> => {
+    let names: string[];
+    try {
+      names = await readdir(at === '' ? root : `${root}/${at}`);
+    } catch {
+      if (at === '') scan.readable = false;
+      else scan.unsure.add(at);
+      return;
+    }
+    for (const name of names) {
+      const rel = at === '' ? name : `${at}/${name}`;
+      if (name.startsWith('.')) {
+        const evicted = evictedName(name);
+        if (evicted !== null) {
+          scan.unsure.add(at === '' ? evicted : `${at}/${evicted}`);
+          if (at === '') scan.hasEntries = true;
+        } else if (name.startsWith(TEMPORARY_PREFIX)) {
+          scan.temporaries.push(rel);
+        }
+        continue;
+      }
+      if (at === '') scan.hasEntries = true;
+      try {
+        const st = await stat(`${root}/${rel}`);
+        if (st.isDirectory()) await walk(rel);
+        else if (st.isFile()) scan.files.push(rel);
+      } catch {
+        // Gone since it was listed, perhaps mid-move: the next pass will know.
+        scan.unsure.add(rel);
+      }
+    }
+  };
+  await walk('');
+  return scan;
+}
+
+function isUnsure(path: string, unsure: ReadonlySet<string>): boolean {
+  if (unsure.size === 0) return false;
+  if (unsure.has(path)) return true;
+  for (let at = path.lastIndexOf('/'); at > 0; at = path.lastIndexOf('/', at - 1)) {
+    if (unsure.has(path.slice(0, at))) return true;
+  }
+  return false;
+}
+
+/** A file's content, a chunk at a time. With `reuse`, each chunk is only good until the next. */
+async function* fileChunks(abs: string, reuse: boolean): AsyncGenerator<Uint8Array> {
+  const handle = await open(abs, 'r');
+  try {
+    let buffer: Uint8Array = b4a.alloc(CHUNK_BYTES);
+    let filled = 0;
+    let position = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, filled, CHUNK_BYTES - filled, position);
+      if (bytesRead === 0) break;
+      position += bytesRead;
+      filled += bytesRead;
+      if (filled === CHUNK_BYTES) {
+        yield buffer;
+        if (!reuse) buffer = b4a.alloc(CHUNK_BYTES);
+        filled = 0;
+      }
+    }
+    if (filled > 0) yield buffer.subarray(0, filled);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function hashFile(abs: string): Promise<string> {
+  const hash = sha256Stream();
+  for await (const chunk of fileChunks(abs, true)) hash.update(chunk);
+  return hash.digestHex();
+}
+
+/**
+ * Written beside its place and renamed, so a reader never sees half an image.
+ * The source checks the hash as its last step, so content that fails it throws
+ * here and never reaches the real path.
+ */
+async function put(folder: string, path: string, chunks: AsyncIterable<Uint8Array>, id: string): Promise<void> {
+  const abs = `${folder}/${path}`;
+  const dir = abs.slice(0, abs.lastIndexOf('/'));
+  await mkdir(dir, { recursive: true });
+  const temporary = `${dir}/${TEMPORARY_PREFIX}${id.slice(0, 16)}`;
+  try {
+    const handle = await open(temporary, 'w');
+    try {
+      let position = 0;
+      for await (const chunk of chunks) {
+        let written = 0;
+        while (written < chunk.byteLength) {
+          const { bytesWritten } = await handle.write(chunk, written, chunk.byteLength - written, position);
+          written += bytesWritten;
+          position += bytesWritten;
+        }
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, abs);
+  } catch (e) {
+    await unlink(temporary).catch(() => {});
+    throw e;
+  }
+}
+
+async function loadState(memory: FileMemory): Promise<FileState> {
+  if (memory.state !== null) return memory.state;
+  let state: FileState = { held: {}, released: {} };
+  if (memory.path !== null) {
+    try {
+      const saved = JSON.parse(await readFile(memory.path, 'utf8')) as Partial<FileState> & { v?: number };
+      if (saved.v === 1 && typeof saved.held === 'object' && saved.held !== null) {
+        state = { held: saved.held, released: saved.released ?? {} };
+      }
+    } catch {
+      // None yet, or unreadable. Knowing nothing means fetching, the safe way round.
+    }
+  }
+  memory.state = state;
+  return state;
+}
+
+async function saveState(memory: FileMemory, state: FileState): Promise<void> {
+  if (memory.path === null) return;
+  const dir = memory.path.slice(0, memory.path.lastIndexOf('/'));
+  await mkdir(dir, { recursive: true });
+  const temporary = `${memory.path}.tmp`;
+  await writeFile(temporary, JSON.stringify({ v: 1, ...state }));
+  await rename(temporary, memory.path);
+}
+
+function release(state: FileState, path: string, id: string): void {
+  const ids = state.released[path] ?? [];
+  if (!ids.includes(id)) state.released[path] = [...ids, id];
+}
+
+export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): Promise<SyncFilesResult> {
+  const result: SyncFilesResult = { added: [], moved: [], deleted: [], fetched: 0, removed: 0, pending: 0, tooLarge: [] };
+  const live = new Map(input.live.map(file => [file.path, file.ref]));
+  const scan = await scanFolder(host.folder);
+  // Not there, or not readable: every tracked file would look deleted.
+  if (!scan.readable) {
+    result.pending = live.size;
+    return result;
+  }
+  const now = (host.now ?? Date.now)();
+  const memory = host.memory;
+  const state = await loadState(memory);
+  const before = JSON.stringify(state);
+
+  // Interrupted fetches. Passes over a workspace run one at a time, and the age
+  // spares one that another device is writing into a folder they both sync.
+  for (const temporary of scan.temporaries) {
+    try {
+      const abs = `${host.folder}/${temporary}`;
+      if (now - (await stat(abs)).mtimeMs > STALE_TEMPORARY_MS) await unlink(abs);
+    } catch {
+      /* gone already */
+    }
+  }
+
+  // What's on disk, by content.
+  const present = new Map<string, string>();
+  const unsure = new Set(scan.unsure);
+  for (const path of scan.files) {
+    if (!isSharedFilePath(path, input.textExtensions)) continue;
+    const abs = `${host.folder}/${path}`;
+    try {
+      const st = await stat(abs);
+      if (st.size > MAX_BLOB_BYTES) {
+        result.tooLarge.push(path);
+        unsure.add(path);
+        continue;
+      }
+      const known = host.hashes.get(path);
+      if (known !== undefined && known.size === st.size && known.mtimeMs === st.mtimeMs) {
+        present.set(path, known.id);
+        continue;
+      }
+      // Evicted to iCloud: all there as far as anyone should conclude, and
+      // reading it would wait on a download.
+      if (st.size > 0 && st.blocks === 0) {
+        unsure.add(path);
+        continue;
+      }
+      const id = await hashFile(abs);
+      const after = await stat(abs);
+      // Still being written. The next pass sees it settled.
+      if (after.size !== st.size || after.mtimeMs !== st.mtimeMs) {
+        unsure.add(path);
+        continue;
+      }
+      host.hashes.set(path, { size: st.size, mtimeMs: st.mtimeMs, id });
+      present.set(path, id);
+    } catch {
+      unsure.add(path);
+    }
+  }
+
+  // Files the log no longer has and this device no longer does either: done
+  // with, and remembered as let go in case the same content comes back.
+  for (const [path, id] of Object.entries(state.held)) {
+    if (live.has(path) || present.has(path) || isUnsure(path, unsure)) continue;
+    delete state.held[path];
+    release(state, path, id);
+  }
+
+  // Held, still in the log, and not here: gone from this device on purpose.
+  const missing = new Map<string, string>();
+  for (const [path, ref] of live) {
+    if (present.has(path) || isUnsure(path, unsure) || !isSharedFilePath(path, input.textExtensions)) continue;
+    if (!host.canWrite || !scan.hasEntries || state.held[path] !== ref.id) {
+      memory.absentSince.delete(path);
+      continue;
+    }
+    missing.set(path, ref.id);
+  }
+  for (const path of memory.absentSince.keys()) {
+    if (!missing.has(path)) memory.absentSince.delete(path);
+  }
+  const takeMissing = (id: string): string | undefined => {
+    for (const [path, held] of missing) {
+      if (held !== id) continue;
+      missing.delete(path);
+      memory.absentSince.delete(path);
+      return path;
+    }
+    return undefined;
+  };
+
+  const fetchInto = async (path: string, ref: BlobRef): Promise<void> => {
+    if (ref.size > MAX_BLOB_BYTES) {
+      result.tooLarge.push(path);
+      return;
+    }
+    try {
+      await put(host.folder, path, host.readChunks(ref, CHUNK_STALL_MS), ref.id);
+      const st = await stat(`${host.folder}/${path}`);
+      host.hashes.set(path, { size: st.size, mtimeMs: st.mtimeMs, id: ref.id });
+      state.held[path] = ref.id;
+      delete state.released[path];
+      result.fetched++;
+    } catch {
+      result.pending++;
+    }
+  };
+
+  const liveIds = new Map<string, BlobRef>();
+  for (const ref of live.values()) liveIds.set(ref.id, ref);
+  /** Old content the log has dropped from its path, kept until a new path has had the chance to use it. */
+  const leftovers = new Map<string, string>();
+
+  for (const [path, id] of present) {
+    const ref = live.get(path);
+    if (ref?.id === id) {
+      state.held[path] = id;
+      delete state.released[path];
+      continue;
+    }
+    if (input.seen[path]?.includes(id)) {
+      if (ref !== undefined) {
+        await fetchInto(path, ref);
+        continue;
+      }
+      const wanted = state.released[path]?.includes(id) === true || [...missing.values()].includes(id);
+      if (!wanted || !host.canWrite) {
+        leftovers.set(path, id);
+        continue;
+      }
+    }
+    if (!host.canWrite) continue;
+
+    // The same content, gone from where it was: a move, not a new file.
+    if (ref === undefined) {
+      const from = takeMissing(id);
+      if (from !== undefined) {
+        result.moved.push({ from, to: path });
+        state.held[path] = id;
+        continue;
+      }
+    }
+    try {
+      const size = host.hashes.get(path)?.size ?? 0;
+      const stored = liveIds.get(id) ?? await host.writeChunks(fileChunks(`${host.folder}/${path}`, false), { id, size });
+      result.added.push({ path, ref: stored });
+      state.held[path] = id;
+    } catch {
+      /* tried again on the next pass */
+    }
+  }
+
+  for (const [path, ref] of live) {
+    if (present.has(path) || isUnsure(path, unsure) || !isSharedFilePath(path, input.textExtensions)) continue;
+    if (missing.has(path)) {
+      // Seen missing twice, some time apart, before the whole group is told.
+      const since = memory.absentSince.get(path);
+      if (since === undefined) memory.absentSince.set(path, now);
+      else if (now - since >= ABSENCE_CONFIRM_MS) {
+        result.deleted.push(path);
+        memory.absentSince.delete(path);
+      }
+      continue;
+    }
+    if (result.moved.some(m => m.from === path)) continue;
+    // Moved in the log and still at its old path here: rename rather than download.
+    const source = [...leftovers].find(([, id]) => id === ref.id)?.[0];
+    if (source !== undefined) {
+      try {
+        const abs = `${host.folder}/${path}`;
+        await mkdir(abs.slice(0, abs.lastIndexOf('/')), { recursive: true });
+        await rename(`${host.folder}/${source}`, abs);
+        leftovers.delete(source);
+        host.hashes.delete(source);
+        const st = await stat(abs);
+        host.hashes.set(path, { size: st.size, mtimeMs: st.mtimeMs, id: ref.id });
+        delete state.held[source];
+        release(state, source, ref.id);
+        state.held[path] = ref.id;
+        delete state.released[path];
+        result.fetched++;
+        continue;
+      } catch {
+        /* fetched instead */
+      }
+    }
+    await fetchInto(path, ref);
+  }
+
+  // What the log has dropped, now that nothing wants its content.
+  for (const [path, id] of leftovers) {
+    await unlink(`${host.folder}/${path}`).catch(() => {});
+    host.hashes.delete(path);
+    delete state.held[path];
+    release(state, path, id);
+    result.removed++;
+  }
+
+  if (JSON.stringify(state) !== before) {
+    await saveState(memory, state).catch(() => {
+      /* in memory still, and saved by the next pass that changes anything */
+    });
+  }
+  return result;
+}

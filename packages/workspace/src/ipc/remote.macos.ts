@@ -18,9 +18,10 @@
 //      path themselves. See docs/format/workspace-format.md invariant 4: never
 //      default corestore storage into a folder that might be cloud-synced.
 
+import { deviceRelaysParam } from '../relays.ts';
 import { MacOSTransport } from '@workspace.sh/p2p-runtime/ipc/macos';
 import { RemoteWorkspace } from './remote-base.ts';
-import type { BootstrapNode } from './protocol.ts';
+import type { AskStage, BootstrapNode, JoinStage, WireGrant } from './protocol.ts';
 
 export interface RemoteWorkspaceCreateOptions {
   folder: string;
@@ -121,6 +122,7 @@ export async function createWorkspace(opts: RemoteWorkspaceCreateOptions): Promi
     transport,
     {
       method: 'wsCreate',
+      ...deviceRelaysParam(),
       folder: opts.folder,
       name: opts.name,
       storage: opts.storage,
@@ -139,12 +141,126 @@ export async function openWorkspace(opts: RemoteWorkspaceOpenOptions): Promise<R
     transport,
     {
       method: 'wsOpen',
+      ...deviceRelaysParam(),
       folder: opts.folder,
       storage: opts.storage,
       identitySeedHex: bytesToHex(opts.identitySeed),
       rootSeedHex: opts.rootSeed ? bytesToHex(opts.rootSeed) : undefined,
       bootstrap: opts.bootstrap,
     },
+    false,
+  );
+}
+
+export interface RemoteWorkspaceJoinOptions {
+  /** `workspace://v1/<id>`, as any member shares it. */
+  link: string;
+  /** Where to make the workspace folder. */
+  folder: string;
+  identitySeed: Uint8Array;
+  storage: string;
+  bootstrap?: BootstrapNode[];
+  /** This device's grant, when a linked device already made one: the DHT is not asked. */
+  grant?: WireGrant;
+  /** How long to look for this device's grant and for a member to let it in. */
+  timeoutMs?: number;
+  /** How long to wait for a member once the grant is found; `null` waits until `signal` aborts. */
+  waitForMemberMs?: number | null;
+  /** Told each stage as the join reaches it (#499). */
+  onProgress?: (stage: JoinStage) => void;
+  /** Aborting stops the join with `JOIN_CANCELLED` (#499). */
+  signal?: AbortSignal;
+  nodeBin?: string;
+  childScriptPath: string;
+}
+
+/** Join a workspace from its link, in the shared child. See `Workspace.join`. */
+export async function joinWorkspace(opts: RemoteWorkspaceJoinOptions): Promise<RemoteWorkspace> {
+  const transport = await sharedTransport(opts.nodeBin ?? 'node', opts.childScriptPath);
+  return RemoteWorkspace.join(
+    transport,
+    {
+      method: 'wsJoin',
+      ...deviceRelaysParam(),
+      link: opts.link,
+      folder: opts.folder,
+      storage: opts.storage,
+      identitySeedHex: bytesToHex(opts.identitySeed),
+      bootstrap: opts.bootstrap,
+      ...(opts.grant ? { grant: opts.grant } : {}),
+      timeoutMs: opts.timeoutMs,
+      ...(opts.waitForMemberMs !== undefined ? {waitForMemberMs: opts.waitForMemberMs} : {}),
+    },
+    {
+      ...(opts.onProgress ? {onProgress: opts.onProgress} : {}),
+      ...(opts.signal ? {signal: opts.signal} : {}),
+    },
+    // Shared: closing this workspace must not take the child with it.
+    false,
+  );
+}
+
+export interface RemoteWorkspaceAskOptions {
+  /** `workspace://v1/<id>` — the plain link, no invite needed. */
+  link: string;
+  /** Where to make the workspace folder. */
+  folder: string;
+  identitySeed: Uint8Array;
+  /** What to call this device in the request. The asker's own words. */
+  name: string;
+  /**
+   * A bearer invite from the link's `#invite=` fragment.
+   *
+   * Given, this presents the invite instead of opening a request: no code to
+   * compare and no `onCode`, because whoever handed out the link has already
+   * decided.
+   *
+   * The link's own spelling — z-base-32 text, exactly as `parseWorkspaceUri`
+   * hands it back. Deliberately not bytes: decoding it strictly is the
+   * child's job, so an app never has to reach for a decoder that lives on
+   * the far side of sodium and Bare builtins.
+   */
+  invite?: string;
+  /** Ask into a copy of this workspace already in `folder`, keeping its documents. See WorkspaceAskOptions. */
+  again?: boolean;
+  storage: string;
+  bootstrap?: BootstrapNode[];
+  /** How long to wait for an admin to accept. Default: ten minutes. */
+  timeoutMs?: number;
+  /** Told each stage as the ask reaches it. */
+  onStage?: (stage: AskStage) => void;
+  /** The six digits, the moment they exist. */
+  onCode?: (code: string) => void;
+  /** Aborting stops the ask with `JOIN_CANCELLED`. */
+  signal?: AbortSignal;
+  nodeBin?: string;
+  childScriptPath: string;
+}
+
+/** Ask to join a workspace this device has only the link for, in the shared child. See `Workspace.askToJoin`. */
+export async function askToJoinWorkspace(opts: RemoteWorkspaceAskOptions): Promise<RemoteWorkspace> {
+  const transport = await sharedTransport(opts.nodeBin ?? 'node', opts.childScriptPath);
+  return RemoteWorkspace.askToJoin(
+    transport,
+    {
+      method: 'wsAskToJoin',
+      ...deviceRelaysParam(),
+      link: opts.link,
+      folder: opts.folder,
+      name: opts.name,
+      storage: opts.storage,
+      identitySeedHex: bytesToHex(opts.identitySeed),
+      bootstrap: opts.bootstrap,
+      timeoutMs: opts.timeoutMs,
+      ...(opts.invite === undefined ? {} : { invite: opts.invite }),
+      ...(opts.again === true ? { again: true } : {}),
+    },
+    {
+      ...(opts.onStage ? { onStage: opts.onStage } : {}),
+      ...(opts.onCode ? { onCode: opts.onCode } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    },
+    // Shared: closing this workspace must not take the child with it.
     false,
   );
 }

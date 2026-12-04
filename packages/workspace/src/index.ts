@@ -16,22 +16,25 @@
 // caller injects `createRuntime` (from `@workspace.sh/p2p-runtime/node`, or a
 // test double). That keeps this package free of native deps and unit-testable.
 //
-// v1 scope: single-writer data log under K0_org, membership gate auto-wired,
-// the .workspace folder as persistence. Deferred to v2 (same API, new
-// internals): Autobase multi-writer (#11), the document/section model, and
-// `workspace://` join.
+// Format 3: the data log is a multi-writer Autobase encrypted with K0_org,
+// and every member writes (workspace-sh/workspace docs/internal/multi-writer-plan.md, ./base.ts).
+// The membership gate is auto-wired and the .workspace folder is the
+// persistence. Still to come: per-format merges (ADR 0002) and the
+// document/section model.
 
 // Randomness via sodium rather than `node:crypto` or the `crypto` global, so
 // this module packs into a Bare worklet for the mobile path (#229).
 import b4a from 'b4a';
-import { stat } from 'fs/promises';
+import { mkdir, readdir, readFile, stat, writeFile } from 'fs/promises';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 import sodiumModule from 'sodium-universal';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const sodium = sodiumModule as any;
 
-import { readBlob, writeBlob, type BlobRef } from './blobs.ts';
+import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
+import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
+import { admitMember, askToWrite, roleOf, setRole, type Role, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -43,30 +46,84 @@ import {
 import {
   encryptedLog,
   didFromSeed,
+  didFromPublicKey,
   keyPairFromSeed,
+  publicKeyFromDid,
+  type RecordKeyPair,
   type P2PRuntime,
   type Log,
+  type MultiLog,
+  type LogKey,
   type Did,
   type CreateRuntimeOptions,
+  type RequestChannel,
+  type PeerRoute,
 } from '@workspace.sh/p2p-runtime';
 import { principalFromSeed, type Principal, type CapabilityDescriptor } from '@workspace.sh/ucan-boundary';
 import {
   createBundle,
   consumeBundle,
   createEnvelope,
+  delegateEnvelope,
+  serialiseEnvelope,
+  deserialiseEnvelope,
   writeBundleFolder,
   readBundleFolder,
   publishDelivery,
   verifyMembership,
   workspaceIdForRoot,
+  MAX_GRANTS,
+  consumeEnvelope,
+  decodeGrant,
+  decodeGrantIndex,
+  readGrantIndex,
+  decodeWelcome,
+  encodeWelcome,
+  encodeGrant,
+  encodeGrantIndex,
+  findGrant,
+  grantTag,
+  topicIdForRoot,
+  requestTopicForRoot,
+  createRevocation,
+  publishRevocation,
+  encodeInvite,
+  inviteIdFor,
+  INVITE_SECRET_BYTES,
   type Bundle,
+  type Envelope,
+  type SerialisedEnvelope,
+  type ClaimRefusal,
   type Manifest,
+  type Revocation,
+  type Welcome,
 } from '@workspace.sh/portable-bootstrap';
+import { RevokedMembers } from './revoked.ts';
+import { InviteStore, type ClaimVerdict, type InviteRecord } from './invites.ts';
+import { MemberStore, type Admission, type MemberRecord } from './members.ts';
+import {
+  Ask,
+  Claim,
+  RequestInbox,
+  REQUEST_EXPIRY_MS,
+  type AskStage,
+  type PendingRequest,
+  type RequestEnded,
+} from './requests.ts';
+import type { JoinStage } from './types.ts';
+// Re-exported: `askToJoin` and the request inbox are part of this module's
+// public surface, and a consumer (the IPC layer, an app) should not need to
+// reach into `./requests.ts` directly to name their types.
+export { REQUEST_EXPIRY_MS, MAX_PENDING } from './requests.ts';
+export type { AskStage, PendingRequest, RequestEnded } from './requests.ts';
 
 /** A factory that builds a platform runtime — inject from the platform package. */
 export type RuntimeFactory = (opts: CreateRuntimeOptions) => Promise<P2PRuntime>;
 
 type Bootstrap = Array<{ host: string; port: number }>;
+
+/** Opens a browser-shaped WebSocket to a relay URL: see `@workspace.sh/p2p-runtime`'s relay.ts. */
+export type RelaySocketFactory = NonNullable<NonNullable<CreateRuntimeOptions['relay']>['socket']>;
 
 export interface WorkspaceCreateOptions {
   /** Platform runtime factory, e.g. `createRuntime` from `@workspace.sh/p2p-runtime/node`. */
@@ -105,6 +162,14 @@ export interface WorkspaceCreateOptions {
   storage?: string;
   /** DHT bootstrap nodes (omit for the public DHT). */
   bootstrap?: Bootstrap;
+  /**
+   * Relays to meet member devices through when no direct connection comes,
+   * as wss:// base URLs, in order. Unset or empty, none is used.
+   * `WORKSPACE_RELAYS` names the ones Workspace runs.
+   */
+  relays?: string[];
+  /** Opens a WebSocket to a relay, where the platform has no global one (Bare). */
+  relaySocket?: RelaySocketFactory;
 }
 
 export interface WorkspaceOpenOptions {
@@ -122,6 +187,241 @@ export interface WorkspaceOpenOptions {
   /** Working-store path (app-private). Unset → the runtime's temp default. */
   storage?: string;
   bootstrap?: Bootstrap;
+  /**
+   * Relays to meet member devices through when no direct connection comes,
+   * as wss:// base URLs, in order. Unset or empty, none is used.
+   * `WORKSPACE_RELAYS` names the ones Workspace runs.
+   */
+  relays?: string[];
+  /** Opens a WebSocket to a relay, where the platform has no global one (Bare). */
+  relaySocket?: RelaySocketFactory;
+  /**
+   * How long a member's copy of a format 2 workspace looks for a device that
+   * has the updated workspace. Default 60 s. Only read when there is one.
+   */
+  updateTimeoutMs?: number;
+}
+
+export interface WorkspaceJoinOptions {
+  createRuntime: RuntimeFactory;
+  /** The workspace's link, `workspace://v1/<id>`, as any member shares it. */
+  link: string;
+  /** Where to make the workspace folder. Refused if it already holds a workspace. */
+  folder: string;
+  /** This device's 32-byte identity seed. The workspace must have been shared with its DID. */
+  identitySeed: Uint8Array;
+  /** Working-store path (app-private). Unset → the runtime's temp default. */
+  storage?: string;
+  bootstrap?: Bootstrap;
+  /**
+   * Relays to meet member devices through when no direct connection comes,
+   * as wss:// base URLs, in order. Unset or empty, none is used.
+   * `WORKSPACE_RELAYS` names the ones Workspace runs.
+   */
+  relays?: string[];
+  /** Opens a WebSocket to a relay, where the platform has no global one (Bare). */
+  relaySocket?: RelaySocketFactory;
+  /** How long to look for this device's grant and for a member to let it in. Default 60 s. */
+  timeoutMs?: number;
+  /**
+   * How long to wait for a member once the grant is found. Default: until
+   * `timeoutMs` runs out. `null` waits until `signal` aborts, for an app that
+   * shows the wait and offers Cancel.
+   */
+  waitForMemberMs?: number | null;
+  /** Told each stage as the join reaches it. */
+  onProgress?: (stage: JoinStage) => void;
+  /** Aborting stops the join with `JOIN_CANCELLED`. Nothing is written into the folder. */
+  signal?: AbortSignal;
+  /**
+   * This device's grant, when it already has it: one a linked device made for
+   * it (`grantDevice`). The DHT is then not asked for one.
+   */
+  grant?: SerialisedEnvelope;
+}
+
+export interface WorkspaceAskOptions {
+  createRuntime: RuntimeFactory;
+  /** The workspace's link, `workspace://v1/<id>` — the plain link, no invite needed. */
+  link: string;
+  /** Where to make the workspace folder. Refused if it already holds a workspace. */
+  folder: string;
+  /** This device's 32-byte identity seed. */
+  identitySeed: Uint8Array;
+  /**
+   * What to call this device in the request — the asker's own words, shown to
+   * the admin verbatim and never treated as an identity. At most 64
+   * characters; longer is truncated rather than refused, since asking is the
+   * one place a stranger should never be turned away by a detail like this.
+   */
+  name: string;
+  /**
+   * A bearer invite from the link's `#invite=` fragment.
+   *
+   * Given, this presents the invite instead of opening a request: no code to
+   * compare and nobody asked to decide, because whoever handed out the link
+   * decided already. Everything after admission is identical, which is why
+   * this is an option here rather than a method of its own.
+   */
+  invite?: Uint8Array;
+  /**
+   * The folder already holds this workspace: a copy this device can no longer
+   * get into, such as one whose access was revoked. Ask into it, keeping its
+   * documents and store; a folder holding any other workspace is still
+   * refused.
+   */
+  again?: boolean;
+  /** Working-store path (app-private). Unset → the runtime's temp default. */
+  storage?: string;
+  bootstrap?: Bootstrap;
+  /**
+   * Relays to meet member devices through when no direct connection comes,
+   * as wss:// base URLs, in order. Unset or empty, none is used.
+   * `WORKSPACE_RELAYS` names the ones Workspace runs.
+   */
+  relays?: string[];
+  /** Opens a WebSocket to a relay, where the platform has no global one (Bare). */
+  relaySocket?: RelaySocketFactory;
+  /**
+   * How long to wait for an admin to come online and accept, and separately
+   * how long to wait for a member to admit this device once accepted.
+   * Default: `REQUEST_EXPIRY_MS` (ten minutes) — the same mark a request
+   * expires at on the admin's side, so this device does not wait past the
+   * point its request has already been forgotten.
+   */
+  timeoutMs?: number;
+  /** Told each stage as the ask reaches it. */
+  onStage?: (stage: AskStage) => void;
+  /** The six digits to show, the moment they exist — the cue to show the comparison screen. */
+  onCode?: (code: string) => void;
+  /** Aborting stops the ask with `JOIN_CANCELLED`. Nothing is written into the folder. */
+  signal?: AbortSignal;
+}
+
+/** Said when no admin answered before an ask's timeout. */
+/** What a refused invite means, in the words a person is shown (#494). */
+export const INVITE_REFUSED: Record<ClaimRefusal, string> = {
+  // Not the same as expired: only the admin that made an invite knows it,
+  // and that admin may be offline while another answers (#887).
+  unknown: 'no one online knows this invite yet — the person who sent it may need to be online',
+  expired: 'this invite has expired — ask for a new one',
+  used: 'this invite has already been used — ask for a new one',
+  revoked: 'this invite was revoked — ask for a new one',
+};
+
+/**
+ * How long a claim keeps going after an admin has said it doesn't know the
+ * invite, for the admin that made it to answer. Every admin taking requests
+ * answers a claim, and only the one that made the invite knows it.
+ */
+export const UNKNOWN_INVITE_GRACE_MS = 45_000;
+
+/** Nobody was answering invites for that workspace before the wait ran out. */
+export const NO_ADMIN_FOR_INVITE =
+  'no one who can answer that invite is online right now — try again, or ask the person who sent it';
+
+/** One member, as an admin sees them. */
+export interface Member {
+  readonly did: Did;
+  /** How they got in — absent for someone admitted before this device kept a record. */
+  readonly admission?: Admission;
+  /** When they were let in, epoch ms, if recorded. */
+  readonly at?: number;
+  /** When they were revoked, epoch ms, if they have been. */
+  readonly revokedAt?: number;
+  /** Whether a device of theirs has become a writer (multi-writer plan § 3.3). */
+  readonly writes: boolean;
+  /** What they may do. A device a member vouched for has that member's role. */
+  readonly role: Role;
+  /** The member that vouched for this device, when the admin did not admit it itself. */
+  readonly via?: Did;
+}
+
+/** Whose device each writer is, and what each person goes by. */
+export interface People {
+  /** By writer key: the device's DID and the person it belongs to. */
+  devices: Record<LogKey, { did: Did; person: Did }>;
+  /** By person: the name they go by. */
+  names: Record<Did, string>;
+  /** By writer key: the device that writes there, from its writer record, whose or not. */
+  writers: Record<LogKey, Did>;
+  /** Every name and binding in order, with where in the log each took effect: who wrote what, as it was then. */
+  authorship: Authorship;
+}
+
+export type { Admission } from './members.ts';
+export type { Authorship } from './base.ts';
+import type { RelayDescription } from './relays.ts';
+export { WORKSPACE_RELAY_SIGNER, isWorkspaceRelay, relayMessage } from './relay-signature.ts';
+export {
+  WORKSPACE_RELAYS,
+  WORKSPACE_RELAY_DIRECTORY,
+  DEFAULT_RELAY_PREFERENCES,
+  RELAYS_ENV,
+  parseRelayPreferences,
+  parseRelays,
+  relayLabel,
+  relaysFor,
+  relaysEnvFor,
+  relayProblem,
+  type RelayDescription,
+  type RelayKind,
+  type RelayPreferences,
+  type SignedRelay,
+} from './relays.ts';
+
+/** `grantDevice` from a member that cannot write yet: try again once it can. */
+export const NOT_YET_A_WRITER = 'this device cannot write to the workspace yet';
+/** Why a device that came in on another device's grant makes none: only a member the admin let in vouches. */
+export const LINKED_DEVICE_CANNOT_GRANT = 'a device that joined on another device’s grant cannot pass it on';
+
+export const NO_ADMIN_ONLINE =
+  "no one in that workspace is answering requests to join right now — try again, or ask someone in it for an invite link";
+
+export type { JoinStage } from './types.ts';
+
+/** How long `connecting` lasts before a join says it is waiting for a member. */
+const WAITING_AFTER_MS = 5_000;
+
+/** Said when a join's signal aborts. */
+export const JOIN_CANCELLED = 'the join was cancelled';
+
+/** Said when a workspace lists no grant for this device. */
+export const NO_ACCESS =
+  "this device doesn't have access to that workspace — ask someone in it to share it with this device's ID";
+
+/** Said when nothing for the workspace can be found on the network. */
+export const NOT_FOUND =
+  'no one in that workspace has been online to share it — try again while someone in it is';
+
+/**
+ * Said when a device has its grant but has not reached a member.
+ *
+ * Deliberately not "no one is online": that was said in four failures where
+ * the other device was announced and serving throughout, and a message that
+ * asserts something false sends the reader to look in the wrong place
+ * (workspace-sh/workspace#505).
+ */
+export const NO_MEMBER_ONLINE =
+  "this device has access, but it could not reach anyone in that workspace — they may be offline, or the two devices' networks may not have found each other yet";
+
+/**
+ * The root DID a `workspace://v1/<id>` link names. Anything after the id — a
+ * path, a query, a fragment — names something inside the workspace and does
+ * not change which workspace it is.
+ */
+export function rootDidFromLink(link: string): Did {
+  const prefix = 'workspace://v1/';
+  const trimmed = link.trim();
+  if (!trimmed.startsWith(prefix)) throw new Error(`not a workspace link: ${trimmed}`);
+  const id = trimmed.slice(prefix.length).split(/[/?#]/, 1)[0]!;
+  const rootDid = `did:key:${id}` as Did;
+  try {
+    workspaceIdForRoot(rootDid);
+  } catch {
+    throw new Error(`not a workspace link: ${trimmed}`);
+  }
+  return rootDid;
 }
 
 type ChangeListener = () => void;
@@ -131,11 +431,108 @@ export type AnnounceState = 'pending' | 'announced' | 'failed' | 'local-only';
 
 /** What a person would want to know about a workspace's connection. */
 export interface WorkspaceStatus {
-  /** Peers this device is replicating the workspace with now. */
+  /**
+   * Peers this device has admitted for this workspace.
+   *
+   * Not a promise that blocks are flowing: the gate is mutual and each half
+   * decides alone, so a device the other end has refused still counts that
+   * end here (workspace-sh/workspace#545).
+   */
   peers: number;
+  /**
+   * Which devices those are: their Noise static keys, hex, proven by the
+   * handshake. Empty when the runtime does not track them.
+   *
+   * A count answers "is anyone there"; this answers "who", which is what a
+   * connection that should exist and does not needs before it can be
+   * diagnosed (workspace-sh/workspace#505).
+   */
+  peerKeys: string[];
+  /**
+   * How each of those devices is reached, by the same key: `local` over a
+   * private address, `internet` over a public one, `unknown` where the
+   * runtime does not say. Empty when the runtime does not track routes.
+   */
+  peerRoutes: Record<string, PeerRoute>;
+  /** Which relay each relayed device is reached through, by the same key: the relay's URL. */
+  peerRelays: Record<string, string>;
+  /**
+   * The workspace's rule on relays, set by its admin: `allowed` (those each
+   * device allows), `listed` (only `relayList`), or `direct-only` (none).
+   */
+  relays: 'allowed' | 'listed' | 'direct-only';
+  /** The only relays allowed, when `relays` is `listed`. */
+  relayList?: RelayDescription[];
   announce: AnnounceState;
+  /** False when this device has no network at all. Absent when it has one, or can't tell. */
+  online?: false;
+  /**
+   * Blocks this device has written since it opened the workspace, text and
+   * files alike, that no connected peer is known to have. Absent where the
+   * runtime can't tell.
+   */
+  unshared?: number;
   /** Whether this device can append to the workspace. */
   writable: boolean;
+  /**
+   * What this device may do, once its admission has reached it. A viewer is
+   * read-only for good, until an admin makes it an editor; an editor that is
+   * not yet `writable` is waiting for its join to be applied.
+   */
+  role?: Role;
+  /**
+   * When THIS device's access was revoked, epoch ms, once it has read the
+   * revocation. Absent otherwise — including for a device revoked while it
+   * was offline, which never reaches anyone to read it from: members refuse
+   * it. So absence does not mean "not revoked"; presence means it certainly
+   * was, and anything shown should say so rather than "looking for peers".
+   */
+  accessRevokedAt?: number;
+}
+
+/**
+ * The gate, shared by every way a workspace comes into being.
+ *
+ * One function rather than the four near-identical closures this replaces.
+ * The four never differed in substance, and every argument the gate takes was
+ * one that four copies could disagree about — which is not hypothetical:
+ * `askToJoin` shipped missing its `scope` and joined nothing (#536), and
+ * `isRevoked` stayed optional long enough to be forgettable (#548). Both are
+ * the same shape, and both stop being expressible once there is one call.
+ */
+function membershipGate(args: {
+  rootDid: Did;
+  resource: string;
+  revoked: RevokedMembers;
+}): (remotePublicKey: Uint8Array, remoteProof: Uint8Array) => Promise<boolean> {
+  return async (remotePublicKey, remoteProof) => {
+    // Read any revocation that has become readable since the last connection,
+    // before deciding this one. A scan stops at the log's contiguous prefix,
+    // so a gap can hide a revocation, and nothing signals a gap filling —
+    // asking here is what makes it eventually seen rather than possibly never
+    // (#545). Costs an integer comparison when there is nothing new.
+    await args.revoked.catchUp().catch((error: unknown) => {
+      // A read that fails leaves the gate deciding on what it already knows,
+      // which is the same position it was in a moment ago. Refusing everyone
+      // because a log block could not be read would turn one bad block into
+      // an outage.
+      // eslint-disable-next-line no-console
+      console.warn(`[workspace] could not read revocations: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    return verifyMembership({
+      proof: { ucan: remoteProof },
+      remotePublicKey,
+      rootDid: args.rootDid,
+      resource: args.resource,
+      isRevoked: (did) => args.revoked.has(did),
+    }).then((verdict) => {
+      // Said on stderr: a peer that never connects looks like no peer at all,
+      // and the reason is the one thing worth knowing.
+      // eslint-disable-next-line no-console
+      if (!verdict.ok) console.warn(`[workspace] refused a connection: ${verdict.reason}`);
+      return verdict.ok;
+    });
+  };
 }
 
 const CAP: (resource: string) => CapabilityDescriptor = (resource) => ({
@@ -152,9 +549,225 @@ const CAP: (resource: string) => CapabilityDescriptor = (resource) => ({
  */
 const FLUSH_DEBOUNCE_MS = 2_000;
 
+/**
+ * How often an open workspace publishes its grant records again. DHT nodes
+ * keep a record for up to 48 hours; publishing every 6 keeps a pending grant
+ * findable while the admin's device is online for a fraction of that.
+ */
+const GRANT_REFRESH_MS = 6 * 60 * 60 * 1000;
+
 /** Transport-form directory for one log (workspace-format.md § store/). */
 function transportDir(folder: string, key: string): string {
   return `${folder}/.workspace/store/v1/${key}`;
+}
+
+/**
+ * Update a single-writer workspace (format 2) to a multi-writer one, in place,
+ * on the device that holds its root key (multi-writer plan, after § 6).
+ *
+ * Every entry of the old data log goes into a new base, in order, so documents
+ * and their history are kept. Every device it was shared with is a member of
+ * the base, so it can write once it joins again. The manifest is signed again
+ * by the same root, with the same id, topic, creation time, key delivery log,
+ * blob log and envelopes: only `logs.data` and the format change. Local-only:
+ * everything it needs is on this device.
+ */
+async function migrateFromFormat2(opts: WorkspaceOpenOptions, bundle: Bundle): Promise<void> {
+  const manifest = bundle.manifest;
+  if (!manifest.logs) throw new Error('workspace manifest has no log keys — cannot open (created by an older writer?)');
+  if (opts.rootSeed === undefined) throw new Error('only the device holding the root key updates a workspace in place');
+  const selfDid = didFromSeed(opts.identitySeed);
+  const consumed = await consumeBundle(bundle, selfDid, keyPairFromSeed(opts.identitySeed).secretKey, { alsoFormat: 2 });
+  if (!consumed.mine) {
+    throw new Error(`no envelope addressed to ${selfDid} in this workspace — ask an admin to invite you`);
+  }
+  const root = await principalFromSeed(opts.rootSeed);
+  if (root.did() !== consumed.rootDid) {
+    throw new Error(`the root seed given does not belong to workspace ${consumed.workspaceId}`);
+  }
+  const k0 = consumed.mine.key;
+  const runtime = await opts.createRuntime({
+    storage: opts.storage,
+    identitySeed: opts.identitySeed,
+    scope: manifest.workspaceId,
+    swarm: false,
+  });
+  try {
+    await hydrateAll(runtime, opts.folder);
+    const old = encryptedLog(await runtime.openLog(manifest.logs.data), k0);
+    const readable = old.contiguousLength ?? old.length;
+    if (!runtime.createBase) throw new Error('this runtime has no multi-writer bases');
+    let baseKey = '';
+    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey) });
+    baseKey = base.key;
+    const data = baseDataLog(base);
+    for (let i = 0; i < readable; i++) await data.append(await old.get(i));
+    for (const envelope of bundle.envelopes) {
+      if (envelope.recipient !== selfDid) await admitMember(base, envelope.recipient);
+    }
+    await base.update();
+    // The new log goes into the folder before the manifest names it, so a
+    // copy taken at any moment opens.
+    if (runtime.flushLogToDir) await runtime.flushLogToDir(base.key, transportDir(opts.folder, base.key));
+    const next = await createBundle({
+      root,
+      rootSecretKey: keyPairFromSeed(opts.rootSeed).secretKey,
+      recipients: [],
+      createdAt: manifest.createdAt,
+      logs: {
+        data: base.key,
+        keyDelivery: manifest.logs.keyDelivery,
+        ...(manifest.logs.blobs ? { blobs: manifest.logs.blobs } : {}),
+      },
+    });
+    if (next.manifest.workspaceId !== manifest.workspaceId || next.manifest.topicId !== manifest.topicId) {
+      throw new Error('updating this workspace would change its id or topic — not updated');
+    }
+    next.envelopes.push(...bundle.envelopes);
+    await writeBundleFolder(next, opts.folder);
+  } finally {
+    await runtime.close();
+  }
+}
+
+/**
+ * Why `next` cannot be the update of the copy that holds `old`, in a sentence,
+ * or null when it can. A welcome is already checked against the root in the
+ * link; this is what makes it THIS workspace, moved forward and not back.
+ */
+export function refuseUpdate(old: Manifest, next: Manifest): string | null {
+  if (next.workspaceId !== old.workspaceId || next.topicId !== old.topicId) {
+    return 'it is for a different workspace';
+  }
+  if (next.formatVersion <= old.formatVersion) return 'it is not newer than this copy';
+  if (!next.logs || next.logs.keyDelivery !== old.logs?.keyDelivery) return 'it changes more than the data log';
+  return null;
+}
+
+/**
+ * Bring a member's copy of a format 2 workspace up to date, in place.
+ *
+ * The device that created the workspace has already updated it
+ * (`migrateFromFormat2`): same id, topic, root and envelopes, and every device
+ * it was shared with is a member of the new base. This device asks the
+ * workspace's topic for the manifest the root signed again, using the grant
+ * already in its folder as its proof, checks it with `refuseUpdate`, and
+ * writes it. The folder's documents and this device's identity are kept; the
+ * caller opens the folder as any other. Format 2 was single-writer, so this
+ * device has no writes of its own to carry. Separate from `join`, which still
+ * refuses a folder that holds a workspace.
+ */
+async function updateMemberCopy(opts: WorkspaceOpenOptions, bundle: Bundle): Promise<void> {
+  const old = bundle.manifest;
+  const selfDid = didFromSeed(opts.identitySeed);
+  const own = bundle.envelopes.find(e => e.recipient === selfDid);
+  if (!own) throw new Error(`no envelope addressed to ${selfDid} in this workspace — ask an admin to invite you`);
+  const rootDid = old.rootDid;
+  const resource = `workspace://v1/${old.workspaceId}`;
+  // Checks the grant is this device's and the root's, before it is shown to anyone.
+  await consumeEnvelope(own, selfDid, keyPairFromSeed(opts.identitySeed).secretKey, rootDid);
+
+  let welcomed: Welcome | null = null;
+  const runtime = await opts.createRuntime({
+    storage: opts.storage,
+    identitySeed: opts.identitySeed,
+    scope: old.workspaceId,
+    ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
+    auth: {
+      localProof: own.ucan,
+      verify: membershipGate({ rootDid, resource, revoked: new RevokedMembers() }),
+      welcome: () => null,
+      onWelcome: (_from, bytes) => {
+        if (welcomed !== null) return;
+        try {
+          const welcome = decodeWelcome(bytes, rootDid);
+          if (refuseUpdate(old, welcome.manifest) === null) welcomed = welcome;
+        } catch {
+          /* not a welcome for this copy: wait for one that is */
+        }
+      },
+    },
+  });
+  try {
+    const deadline = Date.now() + (opts.updateTimeoutMs ?? 60_000);
+    await runtime.joinTopic(topicIdForRoot(rootDid));
+    let lookedAgainAt = Date.now();
+    while (welcomed === null) {
+      if (Date.now() > deadline) throw new Error(NO_MEMBER_ONLINE);
+      if (Date.now() - lookedAgainAt > DISCOVERY_REFRESH_MS) {
+        lookedAgainAt = Date.now();
+        void runtime.refreshDiscovery?.();
+      }
+      await sleep(200);
+    }
+    const { manifest, attestation } = welcomed as Welcome;
+    await writeBundleFolder({ manifest, attestation, envelopes: bundle.envelopes }, opts.folder);
+  } finally {
+    await runtime.close();
+  }
+}
+
+/**
+ * Hydrate every log the folder's transport form holds. Best-effort per log, by
+ * design: a folder with no store, or a torn tail, hydrates what it can and
+ * replication heals the rest.
+ */
+async function hydrateAll(runtime: P2PRuntime, folder: string): Promise<void> {
+  if (!runtime.hydrateLogFromDir) return;
+  let keys: string[];
+  try {
+    keys = await readdir(`${folder}/.workspace/store/v1`);
+  } catch {
+    return;
+  }
+  for (const key of keys) {
+    if (!/^[0-9a-f]{64}$/.test(key)) continue;
+    try {
+      await runtime.hydrateLogFromDir(key, transportDir(folder, key));
+    } catch {
+      /* hydration is best-effort by design */
+    }
+  }
+}
+
+/**
+ * Open a workspace's logs from its manifest: the base (format 3's `data`), the
+ * key delivery log, and the blob log this device writes to. That is the
+ * manifest's when this device can write it (the creator's store), and this
+ * device's own otherwise, named by the base so it is the same one each time.
+ */
+async function openWorkspaceLogs(
+  runtime: P2PRuntime,
+  manifest: Manifest,
+  k0: Uint8Array,
+  _isAdmin: boolean,
+  identitySeed: Uint8Array,
+): Promise<{
+  base: MultiLog;
+  identitySecretKey: Uint8Array;
+  keyDeliveryLog: Log;
+  blobLog: Log | null;
+  manifestBlobKey: LogKey | null;
+}> {
+  const logs = manifest.logs!;
+  if (!runtime.openBase) throw new Error('this runtime has no multi-writer bases');
+  const base = await runtime.openBase(logs.data, { encryptionKey: k0, apply: workspaceApply(() => logs.data) });
+  // Apply what this device already holds (from its store, or hydrated from the
+  // folder) before anything reads the view.
+  await base.update();
+  const keyDeliveryLog = await runtime.openLog(logs.keyDelivery);
+  let blobLog: Log | null = null;
+  if (logs.blobs) {
+    const manifestBlobs = await runtime.openLog(logs.blobs);
+    blobLog = manifestBlobs.writable ? manifestBlobs : await runtime.createLog(`blobs/${logs.data}`);
+  }
+  return {
+    base,
+    identitySecretKey: keyPairFromSeed(identitySeed).secretKey,
+    keyDeliveryLog,
+    blobLog: blobLog === null ? null : encryptedLog(blobLog, k0),
+    manifestBlobKey: logs.blobs ?? null,
+  };
 }
 
 /**
@@ -201,7 +814,7 @@ function announceInBackground(runtime: P2PRuntime, topic: string): Promise<void>
 }
 
 export class Workspace {
-  /** Stable workspace identifier — the root public key, hex. */
+  /** Stable workspace identifier — the root DID's multibase key. */
   readonly id: string;
   /** This peer's DID. */
   readonly did: Did;
@@ -213,15 +826,36 @@ export class Workspace {
   private readonly k0: Uint8Array;
   private readonly resource: string;
   private readonly folder: string;
-  private readonly dataLog: Log; // K0_org-encrypted view
+  private readonly dataLog: Log; // the base's data view (multi-writer plan)
+  /** Every writer's blocks in one order: documents, and who may write. */
+  private readonly base: MultiLog;
+  /** This device's identity key, to sign the block that asks to write. */
+  private readonly identitySecretKey: Uint8Array;
+  /** Blob logs other writers write to, opened when an image of theirs is read. */
+  private readonly otherBlobLogs = new Map<LogKey, Log>();
+  /** The manifest's blob log: the admin's, which a reference without a log means. */
+  private readonly manifestBlobKey: LogKey | null;
+  /** Whether this session has asked to write, so it asks once. */
+  private askedToWrite = false;
+  /** This device's role, from the base's records; undefined until its admission reaches it. */
+  private ownRole: Role | undefined;
+  private offWritable: (() => void) | null = null;
   private readonly keyDeliveryLog: Log;
-  /** Binary content, K0_org-encrypted. Null on a pre-blob workspace. */
+  /** Where this device writes binary content, K0_org-encrypted. */
   private readonly blobLog: Log | null;
   /** Per-session content-hash cache, so one image written twice costs one copy. */
   private readonly blobsSeen = new Map<string, BlobRef>();
+  private readonly fileHashes = new Map<string, { size: number; mtimeMs: number; id: string }>();
+  /** What the file pass remembers between runs. See ./files.ts. */
+  private readonly fileMemory: FileMemory;
   // Root principal + secret are present only for the admin (creator); a
   // plain member opens without them and therefore cannot invite.
   private readonly root: Principal | null;
+  /** The root keypair, for signing the grant index. Present with `root`. */
+  private readonly rootKeyPair: RecordKeyPair | null;
+  private grantRefresh: ReturnType<typeof setInterval> | null = null;
+  /** The sequence number of the last grant index published. */
+  private grantSeq = 0;
   private readonly listeners = new Set<ChangeListener>();
   /** Pending debounced flush, if a write has scheduled one. */
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -238,8 +872,30 @@ export class Workspace {
   private offChange: (() => void) | null = null;
   private stopWatching: (() => void) | null = null;
   private offPeers: (() => void) | null = null;
+  private offNetwork: (() => void) | null = null;
   private announceState: AnnounceState;
   private readonly statusListeners = new Set<(status: WorkspaceStatus) => void>();
+  /**
+   * Access requests, for an admin handle only (`docs/permissions/join-by-link.md` §
+   * Requesting access). Null for a member: only admins answer requests, for
+   * now — delegating to members or a Lighthouse is a later decision.
+   *
+   * A plain object rather than private fields, because the runtime's `auth`
+   * closures are built before `this` exists (see `create`/`open`) and need
+   * something to close over; the constructor is handed the same object those
+   * closures already read.
+   */
+  private readonly requestHolder: { on: boolean; inbox: RequestInbox | null } | null;
+  /** Who the root has said is no longer a member; the same object the gate reads. */
+  private readonly revoked: RevokedMembers;
+  /** The invites this device has minted; the same object the gate's door reads. */
+  private readonly invites: InviteStore;
+  /** How each member this device admitted got in; the same object `sealAndPersist` writes. */
+  private readonly members: MemberStore;
+  /** Whether this device is currently announcing itself on the request topic. */
+  private onRequestTopic = false;
+  private readonly requestListeners = new Set<(request: PendingRequest) => void>();
+  private readonly requestEndedListeners = new Set<(id: string, reason: RequestEnded) => void>();
 
   private constructor(args: {
     runtime: P2PRuntime;
@@ -249,11 +905,20 @@ export class Workspace {
     k0: Uint8Array;
     resource: string;
     folder: string;
-    dataLog: Log;
+    /** This device's own storage, for what must outlive a session and never travel with the folder. */
+    storage?: string | undefined;
+    base: MultiLog;
+    identitySecretKey: Uint8Array;
     keyDeliveryLog: Log;
     blobLog: Log | null;
+    manifestBlobKey: LogKey | null;
     root: Principal | null;
+    rootKeyPair: RecordKeyPair | null;
     announced: Promise<void>;
+    requestHolder?: { on: boolean; inbox: RequestInbox | null } | null;
+    revoked: RevokedMembers;
+    invites: InviteStore;
+    members: MemberStore;
   }) {
     this.runtime = args.runtime;
     this.id = args.id;
@@ -262,16 +927,69 @@ export class Workspace {
     this.k0 = args.k0;
     this.resource = args.resource;
     this.folder = args.folder;
-    this.dataLog = args.dataLog;
+    this.fileMemory = newFileMemory(args.storage === undefined ? null : `${args.storage}/files/${args.id}.json`);
+    this.base = args.base;
+    this.dataLog = baseDataLog(args.base);
+    this.identitySecretKey = args.identitySecretKey;
     this.keyDeliveryLog = args.keyDeliveryLog;
     this.blobLog = args.blobLog;
+    this.manifestBlobKey = args.manifestBlobKey;
     this.root = args.root;
+    this.rootKeyPair = args.rootKeyPair;
     this.announced = args.announced;
+    this.revoked = args.revoked;
+    // Hearing this device's own revocation changes what it should say about
+    // itself; anyone else's changes nothing in `status()`, and costs one call.
+    this.revoked.onChange(() => this.emitStatus());
+    this.invites = args.invites;
+    this.members = args.members;
+    this.requestHolder = args.requestHolder ?? null;
+    if (this.requestHolder !== null) {
+      this.requestHolder.inbox = new RequestInbox(
+        {
+          rootDid: this.rootDid,
+          did: this.did,
+          randomNonce: () => {
+            const nonce = b4a.alloc(32);
+            sodium.randombytes_buf(nonce);
+            return nonce;
+          },
+          claimInvite: (secret) => {
+            const inviteId = inviteIdFor(secret);
+            return { verdict: this.invites.claim(inviteId), inviteId };
+          },
+        grantFor: async (recipientDid, admission) => {
+            const envelope = await this.sealAndPersist(recipientDid, admission);
+            return { ucan: envelope.ucan, wrappedKey: envelope.wrappedKey };
+          },
+        },
+        {
+          onRequest: (request) => {
+            for (const cb of this.requestListeners) cb(request);
+          },
+          onEnded: (id, reason) => {
+            for (const cb of this.requestEndedListeners) cb(id, reason);
+          },
+        },
+      );
+    }
 
-    // Fan the underlying log's append event out to registered listeners.
+    // Fan the base's updates out to registered listeners, and ask to write
+    // once this device's admission has reached it.
     this.offChange = this.dataLog.on('append', () => {
       for (const cb of this.listeners) cb();
+      this.askToWriteInBackground();
+      this.noteReadmissions();
     });
+    // Becoming a writer changes what the apps offer (and what they reconcile).
+    this.offWritable = this.base.on('writable', () => {
+      // Made a viewer: if it is made an editor again, it asks again.
+      if (!this.base.writable) this.askedToWrite = false;
+      this.emitStatus();
+      for (const cb of this.listeners) cb();
+    });
+    this.askToWriteInBackground();
+    this.noteReadmissions();
 
     // Each workspace has its own runtime today, so the runtime's peers are
     // this workspace's peers.
@@ -283,6 +1001,92 @@ export class Workspace {
       );
     }
     this.offPeers = this.runtime.onPeersChanged?.(() => this.emitStatus()) ?? null;
+    this.offNetwork = this.runtime.onNetworkChanged?.(() => this.emitStatus()) ?? null;
+
+    if (this.publishesGrants()) {
+      this.publishGrantsInBackground();
+      this.grantRefresh = setInterval(() => this.publishGrantsInBackground(), GRANT_REFRESH_MS);
+      // A timer must not keep a process alive that is otherwise done.
+      (this.grantRefresh as { unref?: () => void }).unref?.();
+    }
+  }
+
+  /**
+   * Tell the revocation list who the admin has let back in since revoking
+   * them, from the base's records: the gate, this device's status and the
+   * member lists all ask it.
+   */
+  private noteReadmissions(): void {
+    if (this.closed) return;
+    systemRecords(this.base)
+      .then((records) => {
+        this.revoked.readmit(readmitted(records));
+        const state = membership(records);
+        this.noteRelayPeers(state);
+        const only = state.relaysOnly;
+        if (state.relaysAllowed !== this.relaysAllowed || JSON.stringify(only) !== JSON.stringify(this.relaysOnly)) {
+          this.relaysAllowed = state.relaysAllowed;
+          this.relaysOnly = only;
+          this.runtime.setRelayUrls?.(only ? only.map((r) => r.url) : null);
+          this.runtime.setRelayAllowed?.(state.relaysAllowed);
+          this.emitStatus();
+        }
+        const role = state.members.has(this.did) && !state.removed.has(this.did) ? roleOf(state, this.did) : undefined;
+        if (role !== this.ownRole) {
+          this.ownRole = role;
+          this.emitStatus();
+        }
+      })
+      .catch(() => {
+        /* read again on the next update */
+      });
+  }
+
+  /**
+   * Tell the runtime which devices to look for through a relay: every member
+   * and writer the base knows, except removed ones and this device.
+   */
+  private noteRelayPeers(state: Membership): void {
+    if (!this.runtime.setRelayPeers) return;
+    const dids = new Set<Did>([...state.members, ...state.writers.keys()]);
+    // The devices the index named while this one joined, until the base lists them itself.
+    for (const key of answeringOf.get(this.runtime) ?? []) dids.add(didFromPublicKey(key));
+    for (const did of state.removed) dids.delete(did);
+    dids.delete(this.did);
+    const keys: Uint8Array[] = [];
+    for (const did of dids) {
+      try {
+        keys.push(publicKeyFromDid(did));
+      } catch {
+        /* not a device key */
+      }
+    }
+    this.runtime.setRelayPeers(keys);
+  }
+
+  /**
+   * Ask to write, once this session, when this device is a member that isn't
+   * a writer yet and its admission has reached it (multi-writer plan § 6).
+   */
+  private askingToWrite = false;
+  /** The admin's last word on relays for this workspace, as this device has read it. */
+  private relaysAllowed = true;
+  /** The only relays the admin allows for this workspace, when it named some. */
+  private relaysOnly: RelayDescription[] | null = null;
+  private askToWriteInBackground(): void {
+    if (this.closed || this.askedToWrite || this.askingToWrite || this.base.writable) return;
+    this.askingToWrite = true;
+    askToWrite(this.base, this.did, this.identitySecretKey, this.blobLog?.key)
+      .then((asked) => {
+        if (asked) this.askedToWrite = true;
+      })
+      .catch((e: unknown) => {
+        // eslint-disable-next-line no-console
+        console.warn(`[workspace] could not ask to write: ${e instanceof Error ? e.message : String(e)}`);
+      })
+      .finally(() => {
+        this.askingToWrite = false;
+      });
   }
 
   private setAnnounce(state: AnnounceState): void {
@@ -298,11 +1102,27 @@ export class Workspace {
 
   /** Peers, announce and writability, as they are now. */
   status(): WorkspaceStatus {
+    const revoked = this.revoked.of(this.did);
     return {
       peers: this.runtime.peerCount?.() ?? 0,
+      peerKeys: this.runtime.peerKeys?.() ?? [],
+      peerRoutes: this.runtime.peerRoutes?.() ?? {},
+      peerRelays: this.runtime.peerRelays?.() ?? {},
+      relays: !this.relaysAllowed ? 'direct-only' : this.relaysOnly ? 'listed' : 'allowed',
+      ...(this.relaysOnly ? { relayList: this.relaysOnly } : {}),
       announce: this.announceState,
+      ...(this.runtime.hasNetwork?.() === false ? { online: false as const } : {}),
+      ...this.unsharedBlocks(),
       writable: this.writable,
+      ...(this.ownRole === undefined ? {} : { role: this.ownRole }),
+      ...(revoked === undefined ? {} : { accessRevokedAt: revoked.at * 1000 }),
     };
+  }
+
+  private unsharedBlocks(): { unshared?: number } {
+    const own = this.base.unshared;
+    if (own === undefined) return {};
+    return { unshared: own + (this.blobLog?.writable ? (this.blobLog.unshared ?? 0) : 0) };
   }
 
   /** Hear when `status()` changes. Returns an unsubscribe. */
@@ -337,7 +1157,8 @@ export class Workspace {
     const identitySeed = opts.identitySeed ?? rootSeed;
     const selfDid = didFromSeed(identitySeed);
     const root = await principalFromSeed(rootSeed);
-    const rootSecretKey = keyPairFromSeed(rootSeed).secretKey; // 64-byte sodium form
+    const rootKeyPair = keyPairFromSeed(rootSeed);
+    const rootSecretKey = rootKeyPair.secretKey; // 64-byte sodium form
     const rootDid = root.did();
     const workspaceId = workspaceIdForRoot(rootDid);
     const resource = `workspace://v1/${workspaceId}`;
@@ -368,6 +1189,33 @@ export class Workspace {
       root,
     );
     const localProof = selfEnvelope.ucan;
+    // What an admitted peer is sent: set once the manifest exists, below.
+    let welcome: Uint8Array | null = null;
+    // Access requests: off until `setRequestsEnabled(true)`. The closure the
+    // gate reads and the object the constructor hands to `RequestInbox` are
+    // the SAME object, so toggling it here is visible there with no wiring.
+    const invitesPath = adminStatePathFor(opts.storage, 'invites', workspaceId);
+    const invites = new InviteStore(await loadAdminState<InviteRecord>(invitesPath), () => {
+      void saveAdminState(invitesPath, invites).catch((error: unknown) => {
+        // eslint-disable-next-line no-console
+        console.warn(`[workspace] could not write the invite store: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    });
+    const membersPath = adminStatePathFor(opts.storage, 'members', workspaceId);
+    const members = new MemberStore(await loadAdminState<MemberRecord>(membersPath), () => {
+      void saveAdminState(membersPath, members).catch((error: unknown) => {
+        // eslint-disable-next-line no-console
+        console.warn(`[workspace] could not write the member record: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    });
+
+    const requestHolder: { on: boolean; inbox: RequestInbox | null } = { on: false, inbox: null };
+
+    // Who the root has said is no longer a member. The gate closure below
+    // reads this object, and the workspace fills it from the key delivery log
+    // — the same shape `requestHolder` uses, and for the same reason: the
+    // runtime must exist before the workspace that knows the answer does.
+    const revoked = new RevokedMembers();
 
     const runtime = await opts.createRuntime({
       // No folder-based default: RocksDB must never live inside the
@@ -377,19 +1225,25 @@ export class Workspace {
       // The device's identity on the swarm — the root keypair is the
       // workspace's identity and is not a peer.
       identitySeed,
+      // Names this workspace's membership exchange on a connection the device
+      // may be sharing with other workspaces (#525).
+      scope: workspaceId,
       ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
+      ...(opts.relays?.length ? { relay: { urls: opts.relays, ...(opts.relaySocket ? { socket: opts.relaySocket } : {}) } } : {}),
       auth: {
         localProof,
-        verify: (remotePublicKey, remoteProof) =>
-          verifyMembership({ proof: { ucan: remoteProof }, remotePublicKey, rootDid, resource }).then(
-            (v) => {
-              // Said on stderr: a peer that never connects looks like no peer
-              // at all, and the reason is the one thing worth knowing.
-              // eslint-disable-next-line no-console
-              if (!v.ok) console.warn(`[workspace] refused a connection: ${v.reason}`);
-              return v.ok;
-            },
-          ),
+        verify: membershipGate({ rootDid, resource, revoked }),
+        // The manifest and attestation, for a peer that joined from a link.
+        welcome: () => welcome,
+        requests: {
+          // Two doors, one channel. An invite is answered whenever one is
+          // live, whether or not this workspace is taking requests to join:
+          // handing someone a link is not the same act as inviting strangers
+          // to ask, and a person who did the first should not have to do the
+          // second.
+          accepts: () => requestHolder.on || invites.hasAnswerable(),
+          onChannel: (channel: RequestChannel) => requestHolder.inbox?.receive(channel),
+        },
       },
     });
 
@@ -397,9 +1251,18 @@ export class Workspace {
     // separate log for binary content. Blobs are kept out of the data log
     // because `entries()` reads that log in full on every change — see
     // ./blobs.ts.
-    const rawDataLog = await runtime.createLog();
+    // The base: this device is its first writer and only indexer, and its key
+    // is the base's key (multi-writer plan § 6, finding 2).
+    if (!runtime.createBase) throw new Error('this runtime has no multi-writer bases');
+    let baseKey = '';
+    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey) });
+    baseKey = base.key;
     const keyDeliveryLog = await runtime.createLog();
     const rawBlobLog = await runtime.createLog();
+    // Read who has been revoked before this workspace can answer for itself.
+    // Awaited rather than left running: an admin's own device should know who
+    // it removed before it will say whether a peer is a member.
+    await revoked.follow(keyDeliveryLog, rootDid);
 
     // Persist the bundle (manifest + attestation + log keys) to the folder.
     const bundle = await createBundle({
@@ -407,7 +1270,8 @@ export class Workspace {
       rootSecretKey,
       recipients: [],
       logs: {
-        data: rawDataLog.key,
+        // Format 3: the base's key, not a single writer's log.
+        data: base.key,
         keyDelivery: keyDeliveryLog.key,
         blobs: rawBlobLog.key,
       },
@@ -416,6 +1280,7 @@ export class Workspace {
     // workspace, and is recorded the same way every other member is.
     bundle.envelopes.push(selfEnvelope);
     await writeBundleFolder(bundle, opts.folder);
+    welcome = encodeWelcome({ manifest: bundle.manifest, attestation: bundle.attestation });
 
     const announced = announceInBackground(runtime, bundle.manifest.topicId);
 
@@ -428,14 +1293,23 @@ export class Workspace {
       k0,
       resource,
       folder: opts.folder,
-      dataLog: encryptedLog(rawDataLog, k0),
+      storage: opts.storage,
+      base,
+      identitySecretKey: keyPairFromSeed(identitySeed).secretKey,
       keyDeliveryLog,
       blobLog: encryptedLog(rawBlobLog, k0),
+      manifestBlobKey: rawBlobLog.key,
       root,
+      rootKeyPair,
+      requestHolder,
+      revoked,
+      invites,
+      members,
     });
     // Materialise the (empty) transport dirs now: a created folder has the
     // full on-disk shape from its first second, not only after a first flush.
     await ws.flushStore();
+    await ws.resumeAnsweringInvites();
     return ws;
   }
 
@@ -444,7 +1318,14 @@ export class Workspace {
   // -------------------------------------------------------------------------
 
   static async open(opts: WorkspaceOpenOptions): Promise<Workspace> {
-    const bundle = await readBundleFolder(opts.folder);
+    let bundle = await readBundleFolder(opts.folder);
+    // A single-writer workspace (format 2) is updated in place on the device
+    // that holds its root key, then opened as any other.
+    if (bundle.manifest.formatVersion === 2) {
+      if (opts.rootSeed === undefined) await updateMemberCopy(opts, bundle);
+      else await migrateFromFormat2(opts, bundle);
+      bundle = await readBundleFolder(opts.folder);
+    }
     const manifest: Manifest = bundle.manifest;
     if (!manifest.logs) {
       throw new Error('workspace manifest has no log keys — cannot open (created by an older writer?)');
@@ -476,10 +1357,39 @@ export class Workspace {
       }
       root = candidate;
     }
+    const rootKeyPair = root === null ? null : keyPairFromSeed(opts.rootSeed!);
 
     // Our membership proof is the UCAN from our envelope.
     const myEnvelope = bundle.envelopes.find((e) => e.recipient === selfDid)!;
     const localProof = myEnvelope.ucan;
+    // What an admitted peer is sent: this folder's manifest and attestation,
+    // which consumeBundle has just verified.
+    const welcome = encodeWelcome({ manifest, attestation: bundle.attestation });
+    // Access requests: only ever switched on for an admin — `setRequestsEnabled`
+    // checks `this.requestHolder`, which is null below for a member — but the
+    // holder is built unconditionally so the shape matches `create()`.
+    const invitesPath = adminStatePathFor(opts.storage, 'invites', workspaceId);
+    const invites = new InviteStore(await loadAdminState<InviteRecord>(invitesPath), () => {
+      void saveAdminState(invitesPath, invites).catch((error: unknown) => {
+        // eslint-disable-next-line no-console
+        console.warn(`[workspace] could not write the invite store: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    });
+    const membersPath = adminStatePathFor(opts.storage, 'members', workspaceId);
+    const members = new MemberStore(await loadAdminState<MemberRecord>(membersPath), () => {
+      void saveAdminState(membersPath, members).catch((error: unknown) => {
+        // eslint-disable-next-line no-console
+        console.warn(`[workspace] could not write the member record: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    });
+
+    const requestHolder: { on: boolean; inbox: RequestInbox | null } = { on: false, inbox: null };
+
+    // Who the root has said is no longer a member. The gate closure below
+    // reads this object, and the workspace fills it from the key delivery log
+    // — the same shape `requestHolder` uses, and for the same reason: the
+    // runtime must exist before the workspace that knows the answer does.
+    const revoked = new RevokedMembers();
 
     const runtime = await opts.createRuntime({
       // No folder-based default: RocksDB must never live inside the
@@ -487,19 +1397,24 @@ export class Workspace {
       // own default, a private temp directory.
       storage: opts.storage,
       identitySeed: opts.identitySeed,
+      scope: manifest.workspaceId,
       ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
+      ...(opts.relays?.length ? { relay: { urls: opts.relays, ...(opts.relaySocket ? { socket: opts.relaySocket } : {}) } } : {}),
       auth: {
         localProof,
-        verify: (remotePublicKey, remoteProof) =>
-          verifyMembership({ proof: { ucan: remoteProof }, remotePublicKey, rootDid, resource }).then(
-            (v) => {
-              // Said on stderr: a peer that never connects looks like no peer
-              // at all, and the reason is the one thing worth knowing.
-              // eslint-disable-next-line no-console
-              if (!v.ok) console.warn(`[workspace] refused a connection: ${v.reason}`);
-              return v.ok;
-            },
-          ),
+        verify: membershipGate({ rootDid, resource, revoked }),
+        // The manifest and attestation, for a peer that joined from a link.
+        welcome: () => welcome,
+        ...(root === null
+          ? {}
+          : {
+              requests: {
+                // Two doors, one channel: an invite is answered whenever one
+                // is live, whether or not requests to join are on.
+                accepts: () => requestHolder.on || invites.hasAnswerable(),
+                onChannel: (channel: RequestChannel) => requestHolder.inbox?.receive(channel),
+              },
+            }),
       },
     });
 
@@ -508,30 +1423,19 @@ export class Workspace {
     // never met the writer (invariant 5). Tolerant per log: a folder with no
     // store, or a torn tail, hydrates what it can; replication heals the
     // rest.
-    if (runtime.hydrateLogFromDir) {
-      const keys = [manifest.logs.data, manifest.logs.keyDelivery, manifest.logs.blobs];
-      for (const key of keys) {
-        if (!key) continue;
-        try {
-          await runtime.hydrateLogFromDir(key, transportDir(opts.folder, key));
-        } catch {
-          /* hydration is best-effort by design */
-        }
-      }
-    }
+    // Every log the folder carries: the base's writers' input cores (which
+    // rebuild its view, multi-writer plan § 6 finding 5), the key delivery
+    // log and the blob logs.
+    await hydrateAll(runtime, opts.folder);
 
-    const rawDataLog = await runtime.openLog(manifest.logs.data);
-    const keyDeliveryLog = await runtime.openLog(manifest.logs.keyDelivery);
-    // Absent on a workspace created before blob support. Opening still works;
-    // only writing a blob fails, and it says why.
-    const rawBlobLog = manifest.logs.blobs
-      ? await runtime.openLog(manifest.logs.blobs)
-      : null;
+    const opened = await openWorkspaceLogs(runtime, manifest, k0, root !== null, opts.identitySeed);
+    const keyDeliveryLog = opened.keyDeliveryLog;
+    await revoked.follow(keyDeliveryLog, rootDid);
 
     // The topic the manifest names, which consumeBundle checked the root signed.
     const announced = announceInBackground(runtime, manifest.topicId);
 
-    return new Workspace({
+    const ws = new Workspace({
       runtime,
       announced,
       id: workspaceId,
@@ -540,11 +1444,451 @@ export class Workspace {
       k0,
       resource,
       folder: opts.folder,
-      dataLog: encryptedLog(rawDataLog, k0),
-      keyDeliveryLog,
-      blobLog: rawBlobLog === null ? null : encryptedLog(rawBlobLog, k0),
+      storage: opts.storage,
+      ...opened,
       root,
+      rootKeyPair,
+      requestHolder: root === null ? null : requestHolder,
+      revoked,
+      invites,
+      members,
     });
+    // Not awaited: joining the request topic waits for the DHT announce
+    // (40 s on cellular, as above), and opening a workspace is local.
+    ws.resumeAnsweringInvitesInBackground();
+    return ws;
+  }
+
+  // -------------------------------------------------------------------------
+  // Join
+  // -------------------------------------------------------------------------
+
+  /**
+   * Join a workspace from its link alone (docs/permissions/join-by-link.md, Decide 2).
+   *
+   * 1. Find this device's grant on the DHT: the index under the link's root
+   *    key, then the grant it lists for this device.
+   * 2. Open the grant, which checks its UCAN against that root and unwraps the
+   *    workspace key.
+   * 3. Join the workspace's topic and present the grant's UCAN at members'
+   *    gates. The member that admits this device sends the manifest and
+   *    attestation, checked against the root before a field is trusted.
+   * 4. Write `.workspace/` into `folder` and open the workspace as a member.
+   *
+   * Throws NO_ACCESS when the workspace lists no grant for this device,
+   * NOT_FOUND when nothing for it is on the network, and NO_MEMBER_ONLINE
+   * when no member lets this device in before the timeout.
+   */
+  static async join(opts: WorkspaceJoinOptions): Promise<Workspace> {
+    const rootDid = rootDidFromLink(opts.link);
+    const workspaceId = workspaceIdForRoot(rootDid);
+    const resource = `workspace://v1/${workspaceId}`;
+    const selfDid = didFromSeed(opts.identitySeed);
+    const selfSecretKey = keyPairFromSeed(opts.identitySeed).secretKey;
+    const deadline = Date.now() + (opts.timeoutMs ?? 60_000);
+    const { signal } = opts;
+    const progress = (stage: JoinStage) => opts.onProgress?.(stage);
+    throwIfCancelled(signal);
+
+    if (await isDirectory(`${opts.folder}/.workspace`)) {
+      throw new Error(`${opts.folder} already holds a workspace`);
+    }
+
+    // The proof is this device's grant, found below, before the topic is
+    // joined: no connection exists to be shown the empty one. A runtime reads
+    // `localProof` when a connection opens.
+    let proof: Uint8Array = new Uint8Array(0);
+    let welcomed: Welcome | null = null;
+    let welcome: Uint8Array | null = null;
+    // Who the root has said is no longer a member. The gate closure below
+    // reads this object, and the workspace fills it from the key delivery log
+    // — the same shape `requestHolder` uses, and for the same reason: the
+    // runtime must exist before the workspace that knows the answer does.
+    const revoked = new RevokedMembers();
+    // A device that joins is a member, not an admin: it holds no root key, so
+    // it can never mint an invite and has none to answer. Opening the same
+    // folder later WITH the root seed goes through `open`, which builds the
+    // persisted store — this one is empty because that is true, not as a stub.
+    const invites = new InviteStore();
+    const members = new MemberStore();
+
+    const runtime = await opts.createRuntime({
+      storage: opts.storage,
+      identitySeed: opts.identitySeed,
+      scope: workspaceId,
+      ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
+      ...(opts.relays?.length ? { relay: { urls: opts.relays, ...(opts.relaySocket ? { socket: opts.relaySocket } : {}) } } : {}),
+      auth: {
+        get localProof() {
+          return proof;
+        },
+        verify: membershipGate({ rootDid, resource, revoked }),
+        welcome: () => welcome,
+        onWelcome: (_from, bytes) => {
+          if (welcomed !== null) return;
+          try {
+            welcomed = decodeWelcome(bytes, rootDid);
+          } catch (e) {
+            // eslint-disable-next-line no-console
+            console.warn(`[workspace] refused a welcome: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        },
+      },
+    });
+
+    const stopAnswering = followAnswering(runtime, rootDid);
+    try {
+      progress('finding-grant');
+      const envelope = opts.grant
+        ? deserialiseEnvelope(opts.grant)
+        : await findOwnGrant(runtime, rootDid, selfDid, resource, deadline, signal);
+      const consumed = await consumeEnvelope(envelope, selfDid, selfSecretKey, rootDid);
+      proof = envelope.ucan;
+      // The runtime may already be connected to the members it is about to ask
+      // to be let in: until now it had nothing to present.
+      runtime.refreshAuth?.();
+
+      progress('connecting');
+      await cancellable(runtime.joinTopic(topicIdForRoot(rootDid)), signal);
+      const connectedAt = Date.now();
+      const memberDeadline =
+        opts.waitForMemberMs === null
+          ? Infinity
+          : opts.waitForMemberMs === undefined
+            ? deadline
+            : connectedAt + opts.waitForMemberMs;
+      let waiting = false;
+      let lookedAgainAt = Date.now();
+      while (welcomed === null) {
+        throwIfCancelled(signal);
+        if (Date.now() > memberDeadline) throw new Error(NO_MEMBER_ONLINE);
+        if (!waiting && Date.now() - connectedAt > WAITING_AFTER_MS) {
+          waiting = true;
+          progress('waiting-for-member');
+        }
+        // Look again rather than wait on one lookup. A lookup that finds
+        // nobody is not proof that nobody is there, and three joins in a row
+        // failed this way while the other device was serving throughout (#505).
+        if (Date.now() - lookedAgainAt > DISCOVERY_REFRESH_MS) {
+          lookedAgainAt = Date.now();
+          void runtime.refreshDiscovery?.();
+        }
+        await sleep(200, signal);
+      }
+      throwIfCancelled(signal);
+      progress('opening');
+      const { manifest, attestation } = welcomed as Welcome;
+      if (!manifest.logs) throw new Error('the workspace this device was welcomed into names no logs');
+      // From now on this device welcomes others as any member does.
+      welcome = encodeWelcome({ manifest, attestation });
+
+      await writeBundleFolder({ manifest, attestation, envelopes: [envelope] }, opts.folder);
+
+      const opened = await openWorkspaceLogs(runtime, manifest, consumed.key, false, opts.identitySeed);
+      await revoked.follow(opened.keyDeliveryLog, rootDid);
+
+      const ws = new Workspace({
+        runtime,
+        // Joined above, before the welcome could arrive.
+        announced: Promise.resolve(),
+        id: workspaceId,
+        did: selfDid,
+        rootDid,
+        k0: consumed.key,
+        resource,
+        folder: opts.folder,
+        storage: opts.storage,
+        ...opened,
+        root: null,
+        rootKeyPair: null,
+        revoked,
+        invites,
+        members,
+      });
+      stopAnswering();
+      return ws;
+    } catch (e) {
+      stopAnswering();
+      await runtime.close().catch(() => {});
+      throw e;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Ask to join
+  // -------------------------------------------------------------------------
+
+  /**
+   * Ask to join a workspace that has not shared its link with this device
+   * (docs/permissions/join-by-link.md § Requesting access).
+   *
+   * Where `join` presents a proof it already has, this device has none: it
+   * finds an admin on the workspace's REQUEST topic (a device with
+   * `setRequestsEnabled(true)`), exchanges the commit-then-reveal nonces that
+   * make the six-digit code safe, and waits to be accepted. Once accepted it
+   * has exactly what `join` starts with — an envelope — and finishes exactly
+   * as `join` does: present the proof, wait for the welcome, materialise.
+   */
+  static async askToJoin(opts: WorkspaceAskOptions): Promise<Workspace> {
+    const rootDid = rootDidFromLink(opts.link);
+    const workspaceId = workspaceIdForRoot(rootDid);
+    const resource = `workspace://v1/${workspaceId}`;
+    const selfDid = didFromSeed(opts.identitySeed);
+    const selfSecretKey = keyPairFromSeed(opts.identitySeed).secretKey;
+    const deadline = Date.now() + (opts.timeoutMs ?? REQUEST_EXPIRY_MS);
+    const { signal } = opts;
+    const stage = (s: AskStage) => opts.onStage?.(s);
+    throwIfCancelled(signal);
+
+    // A folder made by Export Folder… is this workspace's identity and nothing
+    // else — sent so whoever receives it can ask to join INTO it. Anything
+    // more, or another workspace's, is still refused.
+    if (
+      (await isDirectory(`${opts.folder}/.workspace`)) &&
+      !(await holdsOnlyIdentityOf(opts.folder, workspaceId)) &&
+      !(opts.again === true && (await holdsWorkspace(opts.folder, workspaceId)))
+    ) {
+      throw new Error(`${opts.folder} already holds a workspace`);
+    }
+
+    // Nothing to present until an admin accepts; found below, exactly as
+    // `join`'s own comment explains for its own `proof`.
+    let proof: Uint8Array = new Uint8Array(0);
+    let welcomed: Welcome | null = null;
+    let welcome: Uint8Array | null = null;
+    let grantEnvelope: Envelope | null = null;
+    // Read by the auth getter below on every new connection: true while this
+    // device is still looking for an admin, false once one has accepted, so a
+    // later connection (made to actually join) presents `proof` instead of
+    // opening a second request.
+    let askActive = true;
+    let askStarted = false;
+    /** Set when an invite was presented and not honoured. Ends the wait. */
+    let refusal: ClaimRefusal | null = null;
+    // An admin that never minted this invite answers `unknown`: any admin
+    // taking requests to join answers every claim, and only the one that
+    // made the invite knows it. So `unknown` is one admin's answer, not the
+    // workspace's; the claim keeps going to the others, and is said to be
+    // unknown only if no admin has granted it within UNKNOWN_INVITE_GRACE_MS
+    // of the first such answer, or by the deadline.
+    let heardUnknownAt: number | null = null;
+
+    // Who the root has said is no longer a member. The gate closure below
+    // reads this object, and the workspace fills it from the key delivery log
+    // — the same shape `requestHolder` uses, and for the same reason: the
+    // runtime must exist before the workspace that knows the answer does.
+    const revoked = new RevokedMembers();
+    // A device that joins is a member, not an admin: it holds no root key, so
+    // it can never mint an invite and has none to answer. Opening the same
+    // folder later WITH the root seed goes through `open`, which builds the
+    // persisted store — this one is empty because that is true, not as a stub.
+    const invites = new InviteStore();
+    const members = new MemberStore();
+
+    const runtime = await opts.createRuntime({
+      storage: opts.storage,
+      identitySeed: opts.identitySeed,
+      // Names this workspace's membership exchange on a connection the device
+      // may be sharing with other workspaces (#525) — the same reason `join`
+      // passes it. Without it this device opens the unnamed channel while the
+      // admin, created with a scope, opens the named one, and the two never
+      // complete a membership exchange over the connection they do make.
+      scope: workspaceId,
+      ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
+      ...(opts.relays?.length ? { relay: { urls: opts.relays, ...(opts.relaySocket ? { socket: opts.relaySocket } : {}) } } : {}),
+      auth: {
+        get localProof() {
+          return proof;
+        },
+        verify: membershipGate({ rootDid, resource, revoked }),
+        welcome: () => welcome,
+        onWelcome: (_from, bytes) => {
+          if (welcomed !== null) return;
+          try {
+            welcomed = decodeWelcome(bytes, rootDid);
+          } catch (e) {
+            // eslint-disable-next-line no-console
+            console.warn(`[workspace] refused a welcome: ${e instanceof Error ? e.message : String(e)}`);
+          }
+        },
+        // A getter, not a fixed object: once `askActive` goes false a new
+        // connection presents its proof instead, which is what makes joining
+        // the main topic after acceptance an ordinary join rather than a
+        // second request.
+        get requests() {
+          if (!askActive) return undefined;
+          return {
+            ask: true,
+            onChannel: (channel: RequestChannel) => {
+              if (opts.invite !== undefined) {
+                // A claim goes to every admin that opens a channel, at once:
+                // only the admin that made the invite can grant it, and the
+                // first to answer may be another, which knows nothing of it.
+                if (grantEnvelope !== null || refusal !== null) {
+                  channel.close();
+                  return;
+                }
+                // An invite answers itself, so there is no code and no wait
+                // for a person: a grant, or a refusal that says which no it
+                // is.
+                new Claim({
+                  channel,
+                  name: opts.name,
+                  secret: opts.invite,
+                  callbacks: {
+                    onGrant: (grant) => {
+                      if (grantEnvelope !== null) return;
+                      grantEnvelope = { recipient: selfDid, resource, ucan: grant.ucan, wrappedKey: grant.wrappedKey };
+                    },
+                    onRefused: (reason) => {
+                      if (reason === 'unknown') heardUnknownAt ??= Date.now();
+                      else refusal = reason;
+                    },
+                    onClosed: () => {},
+                  },
+                });
+                return;
+              }
+              // One admin's answer is all that matters. Any other channel
+              // that reaches us while the first is in flight, or has already
+              // won, is closed rather than started.
+              if (askStarted) {
+                channel.close();
+                return;
+              }
+              askStarted = true;
+              const nonce = b4a.alloc(32);
+              sodium.randombytes_buf(nonce);
+              new Ask({
+                channel,
+                name: opts.name,
+                nonce,
+                rootDid,
+                selfDid,
+                callbacks: {
+                  onStage: stage,
+                  onCode: (code) => opts.onCode?.(code),
+                  onGrant: (grant) => {
+                    grantEnvelope = { recipient: selfDid, resource, ucan: grant.ucan, wrappedKey: grant.wrappedKey };
+                  },
+                  // Declined, ignored, or just dropped — the wire does not
+                  // say which. Either way this admin is done with this
+                  // request; allow a fresh connection (the same admin
+                  // reconnecting, or a different one) to start a new one
+                  // rather than being permanently blocked by `askStarted`.
+                  onClosed: () => {
+                    askStarted = false;
+                  },
+                },
+              });
+            },
+          };
+        },
+      },
+    });
+
+    const stopAnswering = followAnswering(runtime, rootDid);
+    try {
+      stage('finding-admin');
+      const requestTopic = requestTopicForRoot(rootDid);
+      // Looked up without announcing: an asking device is not itself
+      // something to be found by another asker (docs/permissions/join-by-link.md §
+      // Requests and the gate).
+      await cancellable(runtime.joinTopic(requestTopic, { announce: false }), signal);
+
+      let lookedForAdminAt = Date.now();
+      const waitStarted = Date.now();
+      let saidWaiting = false;
+      while (grantEnvelope === null) {
+        throwIfCancelled(signal);
+        if (refusal !== null) throw new Error(INVITE_REFUSED[refusal]);
+        if (heardUnknownAt !== null && Date.now() > heardUnknownAt + UNKNOWN_INVITE_GRACE_MS) {
+          throw new Error(INVITE_REFUSED.unknown);
+        }
+        if (Date.now() > deadline) {
+          throw new Error(opts.invite === undefined ? NO_ADMIN_ONLINE : NO_ADMIN_FOR_INVITE);
+        }
+        // A claim that has not met an admin yet is WAITING, and should say so.
+        // An invite lasts a week, so the admin being offline is the ordinary
+        // case, and a screen still saying "presenting the invite" minutes
+        // later reads as stuck. Claims only: an ask hears `waiting-for-admin`
+        // from `Ask` once an admin's channel opens, where it means a person
+        // is looking at the request — a different thing, not to be conflated.
+        if (opts.invite !== undefined && !saidWaiting && Date.now() - waitStarted > WAITING_AFTER_MS) {
+          saidWaiting = true;
+          stage('waiting-for-admin');
+        }
+        // Look again rather than rest on the lookup that opened this wait.
+        // Nobody being there when the wait STARTED is the ordinary case, not
+        // the failing one: an invite lasts a week, so the admin is usually
+        // offline when someone opens the link and comes back later. Without
+        // this, a device that arrives a minute after the lookup is never
+        // noticed and the wait times out beside it — the same mistake `join`
+        // made against the main topic (#505), one topic over.
+        if (Date.now() - lookedForAdminAt > DISCOVERY_REFRESH_MS) {
+          lookedForAdminAt = Date.now();
+          void runtime.refreshDiscovery?.();
+        }
+        await sleep(200, signal);
+      }
+      askActive = false;
+      await runtime.leaveTopic(requestTopic).catch(() => {});
+
+      const envelope: Envelope = grantEnvelope;
+      const consumed = await consumeEnvelope(envelope, selfDid, selfSecretKey, rootDid);
+      proof = envelope.ucan;
+
+      // From here it is exactly `join`'s tail: the connection that carried
+      // the grant is already gone (the admin ends it on accepting), so this
+      // is a fresh connection to a member, gated on the proof just unwrapped.
+      await cancellable(runtime.joinTopic(topicIdForRoot(rootDid)), signal);
+      const connectedAt = Date.now();
+      const memberDeadline = connectedAt + (opts.timeoutMs ?? 60_000);
+      let lookedAgainAt = Date.now();
+      while (welcomed === null) {
+        throwIfCancelled(signal);
+        if (Date.now() > memberDeadline) throw new Error(NO_MEMBER_ONLINE);
+        // Look again rather than wait on one lookup, for the same reason
+        // `join` does (#505): a lookup that finds nobody is not proof that
+        // nobody is there.
+        if (Date.now() - lookedAgainAt > DISCOVERY_REFRESH_MS) {
+          lookedAgainAt = Date.now();
+          void runtime.refreshDiscovery?.();
+        }
+        await sleep(200, signal);
+      }
+      const { manifest, attestation } = welcomed as Welcome;
+      if (!manifest.logs) throw new Error('the workspace this device was welcomed into names no logs');
+      welcome = encodeWelcome({ manifest, attestation });
+
+      await writeBundleFolder({ manifest, attestation, envelopes: [envelope] }, opts.folder);
+
+      const opened = await openWorkspaceLogs(runtime, manifest, consumed.key, false, opts.identitySeed);
+      await revoked.follow(opened.keyDeliveryLog, rootDid);
+
+      stopAnswering();
+      return new Workspace({
+        runtime,
+        announced: Promise.resolve(),
+        id: workspaceId,
+        did: selfDid,
+        rootDid,
+        k0: consumed.key,
+        resource,
+        folder: opts.folder,
+        storage: opts.storage,
+        ...opened,
+        root: null,
+        rootKeyPair: null,
+        revoked,
+        invites,
+        members,
+      });
+    } catch (e) {
+      stopAnswering();
+      await runtime.close().catch(() => {});
+      throw e;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -557,10 +1901,239 @@ export class Workspace {
    * (offline first-contact) and published to the live key delivery log (for
    * peers already connected). Admin-only (requires the root key).
    */
-  async invite(recipientDid: Did): Promise<void> {
+  /** True when this handle holds the root key and its runtime stores DHT records. */
+  private publishesGrants(): boolean {
+    return (
+      this.rootKeyPair !== null &&
+      this.runtime.replicates !== false &&
+      this.runtime.putRecord !== undefined &&
+      this.runtime.putSignedRecord !== undefined
+    );
+  }
+
+  /**
+   * Publish a grant record for each device this workspace has been shared
+   * with, and the root-signed index that lists them, so a device holding only
+   * the workspace's link finds its own grant (docs/permissions/join-by-link.md, Decide 2).
+   *
+   * Returns how many grants the index lists: 0 without the root key or DHT
+   * records, or when the workspace has been shared with no other device.
+   */
+  async publishGrants(): Promise<number> {
+    if (this.closed || !this.publishesGrants()) return 0;
+    const { envelopes } = await readBundleFolder(this.folder);
+    const shared = envelopes.filter((e) => e.recipient !== this.did);
+    if (shared.length > MAX_GRANTS) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `[workspace] shared with ${shared.length} devices; a link finds the grants of the first ${MAX_GRANTS}`,
+      );
+    }
+    const entries = [];
+    for (const envelope of shared.slice(0, MAX_GRANTS)) {
+      const hash = await this.runtime.putRecord!(encodeGrant(envelope, this.rootDid));
+      entries.push({ tag: grantTag(this.rootDid, envelope.recipient), hash: b4a.from(hash, 'hex') });
+    }
+    // Each publish needs a higher sequence number than the last one stored.
+    this.grantSeq = Math.max(Date.now(), this.grantSeq + 1);
+    // Published even with no grants: it also names this device as the one
+    // answering for the workspace, which a device joining from a link or an
+    // invite meets through a relay when it cannot reach it directly.
+    await this.runtime.putSignedRecord!(this.rootKeyPair!, encodeGrantIndex(entries, [publicKeyFromDid(this.did)]), this.grantSeq);
+    return entries.length;
+  }
+
+  private publishGrantsInBackground(): void {
+    this.publishGrants().catch((e: unknown) => {
+      // eslint-disable-next-line no-console
+      console.warn(`[workspace] could not publish grant records: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }
+
+  async invite(recipientDid: Did, role?: Role): Promise<void> {
+    await this.sealAndPersist(recipientDid, { via: 'share' }, role);
+  }
+
+  /**
+   * Change what a member may do, while they are connected or not. A viewer's
+   * writes stop being applied from this record on, on every device; an editor's
+   * devices ask to write again by themselves. A device a member vouched for
+   * follows that member, so only members this device admitted have a role.
+   */
+  /**
+   * Allow or refuse relays for this workspace. Refused, every member's device
+   * meets the others only directly, and drops any relayed connection it has
+   * for this workspace: some devices may then never connect. Allowed with
+   * `only`, devices use those relays alone for it (an organisation's own),
+   * never the public ones they list themselves. Admin only.
+   */
+  async setRelaysAllowed(allow: boolean, only?: RelayDescription[]): Promise<void> {
+    if (this.root === null) throw new Error('only a device holding the root key can change whether this workspace uses relays');
+    if (!this.base.writable) throw new Error(NOT_YET_A_WRITER);
+    if (only !== undefined && (only.length === 0 || only.length > MAX_WORKSPACE_RELAYS)) {
+      throw new Error(`a workspace names between 1 and ${MAX_WORKSPACE_RELAYS} relays`);
+    }
+    await setRelaysAllowed(this.base, allow, only);
+  }
+
+  async setMemberRole(memberDid: Did, role: Role): Promise<void> {
+    if (this.root === null) throw new Error('only a device holding the root key can change a member\'s role');
+    if (memberDid === this.did) throw new Error('a device cannot change its own role');
+    if (!this.base.writable) throw new Error(NOT_YET_A_WRITER);
+    const { members, removed, via } = membership(await systemRecords(this.base));
+    if (!members.has(memberDid) || removed.has(memberDid)) throw new Error('that device is not a member of this workspace');
+    if (via.has(memberDid)) throw new Error('a linked device has the role of the device it was linked from');
+    await setRole(this.base, memberDid, role);
+  }
+
+  /**
+   * Stop admitting a device, by publishing a revocation the root has signed.
+   *
+   * Forward-only, and the limits matter more than the call does:
+   *
+   *   - it refuses the device the NEXT time it connects. A peer already
+   *     connected stays connected until that connection drops, because
+   *     nothing can drop one yet (#545);
+   *   - it does not recall what has already replicated to that device. What
+   *     reached it is on it, and no protocol takes that back;
+   *   - it does not re-key the workspace, so writes made before the next
+   *     rotation stay readable to whoever already holds K0.
+   *
+   * A person told "removed" will assume more than this does. Say what it did.
+   */
+  async revokeMember(memberDid: Did): Promise<void> {
+    if (this.root === null || this.rootKeyPair === null) {
+      throw new Error('only a device holding the root key can revoke a member');
+    }
+    if (memberDid === this.did) throw new Error('a device cannot revoke itself');
+    const revocation = createRevocation({
+      subject: memberDid,
+      rootDid: this.rootDid,
+      rootSecretKey: this.rootKeyPair.secretKey,
+    });
+    await publishRevocation(this.keyDeliveryLog, revocation);
+    // And its writes: every writer key it has stops counting.
+    if (this.base.writable) await removeMember(this.base, memberDid);
+    // Held immediately rather than waiting to read back what we just wrote: an
+    // admin that revokes and is connected to in the same breath should refuse.
+    this.revoked.add(revocation);
+  }
+
+  /**
+   * Mint an invite link: the workspace link with a bearer secret on it.
+   *
+   * Whoever opens it is admitted without a code to compare and without an
+   * admin answering — that is what an invite IS, and why the limits are the
+   * interesting part. Single use and seven days by default, because a bearer
+   * link has no human checkpoint and those limits are its blast radius.
+   *
+   * The secret is returned inside the link and kept nowhere: this device
+   * stores only its hash, so Copy Invite Link always mints a new one rather
+   * than showing an old one again. Losing the link means minting another.
+   */
+  async createInvite(opts: { uses?: number; expiresInMs?: number; label?: string; role?: Role } = {}): Promise<{
+    link: string;
+    record: InviteRecord;
+  }> {
+    if (this.root === null) throw new Error('only a device holding the root key can invite');
+    const secret = b4a.alloc(INVITE_SECRET_BYTES);
+    sodium.randombytes_buf(secret);
+    const now = Date.now();
+    const record = this.invites.create({
+      id: inviteIdFor(secret),
+      now,
+      ...(opts.expiresInMs === undefined ? {} : { expiresAt: now + opts.expiresInMs }),
+      ...(opts.uses === undefined ? {} : { uses: opts.uses }),
+      ...(opts.label === undefined ? {} : { label: opts.label }),
+      ...(opts.role === undefined ? {} : { role: opts.role }),
+    });
+    await this.syncRequestTopic();
+    return { link: `workspace://v1/${this.id}#invite=${encodeInvite(secret)}`, record };
+  }
+
+  /** The invites still worth showing, newest first. Never their secrets. */
+  listInvites(): InviteRecord[] {
+    return this.invites.list();
+  }
+
+  /**
+   * Take an invite back. False if there was no such invite to take back.
+   *
+   * Only reaches an invite nobody has claimed yet. A claim already made is a
+   * membership, and taking THAT back is `revokeMember`.
+   */
+  async revokeInvite(id: string): Promise<boolean> {
+    if (this.root === null) throw new Error('only a device holding the root key can revoke an invite');
+    const revoked = this.invites.revoke(id);
+    // Revoking the last live invite is a reason to stop being on the request
+    // topic, exactly as switching requests off is.
+    if (revoked) await this.syncRequestTopic();
+    return revoked;
+  }
+
+  /** Everyone this workspace has been told is no longer a member, oldest first. */
+  revokedMembers(): Revocation[] {
+    return this.revoked.list();
+  }
+
+  /**
+   * Everyone this device has let into the workspace, and how each got in.
+   *
+   * The union of two records, because either alone misses someone: the
+   * envelopes in the folder (everyone ever sealed a grant, including those
+   * admitted before this device kept a record of how) and the admission
+   * record (everyone let in since, including one whose delivery failed
+   * partway, who has a record and no envelope). A removal screen that
+   * silently dropped a person would be worse than one that says it does not
+   * know how they got in.
+   *
+   * Newest first, with anyone whose admission predates the record at the end.
+   * This device itself is never listed: it cannot remove itself.
+   */
+  async listMembers(): Promise<Member[]> {
+    if (this.root === null) throw new Error('only a device holding the root key can list its members');
+    const { envelopes } = await readBundleFolder(this.folder);
+    const dids = new Set<Did>();
+    for (const envelope of envelopes) dids.add(envelope.recipient);
+    for (const record of this.members.toJSON()) dids.add(record.did);
+    dids.delete(this.did);
+
+    const revokedAt = new Map(this.revoked.list().map((r) => [r.subject, r.at * 1000]));
+    await this.base.update();
+    const state = membership(await systemRecords(this.base));
+    const { writers, via } = state;
+    // Devices a member vouched for: no envelope here, since that member made it.
+    for (const device of via.keys()) dids.add(device);
+    dids.delete(this.did);
+    const members: Member[] = [...dids].map((did) => {
+      const record = this.members.of(did);
+      const revoked = revokedAt.get(did);
+      return {
+        did,
+        writes: (writers.get(did)?.length ?? 0) > 0,
+        role: roleOf(state, did),
+        ...(via.has(did) ? { via: via.get(did)! } : {}),
+        ...(record === undefined ? {} : { admission: record.admission, at: record.at }),
+        ...(revoked === undefined ? {} : { revokedAt: revoked }),
+      };
+    });
+    return members.sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity));
+  }
+
+  /**
+   * Seal an envelope for `recipientDid` and deliver it by every carrier
+   * `invite` uses, returning the envelope so a caller that already has a live
+   * channel to that device — accepting an access request — can send it
+   * directly instead of waiting for the DHT or the key delivery log.
+   */
+  private async sealAndPersist(recipientDid: Did, admission: Admission, role?: Role): Promise<Envelope> {
     if (!this.root) {
       throw new Error('only an admin (root key holder) can invite members');
     }
+    // Recorded before the seal rather than after: a device that is admitted and
+    // then fails partway through delivery is still someone this workspace let
+    // in, and an admin looking for them must be able to find them.
+    this.members.record(recipientDid, admission);
     const envelope = await createEnvelope(
       { did: recipientDid, resource: this.resource, key: this.k0, capability: CAP(this.resource) },
       this.root,
@@ -575,6 +2148,112 @@ export class Workspace {
     if (this.keyDeliveryLog.writable) {
       await publishDelivery(this.keyDeliveryLog, envelope);
     }
+    // Write access: the admin's record in the base, which the member's own
+    // signed join is checked against (multi-writer plan § 6).
+    const admitAs = role ?? (admission.via === 'invite' ? this.invites.get(admission.inviteId)?.role : undefined);
+    if (this.base.writable) await admitMember(this.base, recipientDid, admitAs);
+    // Link carrier: the grant records a device finds from the link alone.
+    // Network-bound, so the invite does not wait for it.
+    if (this.publishesGrants()) this.publishGrantsInBackground();
+    return envelope;
+  }
+
+  // -------------------------------------------------------------------------
+  // Access requests (docs/permissions/join-by-link.md § Requesting access)
+  // -------------------------------------------------------------------------
+
+  /** Whether this device is currently answering requests to join. Always false for a member. */
+  get requestsEnabled(): boolean {
+    return this.requestHolder?.on ?? false;
+  }
+
+  /**
+   * Start or stop answering requests to join.
+   *
+   * On: this device announces the workspace's request topic, so a device
+   * with only the link can find it and ask. Off: the topic is left, so no new
+   * request can reach this device, and every request already waiting is
+   * ended as `'gone'` — nothing here decides *for* the person; it only stops
+   * offering a decision on requests nobody will now see.
+   */
+  async setRequestsEnabled(enabled: boolean): Promise<void> {
+    if (this.requestHolder === null) {
+      throw new Error('only an admin (root key holder) can answer requests to join');
+    }
+    if (enabled === this.requestHolder.on) return;
+    this.requestHolder.on = enabled;
+    if (!enabled) this.requestHolder.inbox?.clear();
+    await this.syncRequestTopic();
+  }
+
+  /**
+   * Be reachable again for invites this device minted in an earlier session.
+   *
+   * An invite lasts seven days and an app does not. Without this, minting one
+   * and then quitting leaves it live in the store and unanswerable on the
+   * network: the link a person was given goes nowhere, and nothing says so at
+   * either end — the holder waits, and the admin believes they shared it.
+   *
+   * Requests are deliberately NOT resumed the same way. Whether this device
+   * takes requests to join is a switch a person set, and a switch that turns
+   * itself back on at launch is not a switch. An invite is the opposite: it
+   * was handed to someone with a promise attached, and honouring it until it
+   * lapses is the whole of what was promised.
+   */
+  private async resumeAnsweringInvites(): Promise<void> {
+    await this.syncRequestTopic();
+  }
+
+  /** The same, without holding up whoever opened the workspace. Never rejects: an unhandled rejection aborts Bare. */
+  private resumeAnsweringInvitesInBackground(): void {
+    this.resumeAnsweringInvites().catch((e: unknown) => {
+      // eslint-disable-next-line no-console
+      console.warn(`[workspace] could not take requests and invites: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }
+
+  /**
+   * Be on the request topic exactly while there is something to answer there.
+   *
+   * Two doors open onto it and either is reason enough: requests being on, or
+   * an invite still live. Being there is what makes this device FINDABLE —
+   * answering a claim is no use if nothing can reach it to claim — and
+   * leaving when neither holds is what stops a workspace announcing itself to
+   * strangers for longer than it meant to.
+   */
+  private async syncRequestTopic(): Promise<void> {
+    const wanted = (this.requestHolder?.on ?? false) || this.invites.hasAnswerable();
+    if (wanted === this.onRequestTopic) return;
+    this.onRequestTopic = wanted;
+    const topic = requestTopicForRoot(this.rootDid);
+    if (wanted) await this.runtime.joinTopic(topic);
+    else await this.runtime.leaveTopic(topic).catch(() => {});
+  }
+
+  /** Requests currently waiting to be answered, oldest first. */
+  listRequests(): PendingRequest[] {
+    return this.requestHolder?.inbox?.list() ?? [];
+  }
+
+  /** Accept or decline a waiting request. Accepting seals and sends the grant. */
+  async respondToRequest(id: string, decision: 'accept' | 'decline'): Promise<void> {
+    if (this.requestHolder?.inbox === null || this.requestHolder === null) {
+      throw new Error('no requests are pending');
+    }
+    if (decision === 'accept') await this.requestHolder.inbox.accept(id);
+    else this.requestHolder.inbox.decline(id);
+  }
+
+  /** Hear a request arrive: both nonces are in, so it has a code to show. */
+  onRequest(cb: (request: PendingRequest) => void): () => void {
+    this.requestListeners.add(cb);
+    return () => this.requestListeners.delete(cb);
+  }
+
+  /** Hear a request stop being pending, and why. */
+  onRequestEnded(cb: (id: string, reason: RequestEnded) => void): () => void {
+    this.requestEndedListeners.add(cb);
+    return () => this.requestEndedListeners.delete(cb);
   }
 
   // -------------------------------------------------------------------------
@@ -626,6 +2305,14 @@ export class Workspace {
 
   /** Read all entries, decrypted. */
   async entries(): Promise<Uint8Array[]> {
+    return (await this.authoredEntries()).entries.map((e) => e.bytes);
+  }
+
+  /**
+   * Every entry, decrypted, with the writer key whose log it came from (absent
+   * where the view didn't record one), and this device's own writer key.
+   */
+  async authoredEntries(): Promise<{ entries: Array<{ bytes: Uint8Array; by?: LogKey }>; writerKey: LogKey }> {
     // How far to read depends on whether a block could still arrive.
     //
     // A replicating peer MUST wait: hypercore cores are sparse, so a freshly
@@ -639,15 +2326,113 @@ export class Workspace {
     // folder with a corrupt or missing transport message hydrates into — and
     // stopping is also the right ANSWER, not merely the terminating one,
     // since a tail that failed verification must not fold in.
+    // The view is built by applying what has arrived; apply it first.
+    await this.base.update();
     const canReceive = this.runtime.replicates !== false;
     const readable = canReceive
       ? this.dataLog.length
       : (this.dataLog.contiguousLength ?? this.dataLog.length);
-    const out: Uint8Array[] = [];
+    const out: Array<{ bytes: Uint8Array; by?: LogKey }> = [];
     for (let i = 0; i < readable; i++) {
-      out.push(await this.dataLog.get(i));
+      out.push(unwrapData(await this.base.get(i)));
     }
-    return out;
+    return { entries: out, writerKey: this.base.localWriterKey };
+  }
+
+  /** This device's writer key: what its changes are attributed to. */
+  get writerKey(): LogKey {
+    return this.base.localWriterKey;
+  }
+
+  /** What each writer's device calls itself, by writer key. */
+  async deviceNames(): Promise<Record<LogKey, string>> {
+    await this.base.update();
+    return Object.fromEntries(deviceNames(await systemRecords(this.base)));
+  }
+
+  /**
+   * Give this device a name the others see beside its changes. Appended even
+   * when the name is unchanged: a device that read an earlier one with a build
+   * that didn't know names never reads it again, and the app calls this once
+   * a session per workspace, so it costs one small record a launch. Nothing
+   * before this device can write here (it names itself on its first write).
+   */
+  async setDeviceName(name: string): Promise<void> {
+    if (!this.base.writable) return;
+    await nameDevice(this.base, cleanDeviceName(name));
+  }
+
+  /**
+   * This device's own grant here, base64. In a person's own workspace it is
+   * the certificate: the person key saying this device is theirs.
+   */
+  async certificate(): Promise<string> {
+    const { envelopes } = await readBundleFolder(this.folder);
+    const mine = envelopes.find((e) => e.recipient === this.did);
+    if (!mine) throw new Error('this device has no grant in this workspace');
+    return b4a.toString(mine.ucan, 'base64');
+  }
+
+  /**
+   * Say whose device this is, to everyone in the workspace: `cert` is the
+   * person's certificate for this device (`certificate()` of the person's own
+   * workspace) and `name` what the person goes by. `apply` checks both on
+   * every device. Nothing happens before this device can write here.
+   */
+  async setPerson(person: Did, cert: string, name: string): Promise<void> {
+    if (!this.base.writable) return;
+    await bindPerson(this.base, this.did, this.identitySecretKey, person, cert, name);
+  }
+
+  /**
+   * Say this device is no longer anyone's, when it was: what it writes from
+   * here on shows as its own, and what it wrote before keeps the person's
+   * name. For a device that has been unlinked.
+   */
+  async clearPerson(): Promise<void> {
+    if (!this.base.writable) return;
+    const bound = people(await systemRecords(this.base)).devices.get(this.base.localWriterKey);
+    if (bound === undefined) return;
+    await unbindPerson(this.base, this.did, this.identitySecretKey);
+  }
+
+  /** Whose device each writer is, what each person goes by, and who each was when. */
+  async people(): Promise<People> {
+    await this.base.update();
+    const records = await systemRecords(this.base);
+    const { devices, names, writers } = people(records);
+    return { devices: Object.fromEntries(devices), names: Object.fromEntries(names), writers: Object.fromEntries(writers), authorship: authorship(records) };
+  }
+
+  /**
+   * Make a grant for another device of the person at this one, so it can join
+   * without a new invite.
+   *
+   * With the root key it is the ordinary grant, recorded like any admission.
+   * Without it, this device passes its own grant on by one link and vouches
+   * for the device in the base; that needs this device to be a writer already,
+   * and the grant lasts while this device is a member.
+   */
+  async grantDevice(did: Did): Promise<SerialisedEnvelope> {
+    if (did === this.did) throw new Error('a device needs no grant from itself');
+    if (this.root) return serialiseEnvelope(await this.sealAndPersist(did, { via: 'device' }));
+    if (!this.base.writable) throw new Error(NOT_YET_A_WRITER);
+    const { members, removed, via } = membership(await systemRecords(this.base));
+    // The workspace would not take its word for it, and the device it vouched
+    // for would be left reading a workspace it can never write to.
+    if (via.has(this.did)) throw new Error(LINKED_DEVICE_CANNOT_GRANT);
+    const { envelopes } = await readBundleFolder(this.folder);
+    const mine = envelopes.find((e) => e.recipient === this.did);
+    if (!mine) throw new Error('this device has no grant in this workspace');
+    const holder = await principalFromSeed(this.identitySecretKey.subarray(0, 32));
+    const envelope = await delegateEnvelope(
+      { did, resource: this.resource, key: this.k0, capability: CAP(this.resource) },
+      holder,
+      mine.ucan,
+    );
+    if (removed.has(did)) throw new Error('that device was removed from this workspace');
+    if (!members.has(did)) await vouchForDevice(this.base, did);
+    return serialiseEnvelope(envelope);
   }
 
   /**
@@ -664,15 +2449,52 @@ export class Workspace {
           'was supported, so images and other files cannot be stored in it',
       );
     }
-    return writeBlob(this.blobLog, content, { ...options, seen: this.blobsSeen });
+    const ref = await writeBlob(this.blobLog, content, { ...options, seen: this.blobsSeen });
+    // Named only when it isn't the manifest's, so the admin's references read
+    // as they always have.
+    return this.blobLog.key === this.manifestBlobKey ? ref : { ...ref, log: this.blobLog.key };
   }
 
   /** Fetch the content a reference points at, verifying it against its hash. */
   async readBlob(ref: BlobRef): Promise<Uint8Array> {
-    if (this.blobLog === null) {
+    return readBlob(await this.blobLogFor(ref), ref);
+  }
+
+  /** The log a reference's chunks are in. */
+  private async blobLogFor(ref: BlobRef): Promise<Log> {
+    const key = ref.log ?? this.manifestBlobKey;
+    if (key === null) {
       throw new Error('this workspace has no blob log — nothing to read from');
     }
-    return readBlob(this.blobLog, ref);
+    if (this.blobLog !== null && this.blobLog.key === key) return this.blobLog;
+    let log = this.otherBlobLogs.get(key);
+    if (log === undefined) {
+      log = encryptedLog(await this.runtime.openLog(key), this.k0);
+      this.otherBlobLogs.set(key, log);
+    }
+    return log;
+  }
+
+  /** Bring the folder's images and other files level with the log. See ./files.ts. */
+  async syncFiles(input: SyncFilesInput): Promise<SyncFilesResult> {
+    const logFor = (ref: BlobRef) => this.blobLogFor(ref);
+    return syncWorkingFiles(
+      {
+        folder: this.folder,
+        canWrite: this.writable && this.blobLog !== null,
+        writeChunks: async (source, expected) => {
+          if (this.blobLog === null) throw new Error('this workspace has no blob log');
+          const ref = await writeBlobChunks(this.blobLog, source, expected, { seen: this.blobsSeen });
+          return this.blobLog.key === this.manifestBlobKey ? ref : { ...ref, log: this.blobLog.key };
+        },
+        readChunks: async function* (ref: BlobRef, stallMs: number) {
+          yield* readBlobChunks(await logFor(ref), ref, { stallMs });
+        },
+        hashes: this.fileHashes,
+        memory: this.fileMemory,
+      },
+      input,
+    );
   }
 
   /** Whether this workspace can store binary content. */
@@ -707,8 +2529,11 @@ export class Workspace {
    * cannot tell them apart. Whoever materialises the log to disk must filter
    * echoes before writing back, or the log grows without bound.
    */
-  watchWorkingTree(onChange: (change: WorkingTreeChange) => void): () => void {
-    const stop = watchWorkingTree(this.folder, onChange);
+  watchWorkingTree(
+    onChange: (change: WorkingTreeChange) => void,
+    options: { textExtensions?: readonly string[] } = {},
+  ): () => void {
+    const stop = watchWorkingTree(this.folder, onChange, options);
     this.stopWatching = stop;
     return stop;
   }
@@ -738,7 +2563,17 @@ export class Workspace {
     // its directories, and would put a `.workspace` back at the old path.
     if (!(await isDirectory(`${this.folder}/.workspace`))) return { written: 0 };
     let written = 0;
-    for (const log of [this.dataLog, this.keyDeliveryLog, this.blobLog]) {
+    // The base's writers' input cores: enough to rebuild its view anywhere
+    // (multi-writer plan § 6, finding 5).
+    for (const key of await this.baseWriterKeys()) {
+      try {
+        const r = await this.runtime.flushLogToDir(key, transportDir(this.folder, key));
+        written += r.written;
+      } catch {
+        /* the next flush tries again */
+      }
+    }
+    for (const log of [this.keyDeliveryLog, this.blobLog]) {
       if (log === null) continue;
       // Only what this device holds contiguously. Copying past a gap would
       // wait for a peer to supply the missing blocks, and on a device that is
@@ -750,7 +2585,24 @@ export class Workspace {
     return { written };
   }
 
+  /** The base's writers' input cores, the admin's first. */
+  private async baseWriterKeys(): Promise<LogKey[]> {
+    const keys = new Set<LogKey>([this.base.key]);
+    for (const list of membership(await systemRecords(this.base)).writers.values()) {
+      for (const w of list) keys.add(w.key);
+    }
+    return [...keys];
+  }
+
   async close(): Promise<void> {
+    if (this.requestHolder?.on) {
+      this.requestHolder.on = false;
+      this.requestHolder.inbox?.clear();
+    }
+    if (this.onRequestTopic) {
+      this.onRequestTopic = false;
+      await this.runtime.leaveTopic(requestTopicForRoot(this.rootDid)).catch(() => {});
+    }
     if (this.stopWatching) {
       this.stopWatching();
       this.stopWatching = null;
@@ -759,11 +2611,20 @@ export class Workspace {
       this.offChange();
       this.offChange = null;
     }
+    this.offWritable?.();
+    this.offWritable = null;
     this.listeners.clear();
     this.statusListeners.clear();
+    this.revoked.stop();
     this.offPeers?.();
     this.offPeers = null;
+    this.offNetwork?.();
+    this.offNetwork = null;
     this.closed = true;
+    if (this.grantRefresh !== null) {
+      clearInterval(this.grantRefresh);
+      this.grantRefresh = null;
+    }
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -782,6 +2643,207 @@ export class Workspace {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * This device's grant for the workspace whose root is `rootDid`, from the DHT.
+ * Retries until `deadline`, since a grant can be published moments before a
+ * device looks for it.
+ */
+async function findOwnGrant(
+  runtime: P2PRuntime,
+  rootDid: Did,
+  selfDid: Did,
+  resource: string,
+  deadline: number,
+  signal: AbortSignal | undefined,
+): Promise<Envelope> {
+  if (!runtime.getSignedRecord || !runtime.getRecord) {
+    throw new Error('joining from a link needs a runtime that reads DHT records');
+  }
+  const getSignedRecord = runtime.getSignedRecord.bind(runtime);
+  const getRecord = runtime.getRecord.bind(runtime);
+  // An index that lists other devices and not this one is an answer: a
+  // newly published grant reaches it within seconds, not a minute.
+  let listedSince: number | null = null;
+  for (;;) {
+    const index = await cancellable(getSignedRecord(publicKeyFromDid(rootDid)), signal);
+    if (index !== null) {
+      listedSince ??= Date.now();
+      const hash = findGrant(decodeGrantIndex(index.value), rootDid, selfDid);
+      if (hash !== null) {
+        const bytes = await cancellable(getRecord(b4a.toString(hash, 'hex')), signal);
+        if (bytes !== null) return decodeGrant(bytes, selfDid, resource, rootDid);
+      } else if (Date.now() - listedSince > NO_ACCESS_AFTER_MS) {
+        throw new Error(NO_ACCESS);
+      }
+    }
+    if (Date.now() > deadline) throw new Error(listedSince === null ? NOT_FOUND : NO_ACCESS);
+    await sleep(2_000, signal);
+  }
+}
+
+/** The devices answering for each runtime's workspace, from the root-signed index, as last read. */
+const answeringOf = new WeakMap<P2PRuntime, Uint8Array[]>();
+
+/** How often a joining device reads which devices answer for the workspace. */
+const ANSWERING_REFRESH_MS = 15_000;
+
+/**
+ * While a device joins, read which devices answer for the workspace from the
+ * root-signed index on the DHT, and give them to the runtime to meet through
+ * a relay: a joining device knows no member yet, and on a network that
+ * defeats hole-punching it reaches none directly. Returns a stop.
+ */
+function followAnswering(runtime: P2PRuntime, rootDid: Did): () => void {
+  if (!runtime.getSignedRecord || !runtime.setRelayPeers) return () => {};
+  let stopped = false;
+  const read = async () => {
+    try {
+      const index = await runtime.getSignedRecord!(publicKeyFromDid(rootDid));
+      if (stopped || index === null) return;
+      const answering = readGrantIndex(index.value).answering;
+      answeringOf.set(runtime, answering);
+      runtime.setRelayPeers!(answering);
+    } catch {
+      /* read again on the next round */
+    }
+  };
+  void read();
+  const timer = setInterval(() => void read(), ANSWERING_REFRESH_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
+/** How often a join that is waiting looks for peers again (#505). */
+const DISCOVERY_REFRESH_MS = 15_000;
+
+/** How long an index without this device's grant is looked at again before saying NO_ACCESS. */
+const NO_ACCESS_AFTER_MS = 10_000;
+
+/** Wait `ms`, or reject with `JOIN_CANCELLED` as soon as `signal` aborts. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return cancellable(new Promise((resolve) => setTimeout(resolve, ms)), signal);
+}
+
+function throwIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error(JOIN_CANCELLED);
+}
+
+/**
+ * `work`, unless `signal` aborts first. The work itself carries on (a DHT
+ * query can't be stopped), but the join stops waiting for it, and closing the
+ * runtime ends it.
+ */
+function cancellable<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) return Promise.reject(new Error(JOIN_CANCELLED));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new Error(JOIN_CANCELLED));
+    signal.addEventListener('abort', onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Where a device keeps admin state about a workspace — the invites it minted,
+ * and how each member got in.
+ *
+ * The device's own storage, never the workspace folder: the folder is copied,
+ * exported and shared, and this would travel with it. Keyed by workspace
+ * because one device's storage holds many.
+ *
+ * With no storage configured there is nowhere to keep it, so it lives for as
+ * long as the handle does. That is the right answer for a test and an
+ * acceptable one for an app that never asked for a home.
+ */
+function adminStatePathFor(storage: string | undefined, kind: 'invites' | 'members', workspaceId: string): string | null {
+  return storage === undefined ? null : `${storage}/${kind}/${workspaceId}.json`;
+}
+
+/**
+ * The records a store last wrote, or none.
+ *
+ * No file yet, or one this version cannot read, both mean this device knows
+ * nothing it can honour: an unknown invite is answered as expired, and a member
+ * with no record is listed as admitted before a record was kept.
+ */
+async function loadAdminState<T>(path: string | null): Promise<T[]> {
+  if (path === null) return [];
+  try {
+    return JSON.parse(await readFile(path, 'utf8')) as T[];
+  } catch {
+    return [];
+  }
+}
+
+async function saveAdminState(path: string | null, store: { toJSON(): unknown }): Promise<void> {
+  if (path === null) return;
+  const at = path.lastIndexOf('/');
+  if (at > 0) await mkdir(path.slice(0, at), { recursive: true });
+  await writeFile(path, JSON.stringify(store.toJSON()), 'utf8');
+}
+
+/** What Export Folder… writes into `.workspace/`, and all it writes. */
+const IDENTITY_ENTRIES = new Set(['manifest.json', 'attestation.json', 'policy.json', 'envelopes']);
+
+/**
+ * Files a desktop writes into any folder someone has looked at, which say
+ * nothing about the workspace: Finder's `.DS_Store` and the `._*` AppleDouble
+ * files a copy through a non-Apple volume leaves, Dolphin's `.directory`,
+ * Explorer's `Thumbs.db` and `desktop.ini`. Refusing a sent folder because
+ * its recipient browsed it would make Export Folder… fail on the Mac almost
+ * every time (#594).
+ */
+function isOsLitter(entry: string): boolean {
+  return entry === '.DS_Store' || entry.startsWith('._') || entry === '.directory' || entry === 'Thumbs.db' || entry === 'desktop.ini';
+}
+
+/**
+ * Whether `folder` holds workspace `workspaceId`'s identity and nothing else:
+ * a manifest naming it, and no envelope, keys, store or document — what
+ * Export Folder… writes. Such a folder grants nobody anything, so asking to
+ * join into it cannot overwrite access or content anyone has.
+ */
+async function holdsOnlyIdentityOf(folder: string, workspaceId: string): Promise<boolean> {
+  try {
+    // Typed rather than inferred: a consumer without Node's types (the macOS
+    // app) otherwise reads each entry as `any` and its typecheck fails.
+    const meta: string[] = await readdir(`${folder}/.workspace`);
+    if (meta.some((entry: string) => !IDENTITY_ENTRIES.has(entry) && !isOsLitter(entry))) return false;
+    if (meta.includes('envelopes')) {
+      const envelopes: string[] = await readdir(`${folder}/.workspace/envelopes`);
+      if (envelopes.some((entry: string) => !isOsLitter(entry))) return false;
+    }
+    const top: string[] = await readdir(folder);
+    if (top.some((entry: string) => entry !== '.workspace' && !isOsLitter(entry))) return false;
+    const manifest = JSON.parse(await readFile(`${folder}/.workspace/manifest.json`, 'utf8')) as { workspaceId?: unknown };
+    return manifest.workspaceId === workspaceId;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `folder` holds a copy of workspace `workspaceId`, documents and all. */
+async function holdsWorkspace(folder: string, workspaceId: string): Promise<boolean> {
+  try {
+    const manifest = JSON.parse(await readFile(`${folder}/.workspace/manifest.json`, 'utf8')) as { workspaceId?: unknown };
+    return manifest.workspaceId === workspaceId;
+  } catch {
+    return false;
+  }
+}
 
 async function isDirectory(path: string): Promise<boolean> {
   try {

@@ -20,10 +20,17 @@
 //
 // The `Transport` type below is erased at compile time and never reaches the
 // bundler, so it can keep coming from the barrel.
+import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
-import type { Transport } from '@workspace.sh/p2p-runtime/ipc';
+import type { Transport } from '@workspace.sh/p2p-runtime/ipc/contract';
+import type { AskStage, JoinStage, RequestEnded } from '../types.ts';
 import type {
+  AskCodeEvent,
+  AskProgressEvent,
   ChangeEvent,
+  JoinProgressEvent,
+  RequestEndedEvent,
+  RequestEvent,
   WorkingTreeEvent,
   Hex,
   Method,
@@ -32,8 +39,24 @@ import type {
   WsEntriesResult,
   WsInfoResult,
   WsListResult,
+  WsRequestListResult,
+  WsCreateInviteResult,
+  WsListInvitesResult,
+  WsRevokeInviteResult,
+  WsRevokedMembersResult,
+  WsListMembersResult,
+  WsAuthoredEntriesResult,
+  WsDeviceNamesResult,
+  WsCertificateResult,
+  WsPeopleResult,
+  WsGrantDeviceResult,
+  WireGrant,
+  WireInvite,
+  WireMember,
+  WireRevocation,
   StatusEvent,
   WsStatusResult,
+  WireRequest,
 } from './protocol.ts';
 
 type ChangeListener = () => void;
@@ -65,8 +88,6 @@ export class RemoteWorkspace {
   readonly rootDid: string;
   /** True if this handle can invite members (i.e. holds the root key). */
   readonly isAdmin: boolean;
-  /** True if this device can append to the data log; false for an invited member. */
-  readonly writable: boolean;
 
   private transport: Transport;
   /**
@@ -80,9 +101,12 @@ export class RemoteWorkspace {
   private readonly ownsTransport: boolean;
   private pending = new Map<number, Pending>();
   private _length: number;
+  private _writable: boolean;
   private listeners = new Set<ChangeListener>();
   private workingTreeListeners = new Set<(path: string, bytes: Uint8Array | null) => void>();
   private statusListeners = new Set<(status: WsStatusResult) => void>();
+  private requestListeners = new Set<(request: WireRequest) => void>();
+  private requestEndedListeners = new Set<(id: string, reason: RequestEnded) => void>();
 
   private constructor(transport: Transport, info: WsInfoResult, ownsTransport: boolean) {
     this.transport = transport;
@@ -93,7 +117,7 @@ export class RemoteWorkspace {
     this.rootDid = info.rootDid;
     this.isAdmin = info.isAdmin;
     // A child that predates the field could always write, so absence is true.
-    this.writable = info.writable !== false;
+    this._writable = info.writable !== false;
     this._length = info.length;
     this.transport.onMessage((msg) => this.handleMessage(msg));
   }
@@ -101,6 +125,20 @@ export class RemoteWorkspace {
   /** Number of entries currently visible locally. */
   get length(): number {
     return this._length;
+  }
+
+  /**
+   * Whether this device can append to the workspace.
+   *
+   * Follows the child's status events rather than staying at whatever it was
+   * when the workspace opened. Writability is fixed today — the creating
+   * device writes and everyone else reads — but it stops being fixed the
+   * moment write access can be granted to a device that is already running
+   * (#512, and multi-writer). A handle that answered the old value would have
+   * an app refusing edits the person has just been given.
+   */
+  get writable(): boolean {
+    return this._writable;
   }
 
   /**
@@ -145,6 +183,76 @@ export class RemoteWorkspace {
     return new RemoteWorkspace(transport, info, ownsTransport);
   }
 
+  /**
+   * Join through `transport` (`Workspace.join`), told each stage and stopped
+   * when `signal` aborts. The join is given an id so the child's progress
+   * events and a cancel can name it.
+   */
+  static async join(
+    transport: Transport,
+    params: Omit<Extract<Params, { method: 'wsJoin' }>, 'joinId'>,
+    options: { onProgress?: (stage: JoinStage) => void; signal?: AbortSignal } = {},
+    ownsTransport = true,
+  ): Promise<RemoteWorkspace> {
+    const { onProgress, signal } = options;
+    const joinId = `join${nextRequestId++}`;
+    const offProgress = transport.onMessage((msg) => {
+      const evt = msg as Partial<JoinProgressEvent>;
+      if (evt.event === 'joinProgress' && evt.joinId === joinId && evt.stage) onProgress?.(evt.stage);
+    });
+    // The child answers a cancel, and nothing waits for the answer: the join
+    // itself fails with JOIN_CANCELLED, and that is the outcome.
+    const cancel = () => {
+      const req: Request = { id: nextRequestId++, method: 'wsJoinCancel', params: { method: 'wsJoinCancel', joinId } };
+      transport.send(encode(req));
+    };
+    // `fromTransport` sends the join before its first await, so a cancel
+    // sent after this line always reaches the child second.
+    const joining = RemoteWorkspace.fromTransport(transport, { ...params, joinId }, ownsTransport);
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      return await joining;
+    } finally {
+      offProgress();
+      signal?.removeEventListener('abort', cancel);
+    }
+  }
+
+  /**
+   * Ask through `transport` (`Workspace.askToJoin`), told each stage and the
+   * code, and stopped when `signal` aborts. Mirrors `join` exactly: the ask
+   * is given an id so the child's progress/code events and a cancel can
+   * name it.
+   */
+  static async askToJoin(
+    transport: Transport,
+    params: Omit<Extract<Params, { method: 'wsAskToJoin' }>, 'askId'>,
+    options: { onStage?: (stage: AskStage) => void; onCode?: (code: string) => void; signal?: AbortSignal } = {},
+    ownsTransport = true,
+  ): Promise<RemoteWorkspace> {
+    const { onStage, onCode, signal } = options;
+    const askId = `ask${nextRequestId++}`;
+    const offEvents = transport.onMessage((msg) => {
+      const evt = msg as Partial<AskProgressEvent> | Partial<AskCodeEvent>;
+      if (evt.event === 'askProgress' && evt.askId === askId && evt.stage) onStage?.(evt.stage);
+      else if (evt.event === 'askCode' && evt.askId === askId && evt.code) onCode?.(evt.code);
+    });
+    const cancel = () => {
+      const req: Request = { id: nextRequestId++, method: 'wsAskCancel', params: { method: 'wsAskCancel', askId } };
+      transport.send(encode(req));
+    };
+    const asking = RemoteWorkspace.fromTransport(transport, { ...params, askId }, ownsTransport);
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      return await asking;
+    } finally {
+      offEvents();
+      signal?.removeEventListener('abort', cancel);
+    }
+  }
+
   // One-shot RPC used only for the bootstrap call, before the instance (and
   // its own `pending` map) exists. id=1 is safe to reuse afterwards — this
   // listener removes itself the moment the bootstrap response arrives, well
@@ -171,8 +279,8 @@ export class RemoteWorkspace {
    * Invite a peer by DID. Admin-only (requires the root key) — throws
    * (via the child's own check) if this handle isn't the admin.
    */
-  async invite(recipientDid: string): Promise<void> {
-    await this.rpc({ method: 'wsInvite', handle: this.handle, recipientDid });
+  async invite(recipientDid: string, role?: 'editor' | 'viewer'): Promise<void> {
+    await this.rpc({ method: 'wsInvite', handle: this.handle, recipientDid, ...(role === undefined ? {} : { role }) });
   }
 
   /** Append an entry to the workspace's data log (sealed under K0_org). */
@@ -186,9 +294,160 @@ export class RemoteWorkspace {
     return r.entriesHex.map(hexToBytes);
   }
 
+  /** Every entry with the writer key it came from, and this device's own writer key. */
+  async authoredEntries(): Promise<{ entries: Array<{ bytes: Uint8Array; by?: string }>; writerKey: string }> {
+    const r = (await this.rpc({ method: 'wsAuthoredEntries', handle: this.handle })) as WsAuthoredEntriesResult;
+    return {
+      entries: r.entries.map((e) => ({ bytes: hexToBytes(e.hex), ...(e.by ? { by: e.by } : {}) })),
+      writerKey: r.writerKey,
+    };
+  }
+
+  /** What each writer's device calls itself, by writer key. */
+  async deviceNames(): Promise<Record<string, string>> {
+    const r = (await this.rpc({ method: 'wsDeviceNames', handle: this.handle })) as WsDeviceNamesResult;
+    return r.names;
+  }
+
+  /** Name this device for the others. */
+  async setDeviceName(name: string): Promise<void> {
+    await this.rpc({ method: 'wsSetDeviceName', handle: this.handle, name });
+  }
+
+  /** This device's own grant in the workspace, base64: in a person's own workspace, its certificate. */
+  async certificate(): Promise<string> {
+    const r = (await this.rpc({ method: 'wsCertificate', handle: this.handle })) as WsCertificateResult;
+    return r.cert;
+  }
+
+  /** Say whose device this is, to everyone in the workspace. */
+  async setPerson(person: string, cert: string, name: string): Promise<void> {
+    await this.rpc({ method: 'wsSetPerson', handle: this.handle, person, cert, name });
+  }
+
+  /** Whose device each writer is, and what each person goes by. */
+  /** Say this device is no longer anyone's, in this workspace. */
+  async clearPerson(): Promise<void> {
+    await this.rpc({ method: 'wsClearPerson', handle: this.handle });
+  }
+
+  async people(): Promise<WsPeopleResult> {
+    return (await this.rpc({ method: 'wsPeople', handle: this.handle })) as WsPeopleResult;
+  }
+
+  /** Make a grant for another device of the person at this one. */
+  async grantDevice(did: string): Promise<WireGrant> {
+    const r = (await this.rpc({ method: 'wsGrantDevice', handle: this.handle, did })) as WsGrantDeviceResult;
+    return r.grant;
+  }
+
   /** Peers, announce and writability, as the child sees them now. */
   async status(): Promise<WsStatusResult> {
     return (await this.rpc({ method: 'wsStatus', handle: this.handle })) as WsStatusResult;
+  }
+
+  /** Start or stop answering requests to join. Admin-only. */
+  async setRequestsEnabled(enabled: boolean): Promise<boolean> {
+    const r = (await this.rpc({ method: 'wsRequestsEnabled', handle: this.handle, enabled })) as {
+      enabled: boolean;
+    };
+    return r.enabled;
+  }
+
+  /** Requests currently waiting to be answered, oldest first. */
+  async listRequests(): Promise<WireRequest[]> {
+    const r = (await this.rpc({ method: 'wsRequestList', handle: this.handle })) as WsRequestListResult;
+    return r.requests;
+  }
+
+  /** Accept or decline a waiting request. Accepting seals and sends the grant. */
+  async respondToRequest(id: string, decision: 'accept' | 'decline'): Promise<void> {
+    await this.rpc({ method: 'wsRequestRespond', handle: this.handle, id, decision });
+  }
+
+  /**
+   * Mint an invite link. Admin-only.
+   *
+   * The returned link holds the only copy of its secret — the child keeps a
+   * hash — so an invite shown once cannot be shown again, and Copy Invite Link
+   * mints a new one rather than reopening an old one.
+   */
+  async createInvite(
+    opts: { uses?: number; expiresInMs?: number; label?: string; role?: 'editor' | 'viewer' } = {},
+  ): Promise<WsCreateInviteResult> {
+    return (await this.rpc({
+      method: 'wsCreateInvite',
+      handle: this.handle,
+      ...(opts.uses === undefined ? {} : { uses: opts.uses }),
+      ...(opts.expiresInMs === undefined ? {} : { expiresInMs: opts.expiresInMs }),
+      ...(opts.label === undefined ? {} : { label: opts.label }),
+      ...(opts.role === undefined ? {} : { role: opts.role }),
+    })) as WsCreateInviteResult;
+  }
+
+  /** Invites still worth showing, newest first. Never their secrets. */
+  async listInvites(): Promise<WireInvite[]> {
+    const result = (await this.rpc({ method: 'wsListInvites', handle: this.handle })) as WsListInvitesResult;
+    return result.invites;
+  }
+
+  /** Take back an invite nobody has claimed. False if there was none to take back. */
+  async revokeInvite(id: string): Promise<boolean> {
+    const result = (await this.rpc({ method: 'wsRevokeInvite', handle: this.handle, id })) as WsRevokeInviteResult;
+    return result.revoked;
+  }
+
+  /**
+   * Stop admitting a device. Admin-only.
+   *
+   * Forward-only: it refuses that device the next time it connects, does not
+   * cut a connection already open, and recalls nothing already replicated. An
+   * interface that says "removed" is claiming more than this did.
+   */
+  async revokeMember(memberDid: string): Promise<void> {
+    await this.rpc({ method: 'wsRevokeMember', handle: this.handle, memberDid });
+  }
+
+  /** Make a member an editor or a viewer. Admin-only. Takes effect on their devices while they are connected. */
+  async setMemberRole(memberDid: string, role: 'editor' | 'viewer'): Promise<void> {
+    await this.rpc({ method: 'wsSetMemberRole', handle: this.handle, memberDid, role });
+  }
+
+  /** Allow or refuse relays for this workspace. Admin-only. Every member's device follows it once it has synced. */
+  async setRelaysAllowed(
+    allow: boolean,
+    only?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }>,
+  ): Promise<void> {
+    await this.rpc({ method: 'wsSetRelaysAllowed', handle: this.handle, allow, ...(only ? { only } : {}) });
+  }
+
+  /** Everyone this workspace has been told is no longer a member, oldest first. */
+  async revokedMembers(): Promise<WireRevocation[]> {
+    const result = (await this.rpc({ method: 'wsRevokedMembers', handle: this.handle })) as WsRevokedMembersResult;
+    return result.revocations;
+  }
+
+  /**
+   * Everyone this device let in, and how each got in, newest first. Admin-only.
+   *
+   * A request's `claimedName` is what the asker typed, not who they are:
+   * anything showing it must show it as their claim.
+   */
+  async listMembers(): Promise<WireMember[]> {
+    const result = (await this.rpc({ method: 'wsListMembers', handle: this.handle })) as WsListMembersResult;
+    return result.members;
+  }
+
+  /** Hear a request arrive: both nonces are in, so it has a code to show. */
+  onRequest(cb: (request: WireRequest) => void): () => void {
+    this.requestListeners.add(cb);
+    return () => this.requestListeners.delete(cb);
+  }
+
+  /** Hear a request stop being pending, and why. */
+  onRequestEnded(cb: (id: string, reason: RequestEnded) => void): () => void {
+    this.requestEndedListeners.add(cb);
+    return () => this.requestEndedListeners.delete(cb);
   }
 
   /**
@@ -230,10 +489,27 @@ export class RemoteWorkspace {
     return res.files.map(f => ({ path: f.path, bytes: hexToBytes(f.bytesHex) }));
   }
 
-  async watchWorkingTree(cb: (path: string, bytes: Uint8Array | null) => void): Promise<() => void> {
+  /** Bring the folder's images and other files level with the log. */
+  async syncFiles(input: SyncFilesInput): Promise<SyncFilesResult> {
+    return (await this.rpc({ method: 'wsSyncFiles', handle: this.handle, ...input })) as SyncFilesResult;
+  }
+
+  async writeBlobBytes(content: Uint8Array): Promise<TrackedFile['ref']> {
+    return (await this.rpc({ method: 'wsWriteBlob', handle: this.handle, bytesHex: bytesToHex(content) })) as TrackedFile['ref'];
+  }
+
+  async readBlobBytes(ref: TrackedFile['ref']): Promise<Uint8Array> {
+    const r = (await this.rpc({ method: 'wsReadBlob', handle: this.handle, ref })) as { bytesHex: string };
+    return hexToBytes(r.bytesHex);
+  }
+
+  async watchWorkingTree(
+    cb: (path: string, bytes: Uint8Array | null) => void,
+    options: { textExtensions?: string[] } = {},
+  ): Promise<() => void> {
     this.workingTreeListeners.add(cb);
     if (this.workingTreeListeners.size === 1) {
-      await this.rpc({ method: 'wsWatch', handle: this.handle, enabled: true });
+      await this.rpc({ method: 'wsWatch', handle: this.handle, enabled: true, ...options });
     }
     return () => {
       this.workingTreeListeners.delete(cb);
@@ -274,10 +550,20 @@ export class RemoteWorkspace {
   private handleMessage(msg: unknown): void {
     if (!msg || typeof msg !== 'object') return;
     if ('event' in msg) {
-      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent;
+      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent | RequestEvent | RequestEndedEvent;
       if (evt.event === 'status' && evt.handle === this.handle) {
         const { event: _event, handle: _handle, ...status } = evt;
+        this._writable = status.writable !== false;
         for (const cb of this.statusListeners) cb(status);
+        return;
+      }
+      if (evt.event === 'request' && evt.handle === this.handle) {
+        const { event: _event, handle: _handle, ...request } = evt;
+        for (const cb of this.requestListeners) cb(request);
+        return;
+      }
+      if (evt.event === 'requestEnded' && evt.handle === this.handle) {
+        for (const cb of this.requestEndedListeners) cb(evt.id, evt.reason);
         return;
       }
       if (evt.event === 'workingTree' && evt.handle === this.handle) {

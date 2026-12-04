@@ -78,7 +78,7 @@ export interface Manifest {
 }
 
 /** The `.workspace/` format version this code writes and opens. */
-export const FORMAT_VERSION = 2;
+export const FORMAT_VERSION = 3;
 
 const DID_KEY_PREFIX = 'did:key:';
 
@@ -170,6 +170,41 @@ const ONE_YEAR_SECONDS = 60 * 60 * 24 * 365;
  */
 function defaultExpiration(): number {
   return Math.floor(Date.now() / 1000) + ONE_YEAR_SECONDS;
+}
+
+/**
+ * Pass a grant on to another device: `holder`'s own delegation (`held`, the
+ * chain it was given) extended by one link to `input.did`, and the key
+ * wrapped to that DID. What comes out is an envelope like any other, whose
+ * chain reads root → holder → recipient.
+ *
+ * The capability must be one `held` covers, and the new link never outlives
+ * the one it extends.
+ */
+export async function delegateEnvelope(
+  input: RecipientInput,
+  holder: Principal,
+  held: Uint8Array,
+): Promise<Envelope> {
+  const parent = await ucanFromBytes(held);
+  if (parent.meta.audience !== holder.did()) {
+    throw new Error(`cannot delegate a grant issued to ${parent.meta.audience} as ${holder.did()}`);
+  }
+  const wanted = input.expiration ?? defaultExpiration();
+  const expiration = parent.meta.expiration === undefined ? wanted : Math.min(wanted, parent.meta.expiration);
+  const ucan = await issueDelegation({
+    issuer: holder,
+    audience: input.did,
+    capabilities: [input.capability],
+    expiration,
+    proofs: [parent],
+  });
+  return {
+    recipient: input.did,
+    resource: input.resource,
+    ucan: await ucanToBytes(ucan),
+    wrappedKey: wrap(input.key, publicKeyFromDid(input.did)),
+  };
 }
 
 /**
@@ -274,11 +309,59 @@ export interface ConsumedBundle {
 export interface ConsumeBundleOptions {
   /** Override "now" in whole seconds — for tests. */
   now?: number;
+  /**
+   * A format version to accept besides `FORMAT_VERSION`: 2, only to update a
+   * single-writer workspace in place (Workspace's migration). Nothing else
+   * reads an older format.
+   */
+  alsoFormat?: number;
 }
 
 export interface ConsumeEnvelopeOptions {
   /** Override "now" in whole seconds — for tests. */
   now?: number;
+}
+
+/**
+ * Check that `manifest` is the one its root signed: this format version, a
+ * valid attestation, every field equal to the signed payload, and an id that
+ * is the root's own key. Throws, saying which, rather than trusting any of it.
+ */
+export function verifyManifest(
+  manifest: Manifest,
+  attestation: SignedAttestation,
+  alsoFormat?: number,
+): void {
+  if (manifest.formatVersion !== FORMAT_VERSION && manifest.formatVersion !== alsoFormat) {
+    throw new Error(
+      `this workspace is format ${String(manifest.formatVersion)}, and this version of Workspace opens format ${FORMAT_VERSION} — recreate it`,
+    );
+  }
+  // Without a valid attestation nothing in the manifest is trustworthy: any
+  // field could have been changed after the root signed it.
+  if (!verifyWorkspaceAttestation(attestation)) {
+    throw new Error('bundle attestation verification failed — refusing to proceed');
+  }
+  // Every field the manifest carries must be the one the root signed.
+  // Otherwise the attestation is for a different workspace, or the manifest
+  // points somewhere the root never did.
+  const signed = attestation.payload;
+  if (
+    signed.workspaceId !== manifest.workspaceId ||
+    signed.createdAt !== manifest.createdAt ||
+    signed.formatVersion !== manifest.formatVersion ||
+    signed.topicId !== manifest.topicId ||
+    !sameLogs(signed.logs, manifest.logs) ||
+    attestation.rootDid !== manifest.rootDid
+  ) {
+    throw new Error(
+      'bundle attestation payload does not match manifest — refusing to proceed',
+    );
+  }
+  // The id is the root's own key, not a value the root chose.
+  if (manifest.workspaceId !== workspaceIdForRoot(manifest.rootDid)) {
+    throw new Error('the workspace id is not its root DID\'s key — refusing to proceed');
+  }
 }
 
 /**
@@ -355,38 +438,8 @@ export async function consumeBundle(
     );
   }
 
-  if (bundle.manifest.formatVersion !== FORMAT_VERSION) {
-    throw new Error(
-      `this workspace is format ${String(bundle.manifest.formatVersion)}, and this version of Workspace opens format ${FORMAT_VERSION} — recreate it`,
-    );
-  }
-
-  // Step 1: verify attestation. Without this, nothing in the bundle is
-  // trustworthy — any field could have been tampered with after distribution.
-  if (!verifyWorkspaceAttestation(bundle.attestation)) {
-    throw new Error('bundle attestation verification failed — refusing to proceed');
-  }
-  // Every field the manifest carries must be the one the root signed.
-  // Otherwise the attestation is for a different workspace, or the manifest
-  // points somewhere the root never did.
-  const signed = bundle.attestation.payload;
-  const { manifest } = bundle;
-  if (
-    signed.workspaceId !== manifest.workspaceId ||
-    signed.createdAt !== manifest.createdAt ||
-    signed.formatVersion !== manifest.formatVersion ||
-    signed.topicId !== manifest.topicId ||
-    !sameLogs(signed.logs, manifest.logs) ||
-    bundle.attestation.rootDid !== manifest.rootDid
-  ) {
-    throw new Error(
-      'bundle attestation payload does not match manifest — refusing to proceed',
-    );
-  }
-  // The id is the root's own key, not a value the root chose.
-  if (manifest.workspaceId !== workspaceIdForRoot(manifest.rootDid)) {
-    throw new Error('the workspace id is not its root DID\'s key — refusing to proceed');
-  }
+  // Step 1: the manifest is the one the root signed.
+  verifyManifest(bundle.manifest, bundle.attestation, opts.alsoFormat);
 
   // Step 2: find envelope.
   const myEnvelope = bundle.envelopes.find((e) => e.recipient === selfDid);
@@ -518,6 +571,65 @@ export { writeBundleFolder, readBundleFolder } from './folder.ts';
 // replicated Hypercore log and scans it for deliveries addressed to a peer.
 export { publishDelivery, scanDeliveries } from './key-delivery.ts';
 export type { Delivery, ScanResult, ScanDeliveriesOptions } from './key-delivery.ts';
+
+// Revocation — the other kind of record the key delivery log carries, saying
+// a device is no longer a member. Forward-only: it stops future connections
+// and never recalls what already replicated.
+export { createRevocation, publishRevocation, revocationHolds, scanRevocations } from './revocations.ts';
+export type { Revocation, ScanRevocationsOptions, ScanRevocationsResult } from './revocations.ts';
+
+// Grant records — how a device holding only a workspace:// link finds the
+// envelope sealed for it, through DHT records.
+export {
+  MAX_ANSWERING,
+  MAX_GRANTS,
+  decodeGrant,
+  decodeGrantIndex,
+  readGrantIndex,
+  encodeGrant,
+  encodeGrantIndex,
+  findGrant,
+  grantTag,
+} from './grants.ts';
+export type { GrantEntry, GrantIndex } from './grants.ts';
+
+// The welcome — the manifest and attestation a member sends a peer it has
+// admitted, for a device that joined from a link.
+export {
+  JOIN_CODE_DIGITS,
+  MAX_REQUEST_NAME,
+  commitmentFor,
+  commitmentHolds,
+  decodeRequestMessage,
+  encodeRequestMessage,
+  envelopeFromGrantMessage,
+  formatJoinCode,
+  joinCode,
+  requestTopicForRoot,
+} from './requests.ts';
+export type {
+  AskMessage,
+  ClaimMessage,
+  ClaimRefusal,
+  RefuseMessage,
+  GrantMessage,
+  NonceMessage,
+  RequestMessage,
+  RevealMessage,
+} from './requests.ts';
+
+// Invite secrets — the bearer token an invite link carries, and the
+// z-base-32 it is written in.
+export {
+  INVITE_SECRET_BYTES,
+  decodeInvite,
+  decodeZBase32,
+  encodeInvite,
+  encodeZBase32,
+  inviteIdFor,
+} from './invites.ts';
+export { MAX_WELCOME_BYTES, decodeWelcome, encodeWelcome } from './welcome.ts';
+export type { Welcome } from './welcome.ts';
 
 // Topic-layer auth (#10) — the connect-time membership gate. Decides whether
 // to accept a swarm connection from a peer presenting a UCAN membership proof.

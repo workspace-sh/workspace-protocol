@@ -20,6 +20,6 @@
 // framing and nothing else (#229).
 
 export { encode, LineDecoder } from './framing.ts';
-export type { Transport } from './transport.ts';
+export type { Transport } from './transport-contract.ts';
 export { NodeTransport } from './transport.node.ts';
 export type { NodeTransportOptions } from './transport.node.ts';

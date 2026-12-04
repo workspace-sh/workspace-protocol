@@ -52,6 +52,9 @@ export function encryptedLog(log: Log, key: Uint8Array): Log {
     get length(): number {
       return log.length;
     },
+    get unshared(): number | undefined {
+      return log.unshared;
+    },
     get contiguousLength(): number | undefined {
       return log.contiguousLength;
     },

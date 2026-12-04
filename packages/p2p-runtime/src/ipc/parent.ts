@@ -19,7 +19,7 @@ import type {
 import { encode } from './framing.ts';
 import { NodeTransport } from './transport.node.ts';
 import type { NodeTransportOptions } from './transport.node.ts';
-import type { Transport } from './transport.ts';
+import type { Transport } from './transport-contract.ts';
 import type {
   AppendBlockResult,
   AppendEvent,
@@ -252,5 +252,5 @@ function bytesToHex(b: Uint8Array): string {
 
 // Re-export types so callers that only import from parent.ts get them.
 export type { LogHandleResult, AppendEvent, InitResult, OkResult };
-export type { Transport } from './transport.ts';
+export type { Transport } from './transport-contract.ts';
 export type { NodeTransportOptions } from './transport.node.ts';

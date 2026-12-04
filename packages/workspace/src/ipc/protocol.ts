@@ -22,7 +22,22 @@ export type Response =
   | { id: number; ok: true; result: unknown }
   | { id: number; ok: false; error: { message: string } };
 
-export type Event = ChangeEvent | WorkingTreeEvent | StatusEvent;
+import type { SyncFilesInput, TrackedFile } from '../files-types.ts';
+import type { Admission, AskStage, JoinStage, RequestEnded } from '../types.ts';
+
+// Re-exported because the per-platform clients speak this protocol and should
+// not reach past it into the package root, which pulls in fs, sodium and UCAN.
+export type { AskStage, JoinStage, RequestEnded };
+
+export type Event =
+  | ChangeEvent
+  | WorkingTreeEvent
+  | StatusEvent
+  | JoinProgressEvent
+  | RequestEvent
+  | RequestEndedEvent
+  | AskProgressEvent
+  | AskCodeEvent;
 export interface ChangeEvent {
   event: 'change';
   handle: string;
@@ -45,8 +60,78 @@ export interface StatusEvent {
   event: 'status';
   handle: string;
   peers: number;
+  /**
+   * Which peers, by their handshake-proven keys, hex. Additive: a client that
+   * predates it ignores the field, and an older child sends none.
+   */
+  peerKeys?: Hex[];
+  /** How each of those peers is reached, by the same key. Additive, like `peerKeys`. */
+  peerRoutes?: Record<Hex, 'local' | 'internet' | 'relay' | 'unknown'>;
+  /** Which relay each relayed peer is reached through, by the same key: its URL. Additive. */
+  peerRelays?: Record<Hex, string>;
+  /** The workspace's rule on relays, set by its admin. Additive. */
+  relays?: 'allowed' | 'listed' | 'direct-only';
+  /** The only relays allowed, when `relays` is `listed`. Additive. */
+  relayList?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }>;
   announce: 'pending' | 'announced' | 'failed' | 'local-only';
   writable: boolean;
+  /**
+   * What this device may do, once its admission has reached it. Additive:
+   * absent from an older child. See `WorkspaceStatus.role`.
+   */
+  role?: 'editor' | 'viewer';
+  /**
+   * When this device's access was revoked, epoch ms, once it has read that.
+   * Additive: absent from an older child, and absent too for a device revoked
+   * while offline — see `WorkspaceStatus.accessRevokedAt`.
+   */
+  accessRevokedAt?: number;
+}
+
+/** A join named by `joinId` reached `stage`. */
+export interface JoinProgressEvent {
+  event: 'joinProgress';
+  joinId: string;
+  stage: JoinStage;
+}
+
+/**
+ * A workspace an admin is answering requests on heard one
+ * (docs/permissions/join-by-link.md § Requesting access). `name` is the asker's own
+ * words — quote it, never present it as an identity. `code` is the six
+ * digits to compare with them over a channel already shared.
+ */
+export interface RequestEvent {
+  event: 'request';
+  handle: string;
+  /** The asking device's key, hex. Stable across a device asking again. */
+  id: string;
+  did: string;
+  name: string;
+  code: string;
+  at: number;
+}
+
+/** A request named by `handle` + `id` is no longer pending, and why. */
+export interface RequestEndedEvent {
+  event: 'requestEnded';
+  handle: string;
+  id: string;
+  reason: RequestEnded;
+}
+
+/** An ask named by `askId` reached `stage`. */
+export interface AskProgressEvent {
+  event: 'askProgress';
+  askId: string;
+  stage: AskStage;
+}
+
+/** An ask named by `askId` has the six digits to show. This is the cue to show them. */
+export interface AskCodeEvent {
+  event: 'askCode';
+  askId: string;
+  code: string;
 }
 
 export type ChildToParent = Response | Event;
@@ -59,12 +144,38 @@ export type ParentToChild = Request;
 export type Method =
   | 'wsCreate'
   | 'wsOpen'
+  | 'wsJoin'
+  | 'wsJoinCancel'
+  | 'wsAskToJoin'
+  | 'wsAskCancel'
   | 'wsInvite'
+  | 'wsRequestsEnabled'
+  | 'wsRequestList'
+  | 'wsRequestRespond'
+  | 'wsCreateInvite'
+  | 'wsListInvites'
+  | 'wsRevokeInvite'
+  | 'wsRevokeMember'
+  | 'wsSetMemberRole'
+  | 'wsSetRelaysAllowed'
+  | 'wsRevokedMembers'
+  | 'wsListMembers'
   | 'wsWrite'
   | 'wsEntries'
+  | 'wsAuthoredEntries'
+  | 'wsDeviceNames'
+  | 'wsSetDeviceName'
+  | 'wsCertificate'
+  | 'wsSetPerson'
+  | 'wsClearPerson'
+  | 'wsPeople'
+  | 'wsGrantDevice'
   | 'wsFlush'
   | 'wsWatch'
   | 'wsList'
+  | 'wsSyncFiles'
+  | 'wsWriteBlob'
+  | 'wsReadBlob'
   | 'wsStatus'
   | 'wsClose';
 
@@ -91,6 +202,8 @@ export type Params =
       storage: string;
       /** Private DHT bootstrap nodes. Omit for the public DHT (production). */
       bootstrap?: BootstrapNode[];
+      /** Relays this device allows, in order; the child's own list when absent. */
+      relays?: string[];
     }
   | {
       method: 'wsOpen';
@@ -100,13 +213,132 @@ export type Params =
       rootSeedHex?: Hex;
       storage: string;
       bootstrap?: BootstrapNode[];
+      /** Relays this device allows, in order; the child's own list when absent. */
+      relays?: string[];
     }
-  | { method: 'wsInvite'; handle: string; recipientDid: string }
+  | {
+      method: 'wsJoin';
+      /** `workspace://v1/<id>`. */
+      link: string;
+      /** Where to make the workspace folder. */
+      folder: string;
+      identitySeedHex: Hex;
+      storage: string;
+      bootstrap?: BootstrapNode[];
+      /** Relays this device allows, in order; the child's own list when absent. */
+      relays?: string[];
+      /** This device's grant, when a linked device already made one: the DHT is not asked. */
+      grant?: WireGrant;
+      timeoutMs?: number;
+      /** See `WorkspaceJoinOptions.waitForMemberMs`; `null` waits until cancelled. */
+      waitForMemberMs?: number | null;
+      /** Names this join in `joinProgress` events and `wsJoinCancel`. Without one, neither is available. */
+      joinId?: string;
+    }
+  /** Stop the join named `joinId`. It fails with `JOIN_CANCELLED`. */
+  | { method: 'wsJoinCancel'; joinId: string }
+  | {
+      method: 'wsAskToJoin';
+      /** `workspace://v1/<id>` — the plain link, no invite needed. */
+      link: string;
+      /** Where to make the workspace folder. */
+      folder: string;
+      identitySeedHex: Hex;
+      /** What to call this device in the request. The asker's own words. */
+      name: string;
+      storage: string;
+      bootstrap?: BootstrapNode[];
+      /** Relays this device allows, in order; the child's own list when absent. */
+      relays?: string[];
+      timeoutMs?: number;
+      /** Names this ask in `askProgress`/`askCode` events and `wsAskCancel`. Without one, neither is available. */
+      askId?: string;
+      /**
+       * A bearer invite from the link's `#invite=` fragment, **as the link
+       * spells it** — z-base-32 text, not bytes.
+       *
+       * Given, this presents the invite rather than opening a request: no
+       * code to compare, and no `askCode` event, because whoever handed out
+       * the link has already decided.
+       *
+       * Text rather than hex, which is the opposite of `identitySeedHex` and
+       * `rootSeedHex` beside it, for a reason worth stating. Those are bytes
+       * the app already holds. An invite is text the app read out of a URL,
+       * so hexing it would mean decoding it first — and the only strict
+       * decoder lives in `portable-bootstrap`, which reaches sodium and Bare
+       * builtins. Asking an app to decode this drags native crypto across a
+       * bundler that cannot have it, to produce bytes this side turns
+       * straight back. The child already links the canonical decoder.
+       *
+       * It matters more than tidiness for a bearer token: every near-miss —
+       * a character outside the alphabet, a non-canonical spelling, the
+       * wrong length — must refuse rather than guess, and that judgement
+       * belongs next to the thing that knows what a valid invite is, in one
+       * copy.
+       */
+      invite?: string;
+      /** Ask into a copy of this workspace already in `folder`. See WorkspaceAskOptions. */
+      again?: boolean;
+    }
+  /** Stop the ask named `askId`. It fails with `JOIN_CANCELLED`. */
+  | { method: 'wsAskCancel'; askId: string }
+  | { method: 'wsInvite'; handle: string; recipientDid: string; role?: 'editor' | 'viewer' }
+  /** Start or stop answering requests to join. Admin-only. */
+  | { method: 'wsRequestsEnabled'; handle: string; enabled: boolean }
+  /** Requests currently waiting to be answered, oldest first. */
+  | { method: 'wsRequestList'; handle: string }
+  /** Accept seals and sends a grant; decline sends nothing. */
+  | { method: 'wsRequestRespond'; handle: string; id: string; decision: 'accept' | 'decline' }
+  /** Mint an invite link. Admin-only. The secret exists only in the link it returns. */
+  | {
+      method: 'wsCreateInvite';
+      handle: string;
+      /** How many times it may be claimed. Default single-use. */
+      uses?: number;
+      /** How long it lasts, ms. Default seven days. */
+      expiresInMs?: number;
+      /** The admin's own words, so a list of invites can be told apart. */
+      label?: string;
+      /** What whoever claims it may do. Default editor. */
+      role?: 'editor' | 'viewer';
+    }
+  /** Invites still worth showing, newest first. Never their secrets. */
+  | { method: 'wsListInvites'; handle: string }
+  /** Take back an invite nobody has claimed yet. Admin-only. */
+  | { method: 'wsRevokeInvite'; handle: string; id: string }
+  /** Stop admitting a device. Admin-only, and forward-only — see `Workspace.revokeMember`. */
+  | { method: 'wsRevokeMember'; handle: string; memberDid: string }
+  /** Make a member an editor or a viewer. Admin-only. See `Workspace.setMemberRole`. */
+  | { method: 'wsSetMemberRole'; handle: string; memberDid: string; role: 'editor' | 'viewer' }
+  /** Allow or refuse relays for the workspace. Admin-only. See `Workspace.setRelaysAllowed`. */
+  | { method: 'wsSetRelaysAllowed'; handle: string; allow: boolean; only?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }> }
+  /** Everyone this workspace has been told is no longer a member, oldest first. */
+  | { method: 'wsRevokedMembers'; handle: string }
+  /** Everyone this device let in and how each got in, newest first. Admin-only. */
+  | { method: 'wsListMembers'; handle: string }
   | { method: 'wsWrite'; handle: string; entryHex: Hex }
   | { method: 'wsEntries'; handle: string }
+  /** Every entry with the writer key it came from, and this device's own writer key. */
+  | { method: 'wsAuthoredEntries'; handle: string }
+  /** What each writer's device calls itself, by writer key. */
+  | { method: 'wsDeviceNames'; handle: string }
+  /** Name this device for the others (nothing appended when unchanged). */
+  | { method: 'wsSetDeviceName'; handle: string; name: string }
+  /** This device's own grant in the workspace, base64. */
+  | { method: 'wsCertificate'; handle: string }
+  /** Say whose device this is: the person, their certificate for it, and their name. */
+  | { method: 'wsSetPerson'; handle: string; person: string; cert: string; name: string }
+  | { method: 'wsClearPerson'; handle: string }
+  /** Whose device each writer is, and what each person goes by. */
+  | { method: 'wsPeople'; handle: string }
+  /** Make a grant for another device of the person at this one. */
+  | { method: 'wsGrantDevice'; handle: string; did: string }
   | { method: 'wsFlush'; handle: string }
-  | { method: 'wsWatch'; handle: string; enabled: boolean }
+  | { method: 'wsWatch'; handle: string; enabled: boolean; textExtensions?: string[] }
   | { method: 'wsList'; handle: string; extensions?: string[] }
+  | ({ method: 'wsSyncFiles'; handle: string } & SyncFilesInput)
+  | { method: 'wsWriteBlob'; handle: string; bytesHex: string }
+  | { method: 'wsReadBlob'; handle: string; ref: TrackedFile['ref'] }
   | { method: 'wsStatus'; handle: string }
   | { method: 'wsClose'; handle: string };
 
@@ -122,14 +354,128 @@ export interface WsInfoResult {
   length: number;
 }
 export type WsStatusResult = Omit<StatusEvent, 'event' | 'handle'>;
+export interface WsJoinCancelResult {
+  /** False when no join by that id was running: it had already finished. */
+  cancelled: boolean;
+}
+export interface WsAskCancelResult {
+  /** False when no ask by that id was running: it had already finished. */
+  cancelled: boolean;
+}
 export interface WsInviteResult {
   ok: true;
+}
+export interface WsRequestsEnabledResult {
+  enabled: boolean;
+}
+/** One request over the wire — the same shape `RequestEvent` carries, minus `handle`. */
+export interface WireRequest {
+  id: string;
+  did: string;
+  name: string;
+  code: string;
+  at: number;
+}
+export interface WsRequestListResult {
+  requests: WireRequest[];
+}
+export interface WsRequestRespondResult {
+  ok: true;
+}
+/** One invite over the wire. Carries no secret — the store does not hold one. */
+export interface WireInvite {
+  id: string;
+  createdAt: number;
+  expiresAt: number;
+  usesLeft: number;
+  revoked: boolean;
+  label?: string;
+  /** Absent is an editor. */
+  role?: 'editor' | 'viewer';
+}
+export interface WsCreateInviteResult {
+  /**
+   * The workspace link with the invite on it.
+   *
+   * The only copy of the secret. This device keeps its hash, so an invite
+   * shown once cannot be shown again — Copy Invite Link mints a new one.
+   */
+  link: string;
+  invite: WireInvite;
+}
+export interface WsListInvitesResult {
+  invites: WireInvite[];
+}
+export interface WsRevokeInviteResult {
+  /** False when there was no such invite to take back. */
+  revoked: boolean;
+}
+export interface WsSetMemberRoleResult {
+  ok: true;
+}
+export interface WsSetRelaysAllowedResult {
+  ok: true;
+}
+export interface WsRevokeMemberResult {
+  ok: true;
+}
+/** One revocation over the wire, without the signature a caller cannot check anyway. */
+export interface WireRevocation {
+  subject: string;
+  at: number;
+}
+export interface WsRevokedMembersResult {
+  revocations: WireRevocation[];
+}
+export interface WireMember {
+  did: string;
+  /** How it got in. Absent for a member admitted before this was recorded. */
+  admission?: Admission;
+  /** When it was let in, epoch ms, when that is known. */
+  at?: number;
+  /** When it was revoked, epoch ms. Refused from its next connection, not before. */
+  revokedAt?: number;
+  /** Whether a device of theirs writes yet (multi-writer plan § 3.3). */
+  writes?: boolean;
+  /** What it may do. Additive: absent from an older child, which had only editors. */
+  role?: 'editor' | 'viewer';
+}
+export interface WsListMembersResult {
+  members: WireMember[];
 }
 export interface WsWriteResult {
   ok: true;
 }
 export interface WsEntriesResult {
   entriesHex: Hex[];
+}
+export interface WsAuthoredEntriesResult {
+  entries: Array<{ hex: Hex; by?: string }>;
+  writerKey: string;
+}
+export interface WsDeviceNamesResult {
+  names: Record<string, string>;
+}
+export interface WsCertificateResult {
+  cert: string;
+}
+export interface WsPeopleResult {
+  devices: Record<string, { did: string; person: string }>;
+  names: Record<string, string>;
+  authorship: {
+    names: Array<{ key: string; name: string; at: number }>;
+    bindings: Array<{ key: string; person: string | null; name: string; at: number }>;
+  };
+}
+/** A grant as it travels: an envelope with its bytes in base64. */
+export interface WireGrant {
+  recipient: string;
+  resource: string;
+  ucan: string;
+  wrappedKey: string;
+}
+export interface WsGrantDeviceResult {
+  grant: WireGrant;
 }
 export interface WsWatchResult {
   watching: boolean;

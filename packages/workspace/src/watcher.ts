@@ -58,6 +58,13 @@ export interface WatchOptions {
    * write is ingested as several partial copies.
    */
   stableReads?: number;
+  /**
+   * Extensions whose contents the consumer reads. A file with any other is
+   * reported with empty bytes and never read: the file pass handles those from
+   * disk in chunks, and one read here would put a whole video in memory, then
+   * send it across the app's bridge as hex. Omit to read everything.
+   */
+  textExtensions?: readonly string[];
 }
 
 const DEFAULT_DEBOUNCE_MS = 200;
@@ -109,8 +116,15 @@ export function watchWorkingTree(
   const lastDigest = new Map<string, string | null>();
   let stopped = false;
 
-  const report = (change: WorkingTreeChange): void => {
-    const digest = change.bytes === null ? null : sha256Hex(change.bytes);
+  const textExtensions = options.textExtensions?.map(e => e.toLowerCase());
+  const readsContents = (relPath: string): boolean => {
+    if (textExtensions === undefined) return true;
+    const lower = relPath.toLowerCase();
+    return textExtensions.some(e => lower.endsWith(e));
+  };
+
+  const report = (change: WorkingTreeChange, version?: string): void => {
+    const digest = change.bytes === null ? null : version ?? sha256Hex(change.bytes);
     if (lastDigest.has(change.path) && lastDigest.get(change.path) === digest) return;
     lastDigest.set(change.path, digest);
     onChange(change);
@@ -137,6 +151,7 @@ export function watchWorkingTree(
     // Size stabilisation. A file still being written reports a different
     // size each time; only report once it has held steady.
     let lastSize = -1;
+    let lastModified = 0;
     let steady = 0;
     for (;;) {
       let size: number;
@@ -144,6 +159,7 @@ export function watchWorkingTree(
         const st = await stat(absPath);
         if (st.isDirectory()) return; // directories are not documents
         size = st.size;
+        lastModified = st.mtimeMs;
       } catch (err) {
         // Gone: a delete, or the temp half of an atomic save. The caller
         // decides what that means — and because it decides "deleted", only a
@@ -159,6 +175,11 @@ export function watchWorkingTree(
       }
       await new Promise(resolve => setTimeout(resolve, debounceMs));
       if (stopped) return;
+    }
+
+    if (!readsContents(relPath)) {
+      if (!stopped) report({ path: relPath, bytes: new Uint8Array(0) }, `${lastSize}:${lastModified}`);
+      return;
     }
 
     try {
