@@ -21,6 +21,7 @@
 //   - toBytes / fromBytes — transport-friendly serialisation
 //   - chainHolders — every DID a chain passed through, the root first
 //   - WHOLE_SECOND_FLOOR — UCAN times are whole seconds
+//   - issueShareGrant / checkShareGrant — the grant behind a share link
 
 import * as dagCbor from '@ipld/dag-cbor';
 import { hashes as ed25519Hashes } from '@noble/ed25519';
@@ -408,4 +409,94 @@ export async function fromBytes(bytes: Uint8Array): Promise<DelegationToken> {
     }
   }
   return tokenFromChain(chain);
+}
+
+// ---------------------------------------------------------------------------
+// Share grants
+// ---------------------------------------------------------------------------
+//
+// A share grant lets one guest key read, or read and edit, what a device
+// shares, until it expires. The sharing device is the root authority over its
+// own shares: it issues the grant straight to the guest's DID, and it is the
+// only party that checks it, on its own device, against its own record of the
+// share. The grant names the share, never its files: which paths it covers is
+// the sharer's record, so nothing in a link can widen it.
+
+/** What a share grant lets its holder do. */
+export type ShareAccess = 'view' | 'edit';
+
+const SHARE_CAN: Record<ShareAccess, string> = { view: 'share/view', edit: 'share/edit' };
+
+/** The resource a share grant names. */
+export function shareResource(id: string): string {
+  return `share://v1/${id}`;
+}
+
+export interface ShareGrantOptions {
+  /** The sharing device's principal: the root authority over its shares. */
+  readonly sharer: Principal;
+  /** The guest the grant is for. */
+  readonly guest: Did;
+  /** The share's id. */
+  readonly id: string;
+  readonly access: ShareAccess;
+  /** When the grant stops working, in milliseconds since epoch. Omit for none. */
+  readonly expiresAt?: number | null;
+}
+
+/** Sign a share grant, as bytes for a link. */
+export async function issueShareGrant(opts: ShareGrantOptions): Promise<Uint8Array> {
+  const token = await issueDelegation({
+    issuer: opts.sharer,
+    audience: opts.guest,
+    capabilities: [{ can: SHARE_CAN[opts.access], with: shareResource(opts.id) }],
+    ...(opts.expiresAt === undefined || opts.expiresAt === null
+      ? {}
+      : { expiration: Math.floor(opts.expiresAt / 1000) }),
+  });
+  return toBytes(token);
+}
+
+export interface CheckShareGrantOptions {
+  /** The sharing device's DID; the grant must be its own. */
+  readonly sharer: Did;
+  /** The guest on the other end of the connection; the grant must name it. */
+  readonly guest: Did;
+  /** The share the connection asks for. */
+  readonly id: string;
+  /** Now, in milliseconds since epoch. */
+  readonly now?: number;
+}
+
+export type ShareGrantResult =
+  | { ok: true; access: ShareAccess; expiresAt: number | null }
+  | { ok: false; error: string; expired: boolean };
+
+/**
+ * Check a share grant on the sharing device: signed by this device, straight
+ * to this guest (never passed on), for this share, and not expired.
+ */
+export async function checkShareGrant(bytes: Uint8Array, opts: CheckShareGrantOptions): Promise<ShareGrantResult> {
+  let token: DelegationToken;
+  try {
+    token = await fromBytes(bytes);
+  } catch (error) {
+    return { ok: false, error: (error as Error).message, expired: false };
+  }
+  const resource = shareResource(opts.id);
+  const result = await validateDelegation(token, {
+    rootForResource: (r) => (r === resource ? opts.sharer : null),
+    ...(opts.now === undefined ? {} : { now: Math.floor(opts.now / 1000) }),
+  });
+  if (!result.ok) return { ok: false, error: result.error, expired: /expired/.test(result.error) };
+  if (result.audience !== opts.guest) {
+    return { ok: false, error: 'the grant is for another guest', expired: false };
+  }
+  if (chainHolders(token).length !== 2) {
+    return { ok: false, error: 'a share grant cannot be passed on', expired: false };
+  }
+  const access = (Object.keys(SHARE_CAN) as ShareAccess[]).find((a) => SHARE_CAN[a] === result.capability.can);
+  if (!access) return { ok: false, error: `not a share grant: ${result.capability.can}`, expired: false };
+  const exp = token.meta.expiration;
+  return { ok: true, access, expiresAt: exp === undefined ? null : exp * 1000 };
 }
