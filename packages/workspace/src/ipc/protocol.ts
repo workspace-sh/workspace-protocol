@@ -197,7 +197,8 @@ export type Method =
   | 'wsClose'
   | 'wsShare'
   | 'wsShareRevoke'
-  | 'wsShareSaved';
+  | 'wsShareSaved'
+  | 'wsShareChanged';
 
 export interface BootstrapNode {
   host: string;
@@ -383,7 +384,12 @@ export type Params =
   /** Turn a live share off: its guest is told, and its link stops working. */
   | { method: 'wsShareRevoke'; id: string }
   /** The app's answer to a `shareSave` event: saved, or why not. */
-  | { method: 'wsShareSaved'; saveId: number; error?: string };
+  | { method: 'wsShareSaved'; saveId: number; error?: string }
+  /**
+   * A file changed on this device (`path` absolute): its guests are told. Only
+   * where the child can't watch the folder itself, as on iOS.
+   */
+  | { method: 'wsShareChanged'; path: string };
 
 // Per-method response result shapes.
 export interface WsInfoResult {

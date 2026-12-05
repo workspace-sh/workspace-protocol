@@ -557,6 +557,14 @@ export class RemoteWorkspace {
   }
 
   /**
+   * Tell the guests of this device's links that the file at `path` (absolute)
+   * changed. For a child that can't watch the folder itself, as on iOS.
+   */
+  async shareChanged(path: string): Promise<void> {
+    await this.rpc({ method: 'wsShareChanged', path });
+  }
+
+  /**
    * How this app saves what a live share's guest wrote: as its own edit, the
    * way it saves any, made to `basedOn` (null when the guest read nothing
    * first). A rejection reaches the guest as a failed save.
