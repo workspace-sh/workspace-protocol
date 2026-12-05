@@ -72,8 +72,10 @@ export function folderFs(folder: string): ShareFs {
     async stamp(path) {
       const real = await inside(path);
       if (real === null) return null;
+      // Nanoseconds where the host has them (Node); Bare's stat has milliseconds only.
       const s = await stat(real, { bigint: true });
-      return s.isFile() ? `${s.size}:${s.mtimeNs}:${s.ino}` : null;
+      const time = (s as { mtimeNs?: bigint }).mtimeNs ?? s.mtimeMs;
+      return s.isFile() ? `${s.size}:${time}:${s.ino}` : null;
     },
     async readRange(path, start, bytes) {
       const real = await inside(path);
@@ -97,7 +99,7 @@ export function folderFs(folder: string): ShareFs {
     },
     async writeBytes(path, bytes) {
       const full = await target(path);
-      const staging = `${full}.share-${process.pid}-${Date.now()}.tmp`;
+      const staging = `${full}.share-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`;
       await writeFile(staging, bytes);
       await rename(staging, full);
     },

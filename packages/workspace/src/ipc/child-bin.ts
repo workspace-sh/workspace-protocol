@@ -14,7 +14,7 @@
 // (../relays.ts).
 
 import { BOOTSTRAP_ENV, parseBootstrap } from './bootstrap.ts';
-import { WorkspaceChild } from './child.ts';
+import { WorkspaceChild, type StartSharing } from './child.ts';
 import { RELAYS_ENV, parseRelays } from '../relays.ts';
 
 const bootstrap = parseBootstrap(process.env[BOOTSTRAP_ENV]);
@@ -27,11 +27,14 @@ if (bootstrap !== undefined) {
 const relays = parseRelays(process.env[RELAYS_ENV], { privateDht: bootstrap !== undefined });
 process.stderr.write(`[ws-child] relays: ${relays.length === 0 ? 'none' : relays.join(', ')}\n`);
 
+/** Live share's sharing side (./share-host.ts), loaded on the first share. */
+const startSharing: StartSharing = async (opts) => (await import('./share-host.ts')).sharingHost()(opts);
+
 const child = new WorkspaceChild(
   (s) => {
     process.stdout.write(s);
   },
-  { bootstrap, relays },
+  { bootstrap, relays, startSharing },
 );
 
 process.stdin.setEncoding('utf8');

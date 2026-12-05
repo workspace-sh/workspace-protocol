@@ -37,7 +37,24 @@ export type Event =
   | RequestEvent
   | RequestEndedEvent
   | AskProgressEvent
-  | AskCodeEvent;
+  | AskCodeEvent
+  | ShareSaveEvent;
+/**
+ * A guest of a live share saved a shared file (`wsShare`). The app saves it as
+ * its own edit, the way it saves any (`writeDocument` with `basedOn`), then
+ * answers with `wsShareSaved` and this `saveId`. `path` is absolute.
+ * `basedOnHex`: what the guest's edit was made to, or null when it read
+ * nothing first.
+ */
+export interface ShareSaveEvent {
+  event: 'shareSave';
+  handle: string;
+  saveId: number;
+  path: string;
+  bytesHex: Hex;
+  basedOnHex: Hex | null;
+}
+
 export interface ChangeEvent {
   event: 'change';
   handle: string;
@@ -177,7 +194,11 @@ export type Method =
   | 'wsWriteBlob'
   | 'wsReadBlob'
   | 'wsStatus'
-  | 'wsClose';
+  | 'wsClose'
+  | 'wsShare'
+  | 'wsShareRevoke'
+  | 'wsShareSaved'
+  | 'wsShareChanged';
 
 export interface BootstrapNode {
   host: string;
@@ -340,7 +361,35 @@ export type Params =
   | { method: 'wsWriteBlob'; handle: string; bytesHex: string }
   | { method: 'wsReadBlob'; handle: string; ref: TrackedFile['ref'] }
   | { method: 'wsStatus'; handle: string }
-  | { method: 'wsClose'; handle: string };
+  | { method: 'wsClose'; handle: string }
+  /**
+   * Share one file of an open workspace live, through a relay, to one person:
+   * the link the web client opens (docs/network/live-share.md). Each call makes
+   * a new link; several people on one file each get their own. `folder` and
+   * `identitySeedHex` are the workspace's, as sent to open it; `path` is
+   * absolute and inside `folder`. `relay`: the relay to hold it at, by
+   * default the first of this child's.
+   */
+  | {
+      method: 'wsShare';
+      handle: string;
+      folder: string;
+      identitySeedHex: Hex;
+      path: string;
+      access: 'view' | 'edit';
+      /** Milliseconds since epoch, or null for no end. */
+      expiresAt: number | null;
+      relay?: string;
+    }
+  /** Turn a live share off: its guest is told, and its link stops working. */
+  | { method: 'wsShareRevoke'; id: string }
+  /** The app's answer to a `shareSave` event: saved, or why not. */
+  | { method: 'wsShareSaved'; saveId: number; error?: string }
+  /**
+   * A file changed on this device (`path` absolute): its guests are told. Only
+   * where the child can't watch the folder itself, as on iOS.
+   */
+  | { method: 'wsShareChanged'; path: string };
 
 // Per-method response result shapes.
 export interface WsInfoResult {
@@ -354,6 +403,12 @@ export interface WsInfoResult {
   length: number;
 }
 export type WsStatusResult = Omit<StatusEvent, 'event' | 'handle'>;
+export interface WsShareResult {
+  /** Names the share for `wsShareRevoke`. */
+  id: string;
+  /** What follows `#share=` in the web client's address. */
+  fragment: string;
+}
 export interface WsJoinCancelResult {
   /** False when no join by that id was running: it had already finished. */
   cancelled: boolean;

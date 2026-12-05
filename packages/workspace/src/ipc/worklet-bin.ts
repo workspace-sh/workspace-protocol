@@ -29,6 +29,7 @@ import b4a from 'b4a';
 
 import { WorkspaceChild } from './child.ts';
 import { bareRelaySocket } from './bare-relay-socket.ts';
+import { sharingHost } from './share-host.ts';
 import { WORKSPACE_RELAYS } from '../relays.ts';
 
 declare const BareKit: {
@@ -49,7 +50,7 @@ const child = new WorkspaceChild(
   (s) => {
     BareKit.IPC.write(s);
   },
-  { relays, relaySocket: bareRelaySocket },
+  { relays, relaySocket: bareRelaySocket, startSharing: sharingHost({ socket: bareRelaySocket, watch: false }) },
 );
 
 BareKit.IPC.on('data', (data) => {
