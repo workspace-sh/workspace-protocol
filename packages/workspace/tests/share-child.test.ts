@@ -99,6 +99,13 @@ test('an app shares a file through its child, and saves what each guest wrote as
     assert.equal(await closed, 'revoked');
     assert.equal(await b.fs.readText('plan.md'), 'b’s edit');
 
+    // Where the child can't watch the folder (iOS), the app says what changed.
+    const heardByB = new Promise<string>((resolve) => b.onChanged(resolve));
+    writeFileSync(join(folder, 'plan.md'), 'the sharer’s edit');
+    assert.equal((await call({ method: 'wsShareChanged', path: join(folder, 'plan.md') })).ok, true);
+    assert.equal(await heardByB, 'plan.md');
+    assert.equal(await b.fs.readText('plan.md'), 'the sharer’s edit');
+
     // Only a file in the workspace's folder.
     const outside = await call({ method: 'wsShare', handle, folder, identitySeedHex: hex(seed), path: join(base, 'other.md'), access: 'view', expiresAt: null });
     assert.equal(outside.ok, false);

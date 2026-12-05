@@ -84,6 +84,8 @@ export interface ChildSharing {
     fragment: string;
     revoke(): void;
   }>;
+  /** A file changed on this device, `path` relative to the folder: its guests are told. */
+  changed(path: string): void;
   close(): Promise<void>;
 }
 
@@ -123,7 +125,7 @@ export class WorkspaceChild {
   /** Live share's sharing side, where this platform runs it. */
   private startSharing: StartSharing | undefined;
   /** Sharing, by folder and identity, and which handle's events its saves go to. */
-  private sharings = new Map<string, { sharing: Promise<ChildSharing>; handle: string }>();
+  private sharings = new Map<string, { sharing: Promise<ChildSharing>; handle: string; folder: string }>();
   /** Live shares, by id. */
   private shares = new Map<string, { revoke(): void }>();
   /** Guests' saves waiting for the app's answer, by `saveId`. */
@@ -540,6 +542,7 @@ export class WorkspaceChild {
           const handle = params.handle;
           held = {
             handle,
+            folder,
             sharing: startSharing({
               seed: hexToBytes(params.identitySeedHex),
               relay,
@@ -561,6 +564,14 @@ export class WorkspaceChild {
       case 'wsShareRevoke': {
         this.shares.get(params.id)?.revoke();
         this.shares.delete(params.id);
+        return {};
+      }
+      case 'wsShareChanged': {
+        for (const held of this.sharings.values()) {
+          if (!params.path.startsWith(held.folder + '/')) continue;
+          const path = params.path.slice(held.folder.length + 1);
+          held.sharing.then((s) => s.changed(path)).catch(() => {});
+        }
         return {};
       }
       case 'wsShareSaved': {

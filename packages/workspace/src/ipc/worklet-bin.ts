@@ -50,7 +50,7 @@ const child = new WorkspaceChild(
   (s) => {
     BareKit.IPC.write(s);
   },
-  { relays, relaySocket: bareRelaySocket, startSharing: sharingHost(bareRelaySocket) },
+  { relays, relaySocket: bareRelaySocket, startSharing: sharingHost({ socket: bareRelaySocket, watch: false }) },
 );
 
 BareKit.IPC.on('data', (data) => {
