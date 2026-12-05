@@ -45,6 +45,7 @@
     }
   },
   "_imports_note": "Host builtins, mapped per host. Under Bare there is no `fs` builtin — `bare-fs` IS the filesystem module — so this is correct resolution rather than a workaround, and the `bare` condition scopes it to that host. watcher.ts imports these unprefixed and relies on this map; it previously relied on the GLOBAL bare-pack override instead, which works only while this package is bundled by this repo's own build (#335).",
+  "_share_note": "@workspace.sh/share is a dev dependency, though the child and the worklet load it: it depends on this package, and listed as a dependency the cycle sends bare-link (react-native-bare-kit's addon linker) round it thousands of times, which left an addon without its iOS Simulator slice. Workspaces install dev dependencies, so it resolves either way.",
   "imports": {
     "fs": {
       "bare": "bare-fs",
@@ -71,7 +72,6 @@
     "@noble/ed25519": "^3.2.0",
     "@workspace.sh/p2p-runtime": "*",
     "@workspace.sh/portable-bootstrap": "*",
-    "@workspace.sh/share": "*",
     "@workspace.sh/ucan-boundary": "*",
     "b4a": "1.8.0",
     "bare-abort-controller": "^1.1.2",
@@ -83,6 +83,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.9.0",
+    "@workspace.sh/share": "*",
     "typescript": "^5.6.0"
   }
 }
