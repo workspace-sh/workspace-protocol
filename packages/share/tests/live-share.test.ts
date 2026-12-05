@@ -209,3 +209,76 @@ test('a guest key gets the share protocol only, never replication', async () => 
   conn.destroy();
   share.revoke();
 });
+
+test('two links to one file: both guests are in at once, and each hears of the other’s save', async () => {
+  await writeFile(join(folder, 'notes', 'together.md'), 'start');
+  const s = await sharing();
+  const a = await s.share({ paths: ['notes/together.md'], access: 'edit', expiresAt: null });
+  const b = await s.share({ paths: ['notes/together.md'], access: 'edit', expiresAt: null });
+  const one = await connect(a.fragment, opts);
+  const two = await connect(b.fragment, opts);
+  try {
+    assert.equal(await one.fs.readText('notes/together.md'), 'start');
+    assert.equal(await two.fs.readText('notes/together.md'), 'start');
+    const heardByTwo = new Promise<string>((resolve) => two.onChanged(resolve));
+    const heardByOne = new Promise<string>((resolve) => one.onChanged(resolve));
+    await one.fs.writeText('notes/together.md', 'from one');
+    assert.equal(await heardByTwo, 'notes/together.md');
+    assert.equal(await heardByOne, 'notes/together.md');
+    assert.equal(await two.fs.readText('notes/together.md'), 'from one');
+  } finally {
+    one.close();
+    two.close();
+  }
+});
+
+test('a guest’s save goes through the sharer’s save, with what the edit was made to', async () => {
+  await writeFile(join(folder, 'notes', 'based.md'), 'v1');
+  const saves: { path: string; text: string; basedOn: string | null }[] = [];
+  const s = await startSharing({
+    seed,
+    relay: relay.url,
+    fs: folderFs(folder),
+    waitMs: 4_000,
+    async save(path, bytes, basedOn) {
+      const text = new TextDecoder().decode(bytes);
+      saves.push({ path, text, basedOn: basedOn === null ? null : new TextDecoder().decode(basedOn) });
+      await writeFile(join(folder, path), text);
+    },
+  });
+  sharings.push(s);
+  const one = await connect((await s.share({ paths: ['notes/based.md'], access: 'edit', expiresAt: null })).fragment, opts);
+  const two = await connect((await s.share({ paths: ['notes/based.md'], access: 'edit', expiresAt: null })).fragment, opts);
+  const blind = await connect((await s.share({ paths: ['notes/based.md'], access: 'edit', expiresAt: null })).fragment, opts);
+  try {
+    assert.equal(await one.fs.readText('notes/based.md'), 'v1');
+    assert.equal(await two.fs.readText('notes/based.md'), 'v1');
+    await one.fs.writeText('notes/based.md', 'one’s edit');
+    // Two read v1 and hasn't read again: its edit was made to v1, so the workspace keeps both.
+    await two.fs.writeText('notes/based.md', 'two’s edit');
+    // A second save from one is made to its own first.
+    await one.fs.writeText('notes/based.md', 'one again');
+    // Saving without reading first says nothing about a version.
+    await blind.fs.writeText('notes/based.md', 'unseen');
+    // A file larger than one piece, both ways.
+    const big = 'x'.repeat(300_000);
+    await two.fs.writeText('notes/based.md', big);
+    await two.fs.writeText('notes/based.md', big + 'y');
+    assert.deepEqual(
+      saves.map((x) => [x.text.length > 20 ? `${x.text.length} chars` : x.text, x.basedOn === null ? null : x.basedOn.length > 20 ? `${x.basedOn.length} chars` : x.basedOn]),
+      [
+        ['one’s edit', 'v1'],
+        ['two’s edit', 'v1'],
+        ['one again', 'one’s edit'],
+        ['unseen', null],
+        ['300000 chars', 'two’s edit'],
+        ['300001 chars', '300000 chars'],
+      ],
+    );
+    assert.equal((await readFile(join(folder, 'notes', 'based.md'), 'utf8')).length, 300_001);
+  } finally {
+    one.close();
+    two.close();
+    blind.close();
+  }
+});

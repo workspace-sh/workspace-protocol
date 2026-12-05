@@ -33,6 +33,12 @@ export interface SharingOptions {
   relay: string;
   /** The folder shares are made from. */
   fs: ShareFs;
+  /**
+   * How a guest's write is saved: as this device's own edit, made to
+   * `basedOn`, so the workspace keeps both versions when another was saved in
+   * between. Without it, the file is written to the folder as it is.
+   */
+  save?(path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void>;
   /** How long one wait at the relay lasts before it is opened again. */
   waitMs?: number;
   socket?: RelaySocketFactory;
@@ -80,6 +86,11 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   const did = principal.did();
   const live = new Set<{ served: ServedShare | null; stop(): void; done: Promise<void> }>();
   let closed = false;
+
+  /** A file in the folder changed: every share covering it tells its guest. */
+  function changed(path: string): void {
+    for (const entry of live) entry.served?.changed(path);
+  }
 
   async function share(spec: NewShare): Promise<Share> {
     if (closed) throw new Error('sharing has stopped');
@@ -154,6 +165,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           sharer: did,
           guest,
           isOn: () => on && !closed,
+          ...(opts.save ? { save: opts.save } : {}),
+          // Every guest of the file hears of a guest's save, the writer too.
+          written: changed,
         });
         entry.served = served;
         await served.ended;
@@ -182,9 +196,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   return {
     did,
     share,
-    changed(path) {
-      for (const entry of live) entry.served?.changed(path);
-    },
+    changed,
     async close() {
       closed = true;
       const ending = [...live].map((entry) => {

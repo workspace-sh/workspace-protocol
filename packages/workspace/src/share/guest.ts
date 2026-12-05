@@ -101,6 +101,10 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   let leaving = false;
   let counter = 0;
   let access: Access = link.access;
+  // What this page last read or wrote of each file, whole: a write says it
+  // was made to that, so the sharing device saves it as an edit made to that
+  // version, and keeps both when another was saved in between.
+  const seen = new Map<string, Uint8Array>();
 
   /** Meet the sharing device and present the grant; resolves once it is ready. */
   async function open(timeoutMs: number): Promise<Session> {
@@ -239,21 +243,39 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
 
   async function readBytes(path: string): Promise<Uint8Array | null> {
     const first = await ask('read', { path, start: 0, bytes: CHUNK });
-    if (first.result === null) return null;
+    if (first.result === null) {
+      seen.delete(path);
+      return null;
+    }
     const size = (first.result as { size: number }).size;
-    if (first.data.length >= size) return first.data;
-    const rest = await readRange(path, first.data.length, size - first.data.length);
-    return new Uint8Array(b4a.concat([first.data, rest ?? new Uint8Array(0)]));
+    let whole: Uint8Array;
+    if (first.data.length >= size) whole = first.data;
+    else {
+      const rest = await readRange(path, first.data.length, size - first.data.length);
+      whole = new Uint8Array(b4a.concat([first.data, rest ?? new Uint8Array(0)]));
+    }
+    seen.set(path, whole);
+    return whole;
   }
 
-  async function writeBytes(path: string, bytes: Uint8Array): Promise<void> {
+  /** Send `bytes` in pieces: what the edit was made to (`base`), or the edit itself. */
+  async function sendPieces(path: string, bytes: Uint8Array, part: 'base' | 'edit'): Promise<void> {
     let offset = 0;
     do {
       const piece = bytes.subarray(offset, offset + CHUNK);
       const last = offset + piece.length >= bytes.length;
-      await ask('write', { path, offset, last }, piece);
+      // A base piece is never `last`, so a sharing device that doesn't know
+      // bases holds it and starts over with the edit, never saving it.
+      await ask('write', part === 'base' ? { path, offset, last: false, part } : { path, offset, last }, piece);
       offset += piece.length;
     } while (offset < bytes.length);
+  }
+
+  async function writeBytes(path: string, bytes: Uint8Array): Promise<void> {
+    const basedOn = seen.get(path);
+    if (basedOn) await sendPieces(path, basedOn, 'base');
+    await sendPieces(path, bytes, 'edit');
+    seen.set(path, bytes);
   }
 
   const fs: SharedFs = {
@@ -264,6 +286,9 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     writeText: (path, content) => writeBytes(path, new TextEncoder().encode(content)),
     async rename(from, to) {
       await ask('rename', { from, to });
+      const was = seen.get(from);
+      seen.delete(from);
+      if (was) seen.set(to, was);
     },
     async mkdir(path) {
       await ask('mkdir', { path });
@@ -273,6 +298,7 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     },
     async remove(path) {
       await ask('remove', { path });
+      seen.delete(path);
     },
     readBytes,
     writeBytes,
