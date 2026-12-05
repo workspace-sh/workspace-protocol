@@ -13,9 +13,6 @@
 // private DHT), `none` for no relay, or a comma-separated list of wss:// URLs
 // (../relays.ts).
 
-import { watch } from 'node:fs';
-import { sep } from 'node:path';
-
 import { BOOTSTRAP_ENV, parseBootstrap } from './bootstrap.ts';
 import { WorkspaceChild, type StartSharing } from './child.ts';
 import { RELAYS_ENV, parseRelays } from '../relays.ts';
@@ -30,28 +27,8 @@ if (bootstrap !== undefined) {
 const relays = parseRelays(process.env[RELAYS_ENV], { privateDht: bootstrap !== undefined });
 process.stderr.write(`[ws-child] relays: ${relays.length === 0 ? 'none' : relays.join(', ')}\n`);
 
-/**
- * Live share's sharing side: @workspace.sh/share, loaded on the first share.
- * A change to the folder, from this device or a guest, is passed to every
- * guest of the file.
- */
-const startSharing: StartSharing = async ({ seed, relay, folder, save }) => {
-  const [{ startSharing: start }, { folderFs }] = await Promise.all([
-    import('@workspace.sh/share'),
-    import('../share/folder.ts'),
-  ]);
-  const sharing = await start({ seed, relay, fs: folderFs(folder), save });
-  const watcher = watch(folder, { recursive: true }, (_event, name) => {
-    if (typeof name === 'string') sharing.changed(name.split(sep).join('/'));
-  });
-  return {
-    share: (spec) => sharing.share(spec),
-    async close() {
-      watcher.close();
-      await sharing.close();
-    },
-  };
-};
+/** Live share's sharing side (./share-host.ts), loaded on the first share. */
+const startSharing: StartSharing = async (opts) => (await import('./share-host.ts')).sharingHost()(opts);
 
 const child = new WorkspaceChild(
   (s) => {
