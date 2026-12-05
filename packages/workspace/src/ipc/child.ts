@@ -89,6 +89,14 @@ export interface ChildSharing {
   close(): Promise<void>;
 }
 
+/** A sharing the child runs, for one folder and identity. */
+interface HeldSharing {
+  sharing: Promise<ChildSharing>;
+  handles: string[];
+  folder: string;
+  ids: Set<string>;
+}
+
 /** How long a guest's save waits for the app's answer before it is refused. */
 const SHARE_SAVE_MS = 30_000;
 
@@ -124,8 +132,13 @@ export class WorkspaceChild {
   private relaySocket: RelaySocketFactory | undefined;
   /** Live share's sharing side, where this platform runs it. */
   private startSharing: StartSharing | undefined;
-  /** Sharing, by folder and identity, and which handle's events its saves go to. */
-  private sharings = new Map<string, { sharing: Promise<ChildSharing>; handle: string; folder: string }>();
+  /**
+   * Sharing, by folder and identity. `handles`: the open handles that asked it
+   * for a link, oldest first; a guest's save goes to the newest, so a workspace
+   * opened again (or by an app that reloaded) takes its guests' saves. `ids`:
+   * its links.
+   */
+  private sharings = new Map<string, HeldSharing>();
   /** Live shares, by id. */
   private shares = new Map<string, { revoke(): void }>();
   /** Guests' saves waiting for the app's answer, by `saveId`. */
@@ -538,32 +551,35 @@ export class WorkspaceChild {
         const key = [folder, params.identitySeedHex, relay].join('\0');
         let held = this.sharings.get(key);
         if (!held) {
-          // The workspace this share's saves go to: the one that asked first.
-          const handle = params.handle;
-          held = {
-            handle,
+          const made: HeldSharing = {
+            handles: [],
             folder,
+            ids: new Set(),
             sharing: startSharing({
               seed: hexToBytes(params.identitySeedHex),
               relay,
               folder,
-              save: (path, bytes, basedOn) => this.askAppToSave(held!.handle, `${folder}/${path}`, bytes, basedOn),
+              save: (path, bytes, basedOn) => this.askAppToSave(made.handles.at(-1)!, `${folder}/${path}`, bytes, basedOn),
             }),
           };
-          held.sharing.catch(() => this.sharings.delete(key));
-          this.sharings.set(key, held);
+          made.sharing.catch(() => this.sharings.delete(key));
+          this.sharings.set(key, made);
+          held = made;
         }
+        held.handles = [...held.handles.filter((h) => h !== params.handle), params.handle];
         const share = await (await held.sharing).share({
           paths: [params.path.slice(folder.length + 1)],
           access: params.access,
           expiresAt: params.expiresAt,
         });
         this.shares.set(share.id, share);
+        held.ids.add(share.id);
         return { id: share.id, fragment: share.fragment } satisfies WsShareResult;
       }
       case 'wsShareRevoke': {
         this.shares.get(params.id)?.revoke();
         this.shares.delete(params.id);
+        for (const held of this.sharings.values()) held.ids.delete(params.id);
         return {};
       }
       case 'wsShareChanged': {
@@ -589,6 +605,16 @@ export class WorkspaceChild {
           this.watchers.delete(params.handle);
         }
         this.workspaces.delete(params.handle);
+        // Its guests' saves go to another open handle that shared the folder;
+        // with none left, the sharing stops and its guests see the sharer go offline.
+        for (const [key, held] of this.sharings) {
+          if (!held.handles.includes(params.handle)) continue;
+          held.handles = held.handles.filter((h) => h !== params.handle);
+          if (held.handles.length > 0) continue;
+          this.sharings.delete(key);
+          for (const id of held.ids) this.shares.delete(id);
+          await held.sharing.then((s) => s.close()).catch(() => {});
+        }
         // A workspace another handle still holds goes on emitting; this
         // handle's events stop here either way.
         for (const unsubscribe of this.subscriptions.get(params.handle) ?? []) unsubscribe();

@@ -41,6 +41,7 @@ test('an app shares a file through its child, and saves what each guest wrote as
 
     // The app: saves a guest's write to the file, and remembers what it was told.
     const saved: { path: string; text: string | null; basedOn: string | null }[] = [];
+    const savedBy: string[] = [];
     const replies = new Map<number, { ok: boolean; result?: any; error?: { message: string } }>();
     let id = 0;
     const running: WorkspaceChild = new WorkspaceChild((line) => {
@@ -49,6 +50,7 @@ test('an app shares a file through its child, and saves what each guest wrote as
         if (typeof m.id === 'number') replies.set(m.id, m);
         else if (m.event === 'shareSave') {
           saved.push({ path: m.path, text: text(m.bytesHex), basedOn: text(m.basedOnHex) });
+          savedBy.push(m.handle);
           writeFileSync(m.path, Buffer.from(m.bytesHex, 'hex'));
           queueMicrotask(() => void running.feed(JSON.stringify({ id: ++id, params: { method: 'wsShareSaved', saveId: m.saveId } }) + '\n'));
         }
@@ -110,6 +112,29 @@ test('an app shares a file through its child, and saves what each guest wrote as
     const outside = await call({ method: 'wsShare', handle, folder, identitySeedHex: hex(seed), path: join(base, 'other.md'), access: 'view', expiresAt: null });
     assert.equal(outside.ok, false);
     assert.match(outside.error!.message, /is not in/);
+
+    // Opened again (as an app that reloaded does, before the first is closed):
+    // guests' saves go to the handle that asked for a link last.
+    const again = await call({ method: 'wsOpen', folder, storage, identitySeedHex: hex(seed) });
+    assert.equal(again.ok, true, again.error?.message);
+    const handle2 = again.result.handle;
+    const fresh = await call({ method: 'wsShare', handle: handle2, folder, identitySeedHex: hex(seed), path: join(folder, 'plan.md'), access: 'edit', expiresAt: null });
+    assert.equal(fresh.ok, true, fresh.error?.message);
+    const d = await connect(fresh.result.fragment, opts);
+    guests.push(d);
+    await d.fs.writeText('plan.md', 'd’s edit');
+    await b.fs.writeText('plan.md', 'b’s second edit');
+    assert.deepEqual(savedBy.slice(-2), [handle2, handle2]);
+
+    // That handle closed, the one still open takes them.
+    assert.equal((await call({ method: 'wsClose', handle: handle2 })).ok, true);
+    await b.fs.writeText('plan.md', 'b’s third edit');
+    assert.equal(savedBy.at(-1), handle);
+
+    // The last closed, the sharing stops: its guests see the sharer go offline.
+    const gone = new Promise<string>((resolve) => b.onClosed(resolve));
+    assert.equal((await call({ method: 'wsClose', handle })).ok, true);
+    assert.equal(await gone, 'offline');
   } finally {
     for (const g of guests) g.close();
     await child?.closeAll();
