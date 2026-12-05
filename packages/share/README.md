@@ -56,6 +56,9 @@ It prints the link and serves it until stopped.
 ## Not yet
 
 - A single-file `.table` is served as the file it is, not in its folder form.
-- Two browsers holding the same link at once: the relay pairs one guest per
-  meeting, so the second waits until the first leaves.
-- Holding a share open while this device is offline (a Lighthouse could, later).
+- Guests working together while this device is offline (#135).
+
+A link is for one person: the relay pairs one guest per meeting, so a second
+browser holding the same link waits until the first leaves. Several people on
+one file each get a link of their own; they are served at once, and each
+hears of the others' saves.

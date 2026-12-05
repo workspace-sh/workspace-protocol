@@ -62,7 +62,7 @@ and optional bytes:
 |---|---|---|
 | guest | `hello` | the share's id, and the grant |
 | sharer | `ready` | the access the grant gives, its expiry |
-| guest | `req` | `list`, `size`, `stamp`, `read` (a range), `write` (a piece), `mkdir`, `rename`, `remove` |
+| guest | `req` | `list`, `size`, `stamp`, `read` (a range), `write` (a piece of the edit, or with `part: "base"` a piece of what it was made to), `mkdir`, `rename`, `remove` |
 | sharer | `res` | the answer, with bytes for a read |
 | sharer | `changed` | a covered file changed |
 | sharer | `closed` | `expired` or `revoked`, then the connection ends |
@@ -87,8 +87,14 @@ On every request:
 - the folder adapter follows no symbolic links, because a link inside a
   shared folder could otherwise lead to files the share does not cover.
 
-A write goes to the file in the shared folder, so the workspace's watcher
-saves it as the sharing device's own edit, as if it had been made there.
+A write is saved as the sharing device's own edit. The guest sends what its
+edit was made to, the file as it last read or wrote it, ahead of the edit,
+and the sharing application's `save` hands both to the workspace's save
+(`writeDocument` with `basedOn`). A version saved in between, by the sharer
+or another guest, is then kept as a conflict copy, as it is between a
+member's devices. Without a `save`, as from the command line, the file is
+written to the folder. Every guest of the file is then told of the change,
+the writer too.
 
 ## What a guest key cannot reach
 
@@ -109,7 +115,9 @@ meeting key is not one any member's device waits under.
 ## Not yet
 
 - A single-file `.table` is served as the file it is, not in its folder form.
-- One guest at a time per link: the relay pairs two connections per meeting.
+- One person per link, by design: the relay pairs two connections per
+  meeting. Several people on one file each get a link of their own, and all
+  of them are served at once.
 - Holding a share open while the sharing device is offline (a Lighthouse
   could, later).
 - WebRTC directly between browser and device, past the relay.

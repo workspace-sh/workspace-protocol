@@ -49,6 +49,16 @@ export interface ServeShareOptions {
   guest: Did;
   /** Whether the share is still on; asked on every request. */
   isOn(): boolean;
+  /**
+   * How a guest's write is saved: as an edit on this device, the way any
+   * edit in its workspace is, with `basedOn`, what the guest's edit was made
+   * to (null when it read nothing first). A version saved since is then kept
+   * as it is between a member's devices. Without it, the file is written as
+   * it is.
+   */
+  save?(path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void>;
+  /** A guest's write was saved: tell every guest of the change. */
+  written?(path: string): void;
   /** How long the guest has to present its grant. */
   helloTimeoutMs?: number;
   now?: () => number;
@@ -77,6 +87,8 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
   let resolveEnded!: (reason: ClosedReason | null) => void;
   const ended = new Promise<ClosedReason | null>((resolve) => (resolveEnded = resolve));
   const staged = new Map<string, Uint8Array[]>();
+  // What each write in progress was made to, sent ahead of it.
+  const stagedBase = new Map<string, Uint8Array[]>();
   let expiryTimer: ReturnType<typeof setTimeout> | null = null;
   let helloTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -96,6 +108,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     if (helloTimer) clearTimeout(helloTimer);
     if (expiryTimer) clearTimeout(expiryTimer);
     staged.clear();
+    stagedBase.clear();
     try {
       conn.destroy();
     } catch {
@@ -216,21 +229,29 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       }
       case 'write': {
         const path = writable(req.path);
+        // `base`: a piece of what the edit was made to, sent before the edit's own pieces.
+        const base = req.part === 'base';
+        const pieces = base ? stagedBase : staged;
         const offset = Number(req.offset);
-        const parts = offset === 0 ? [] : staged.get(path);
+        const parts = offset === 0 ? [] : pieces.get(path);
         const held = parts ? parts.reduce((n, p) => n + p.length, 0) : -1;
         if (!parts || held !== offset) throw new Refusal('a write arrived out of order');
         if (held + data.length > MAX_WRITE_BYTES) {
-          staged.delete(path);
+          pieces.delete(path);
           throw new Refusal('the file is too large to write through a share');
         }
         parts.push(b4a.from(data));
-        if (req.last === true) {
-          staged.delete(path);
-          await opts.fs.writeBytes(path, b4a.concat(parts));
-        } else {
-          staged.set(path, parts);
+        if (base || req.last !== true) {
+          pieces.set(path, parts);
+          return {};
         }
+        staged.delete(path);
+        const basedOn = stagedBase.get(path);
+        stagedBase.delete(path);
+        const bytes = b4a.concat(parts) as Uint8Array;
+        if (opts.save) await opts.save(path, bytes, basedOn ? (b4a.concat(basedOn) as Uint8Array) : null);
+        else await opts.fs.writeBytes(path, bytes);
+        opts.written?.(path);
         return {};
       }
       case 'mkdir':
