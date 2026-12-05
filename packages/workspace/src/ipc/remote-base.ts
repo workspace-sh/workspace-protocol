@@ -32,6 +32,8 @@ import type {
   RequestEndedEvent,
   RequestEvent,
   WorkingTreeEvent,
+  ShareSaveEvent,
+  WsShareResult,
   Hex,
   Method,
   Params,
@@ -107,6 +109,8 @@ export class RemoteWorkspace {
   private statusListeners = new Set<(status: WsStatusResult) => void>();
   private requestListeners = new Set<(request: WireRequest) => void>();
   private requestEndedListeners = new Set<(id: string, reason: RequestEnded) => void>();
+  /** How this app saves a live share guest's write (`onShareSave`). */
+  private shareSaver: ((path: string, bytes: Uint8Array, basedOn: Uint8Array | null) => Promise<void>) | null = null;
 
   private constructor(transport: Transport, info: WsInfoResult, ownsTransport: boolean) {
     this.transport = transport;
@@ -530,6 +534,51 @@ export class RemoteWorkspace {
     return r.written === null ? null : { written: r.written };
   }
 
+  /**
+   * Share one file of this workspace live, to one person: the link's value,
+   * for `<web client>#share=`. Each call makes a new link; several people on
+   * one file each get their own. `folder` and `identitySeedHex` are this
+   * workspace's, as it was opened with; `path` is absolute.
+   */
+  async shareLive(opts: {
+    folder: string;
+    identitySeedHex: Hex;
+    path: string;
+    access: 'view' | 'edit';
+    expiresAt: number | null;
+    relay?: string;
+  }): Promise<WsShareResult> {
+    return (await this.rpc({ method: 'wsShare', handle: this.handle, ...opts })) as WsShareResult;
+  }
+
+  /** Turn a live share off: its guest is told, and the link stops working. */
+  async revokeShare(id: string): Promise<void> {
+    await this.rpc({ method: 'wsShareRevoke', id });
+  }
+
+  /**
+   * How this app saves what a live share's guest wrote: as its own edit, the
+   * way it saves any, made to `basedOn` (null when the guest read nothing
+   * first). A rejection reaches the guest as a failed save.
+   */
+  onShareSave(save: (path: string, bytes: Uint8Array, basedOn: Uint8Array | null) => Promise<void>): () => void {
+    this.shareSaver = save;
+    return () => {
+      if (this.shareSaver === save) this.shareSaver = null;
+    };
+  }
+
+  private async answerShareSave(evt: ShareSaveEvent): Promise<void> {
+    let error: string | undefined;
+    try {
+      if (!this.shareSaver) throw new Error('this app can’t save a guest’s edit yet');
+      await this.shareSaver(evt.path, hexToBytes(evt.bytesHex), evt.basedOnHex === null ? null : hexToBytes(evt.basedOnHex));
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    await this.rpc(error === undefined ? { method: 'wsShareSaved', saveId: evt.saveId } : { method: 'wsShareSaved', saveId: evt.saveId, error });
+  }
+
   async close(): Promise<void> {
     await this.rpc({ method: 'wsClose', handle: this.handle });
     // `wsClose` releases this workspace inside the child. Whether the child
@@ -550,7 +599,11 @@ export class RemoteWorkspace {
   private handleMessage(msg: unknown): void {
     if (!msg || typeof msg !== 'object') return;
     if ('event' in msg) {
-      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent | RequestEvent | RequestEndedEvent;
+      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent | RequestEvent | RequestEndedEvent | ShareSaveEvent;
+      if (evt.event === 'shareSave' && evt.handle === this.handle) {
+        void this.answerShareSave(evt).catch(() => {});
+        return;
+      }
       if (evt.event === 'status' && evt.handle === this.handle) {
         const { event: _event, handle: _handle, ...status } = evt;
         this._writable = status.writable !== false;

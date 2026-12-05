@@ -71,6 +71,7 @@
     "@noble/ed25519": "^3.2.0",
     "@workspace.sh/p2p-runtime": "*",
     "@workspace.sh/portable-bootstrap": "*",
+    "@workspace.sh/share": "*",
     "@workspace.sh/ucan-boundary": "*",
     "b4a": "1.8.0",
     "bare-abort-controller": "^1.1.2",

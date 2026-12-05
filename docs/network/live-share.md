@@ -21,6 +21,17 @@ online.
 | Sharing application | `@workspace.sh/share` | Holds a device's shares open at a relay and serves them |
 | Relay | `@workspace.sh/relay` | Unchanged: pairs two connections by meeting key |
 
+## From the apps
+
+An app shares a file of an open workspace through its P2P child
+(`ipc/protocol.ts`): `wsShare` makes a link for one person and answers with
+the value after `#share=`, and `wsShareRevoke` turns one off. The child holds
+one sharing application per folder and identity, with the workspace's own
+identity seed, at the first of its relays. A guest's save comes back to the
+app as a `shareSave` event, which the app saves the way it saves any edit and
+answers with `wsShareSaved`. The Node child (the Mac's) runs the sharing
+application; the worklet (the iPhone's) does not yet.
+
 ## The link
 
 `<web client>#share=<value>`. The value is base64url JSON holding:

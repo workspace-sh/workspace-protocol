@@ -60,7 +60,35 @@ import type {
   StatusEvent,
   WsStatusResult,
   WsWriteResult,
+  WsShareResult,
+  ShareSaveEvent,
 } from './protocol.ts';
+
+/**
+ * Live share's sharing side, for a platform that can run it (the Node child,
+ * through @workspace.sh/share): one per folder and identity, holding that
+ * folder's shares open at a relay. Supplied by the entry point, so the
+ * worklet's bundle doesn't carry it.
+ */
+export type StartSharing = (opts: {
+  seed: Uint8Array;
+  relay: string;
+  folder: string;
+  /** Save a guest's write as this device's edit: `path` relative to `folder`. */
+  save(path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void>;
+}) => Promise<ChildSharing>;
+
+export interface ChildSharing {
+  share(spec: { paths: string[]; access: 'view' | 'edit'; expiresAt: number | null }): Promise<{
+    id: string;
+    fragment: string;
+    revoke(): void;
+  }>;
+  close(): Promise<void>;
+}
+
+/** How long a guest's save waits for the app's answer before it is refused. */
+const SHARE_SAVE_MS = 30_000;
 
 export class WorkspaceChild {
   private workspaces = new Map<string, Workspace>();
@@ -92,12 +120,25 @@ export class WorkspaceChild {
   private relays: string[];
   /** Opens a relay's WebSocket where the platform has none of its own. */
   private relaySocket: RelaySocketFactory | undefined;
+  /** Live share's sharing side, where this platform runs it. */
+  private startSharing: StartSharing | undefined;
+  /** Sharing, by folder and identity, and which handle's events its saves go to. */
+  private sharings = new Map<string, { sharing: Promise<ChildSharing>; handle: string }>();
+  /** Live shares, by id. */
+  private shares = new Map<string, { revoke(): void }>();
+  /** Guests' saves waiting for the app's answer, by `saveId`. */
+  private shareSaves = new Map<number, { resolve(): void; reject(e: Error): void }>();
+  private nextSaveId = 1;
 
-  constructor(write: (s: string) => void, options: { bootstrap?: BootstrapNode[]; relays?: string[]; relaySocket?: RelaySocketFactory } = {}) {
+  constructor(
+    write: (s: string) => void,
+    options: { bootstrap?: BootstrapNode[]; relays?: string[]; relaySocket?: RelaySocketFactory; startSharing?: StartSharing } = {},
+  ) {
     this.write = write;
     this.defaultBootstrap = options.bootstrap;
     this.relays = options.relays ?? [];
     this.relaySocket = options.relaySocket;
+    this.startSharing = options.startSharing;
   }
 
   /**
@@ -106,6 +147,11 @@ export class WorkspaceChild {
    * A workspace that fails to close does not stop the others.
    */
   async closeAll(): Promise<void> {
+    // Guests see the sharer go offline.
+    const sharings = [...this.sharings.values()];
+    this.sharings.clear();
+    this.shares.clear();
+    await Promise.all(sharings.map((s) => s.sharing.then((x) => x.close()).catch(() => {})));
     for (const stop of this.watchers.values()) stop();
     this.watchers.clear();
     // A Set: handles sharing one opened store (#624) must close it once.
@@ -147,6 +193,36 @@ export class WorkspaceChild {
       const message = err instanceof Error ? err.message : String(err);
       this.send({ id: req.id, ok: false, error: { message } });
     }
+  }
+
+  /** Hand a guest's save to the app, and wait for its answer. */
+  private askAppToSave(handle: string, path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void> {
+    const saveId = this.nextSaveId++;
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.shareSaves.delete(saveId);
+        reject(new Error('the sharer couldn’t save it'));
+      }, SHARE_SAVE_MS);
+      this.shareSaves.set(saveId, {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      const evt: ShareSaveEvent = {
+        event: 'shareSave',
+        handle,
+        saveId,
+        path,
+        bytesHex: bytesToHex(bytes),
+        basedOnHex: basedOn === null ? null : bytesToHex(basedOn),
+      };
+      this.send(evt);
+    });
   }
 
   private async dispatch(params: Params): Promise<unknown> {
@@ -448,6 +524,51 @@ export class WorkspaceChild {
       }
       case 'wsStatus': {
         return this.require(params.handle).status() satisfies WsStatusResult;
+      }
+      case 'wsShare': {
+        this.require(params.handle);
+        const startSharing = this.startSharing;
+        if (!startSharing) throw new Error('live share is not available here');
+        const relay = params.relay ?? this.relays[0];
+        if (!relay) throw new Error('live share needs a relay, and none is set');
+        const folder = params.folder.replace(/\/+$/, '');
+        if (!params.path.startsWith(folder + '/')) throw new Error(`${params.path} is not in ${folder}`);
+        const key = [folder, params.identitySeedHex, relay].join('\0');
+        let held = this.sharings.get(key);
+        if (!held) {
+          // The workspace this share's saves go to: the one that asked first.
+          const handle = params.handle;
+          held = {
+            handle,
+            sharing: startSharing({
+              seed: hexToBytes(params.identitySeedHex),
+              relay,
+              folder,
+              save: (path, bytes, basedOn) => this.askAppToSave(held!.handle, `${folder}/${path}`, bytes, basedOn),
+            }),
+          };
+          held.sharing.catch(() => this.sharings.delete(key));
+          this.sharings.set(key, held);
+        }
+        const share = await (await held.sharing).share({
+          paths: [params.path.slice(folder.length + 1)],
+          access: params.access,
+          expiresAt: params.expiresAt,
+        });
+        this.shares.set(share.id, share);
+        return { id: share.id, fragment: share.fragment } satisfies WsShareResult;
+      }
+      case 'wsShareRevoke': {
+        this.shares.get(params.id)?.revoke();
+        this.shares.delete(params.id);
+        return {};
+      }
+      case 'wsShareSaved': {
+        const waiting = this.shareSaves.get(params.saveId);
+        this.shareSaves.delete(params.saveId);
+        if (params.error !== undefined) waiting?.reject(new Error(params.error));
+        else waiting?.resolve();
+        return {};
       }
       case 'wsClose': {
         const ws = this.require(params.handle);
