@@ -9,8 +9,9 @@
 // The wire protocol, version 1:
 //   1. A device opens `wss://<relay>/v1/pair/<key>`, where <key> is 64 hex
 //      characters (32 bytes) both devices derived for this meeting.
-//   2. A third connection for a key that already has two is refused with
-//      HTTP 409 before the upgrade.
+//   2. A third connection for a key that already has two is accepted and
+//      closed at once with CLOSE.FULL: a browser can't read the status of a
+//      refused upgrade, and a close code it can.
 //   3. When the second device arrives, the relay sends the text frame
 //      `paired` to both. Devices send nothing before it.
 //   4. From then on every binary frame one device sends reaches the other
@@ -49,6 +50,8 @@ export const CLOSE = {
   LIMIT: 4003,
   /** A device that sends heartbeats stopped sending them. */
   SILENT: 4004,
+  /** The meeting already has its two devices. */
+  FULL: 4005,
 } as const;
 
 export interface Limits {
@@ -98,11 +101,11 @@ export function meetingKeyFrom(pathname: string): string | null {
 
 export type Admission =
   | { ok: true; pairs: boolean }
-  | { ok: false; status: number; reason: string };
+  | { ok: false; reason: string };
 
 /** Whether a new connection may join a meeting that already has `present` connections. */
 export function admit(present: number): Admission {
-  if (present >= 2) return { ok: false, status: 409, reason: 'meeting is full' };
+  if (present >= 2) return { ok: false, reason: 'meeting is full' };
   return { ok: true, pairs: present === 1 };
 }
 

@@ -95,7 +95,13 @@ export class Meeting extends DurableObject<Env> {
   override async fetch(_req: Request): Promise<Response> {
     const present = this.open();
     const verdict = admit(present.length);
-    if (!verdict.ok) return new Response(verdict.reason, { status: verdict.status });
+    if (!verdict.ok) {
+      // Accepted only to be closed with the reason; never one of the meeting's.
+      const [turnedAway, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+      server.accept();
+      server.close(CLOSE.FULL, verdict.reason);
+      return new Response(null, { status: 101, webSocket: turnedAway });
+    }
 
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
     const now = Date.now();

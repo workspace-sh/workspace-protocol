@@ -123,7 +123,8 @@ export function relaySuite(name: string, start: () => Promise<{ url: string; clo
       const key = newKey();
       const [a, b] = await pair(base, key);
       const c = connect(`${base}/v1/pair/${key}`);
-      assert.equal(await within(c.opened, CLOSE_WAIT_MS, 'third refused'), false);
+      const { code } = await within(c.closed, CLOSE_WAIT_MS, 'third refused');
+      assert.equal(code, CLOSE.FULL);
       a.ws.close();
       await b.closed;
     });

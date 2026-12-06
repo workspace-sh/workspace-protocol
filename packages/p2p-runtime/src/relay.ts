@@ -188,7 +188,12 @@ export interface MeetOptions {
   now?: number;
   /** Heartbeat timings, for tests. */
   heartbeat?: { intervalMs?: number; silenceMs?: number };
+  /** Called, before meet resolves null, when the meeting already had its two devices. */
+  onFull?: () => void;
 }
+
+/** The relay's close code for a meeting that already has its two devices (CLOSE.FULL in packages/relay). */
+const RELAY_FULL = 4005;
 
 const defaultSocket: RelaySocketFactory = (url) => {
   const WS = (globalThis as { WebSocket?: new (url: string) => RelaySocket }).WebSocket;
@@ -241,7 +246,10 @@ export function meet(opts: MeetOptions): Promise<RelayedConnection | null> {
       }
     };
     ws.onerror = () => finish(null);
-    ws.onclose = () => finish(null);
+    ws.onclose = (ev) => {
+      if (!settled && ev?.code === RELAY_FULL) opts.onFull?.();
+      finish(null);
+    };
     ws.onmessage = (ev) => {
       if (ev.data === 'pong') return beat?.pong();
       if (ev.data !== 'paired') return finish(null);
