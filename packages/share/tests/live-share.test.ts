@@ -170,16 +170,18 @@ test('a sharer that drops off the network: the guest tries again, then says "off
   await assert.rejects(files.fs.readText('notes/other.md'), /offline/);
 });
 
-test('a link nobody is serving is offline, and a link for someone else is refused', async () => {
+test('a link turned off says so when opened again; one nobody serves is offline', async () => {
   const s = await sharing();
   const share = await s.share({ paths: ['notes'], access: 'view', expiresAt: null });
   share.revoke();
   await new Promise((r) => setTimeout(r, 200));
+  await assert.rejects(connect(share.fragment, opts), (e: unknown) => e instanceof ShareUnavailable && e.reason === 'revoked');
+
+  const gone = await sharing();
+  const left = await gone.share({ paths: ['notes'], access: 'view', expiresAt: null });
+  await gone.close();
   const started = Date.now();
-  await assert.rejects(
-    connect(share.fragment, { timeoutMs: 1_500 }),
-    (e: unknown) => e instanceof ShareUnavailable && (e.reason === 'offline' || e.reason === 'revoked'),
-  );
+  await assert.rejects(connect(left.fragment, { timeoutMs: 1_500 }), (e: unknown) => e instanceof ShareUnavailable && e.reason === 'offline');
   assert.ok(Date.now() - started < 6_000);
 
   // A grant from one share presented on another is refused.
@@ -189,6 +191,49 @@ test('a link nobody is serving is offline, and a link for someone else is refuse
   await assert.rejects(connect(forged, opts), (e: unknown) => e instanceof ShareUnavailable && e.reason === 'revoked');
   a.revoke();
   b.revoke();
+});
+
+test('a link already open is refused to a second guest, in words saying so', async () => {
+  const s = await sharing();
+  const share = await s.share({ paths: ['notes'], access: 'view', expiresAt: null });
+  const first = await connect(share.fragment, opts);
+  await assert.rejects(
+    connect(share.fragment, opts),
+    (e: unknown) => e instanceof ShareUnavailable && e.reason === 'in-use' && /already open somewhere else/.test(e.message),
+  );
+  assert.match((await first.fs.readText('notes/plan.md')) ?? '', /^# Plan/);
+  first.close();
+  share.revoke();
+});
+
+test('a staging file stays with the guest: renaming it saves the file it replaces, as an edit', async () => {
+  await writeFile(join(folder, 'notes', 'staged.md'), 'before');
+  const saves: { path: string; text: string; basedOn: string | null }[] = [];
+  const s = await startSharing({
+    seed,
+    relay: relay.url,
+    fs: folderFs(folder),
+    waitMs: 4_000,
+    save: async (path, bytes, basedOn) => {
+      saves.push({ path, text: new TextDecoder().decode(bytes), basedOn: basedOn ? new TextDecoder().decode(basedOn) : null });
+      await writeFile(join(folder, path), bytes);
+    },
+  });
+  sharings.push(s);
+  const share = await s.share({ paths: ['notes'], access: 'edit', expiresAt: null });
+  const files = await connect(share.fragment, opts);
+  try {
+    assert.equal(await files.fs.readText('notes/staged.md'), 'before');
+    await files.fs.writeText('notes/staged.md.tmp', 'after');
+    assert.equal(await files.fs.readText('notes/staged.md.tmp'), 'after');
+    await files.fs.rename('notes/staged.md.tmp', 'notes/staged.md');
+    assert.deepEqual(saves, [{ path: 'notes/staged.md', text: 'after', basedOn: 'before' }]);
+    assert.equal(await readFile(join(folder, 'notes', 'staged.md'), 'utf8'), 'after');
+    assert.equal((await files.fs.list('notes'))?.some((e) => e.name.endsWith('.tmp')), false);
+  } finally {
+    files.close();
+    share.revoke();
+  }
 });
 
 test('a guest key gets the share protocol only, never replication', async () => {
