@@ -54,8 +54,8 @@ export interface SharedFiles {
 
 /** A share that could not be opened, and why, in words for the person holding the link. */
 export class ShareUnavailable extends Error {
-  readonly reason: ClosedReason | 'unreadable';
-  constructor(reason: ClosedReason | 'unreadable', message: string) {
+  readonly reason: ClosedReason | 'unreadable' | 'in-use';
+  constructor(reason: ClosedReason | 'unreadable' | 'in-use', message: string) {
     super(message);
     this.reason = reason;
   }
@@ -83,6 +83,14 @@ const WORDS: Record<ClosedReason, string> = {
   revoked: 'This link was turned off.',
 };
 
+/** A link lets one person in, and someone already is. */
+const IN_USE = 'This link is already open somewhere else. A link opens for one person at a time: close it there, or ask for a link of your own.';
+
+/** A file written only to be renamed over another: the .table library's `name.tmp`. */
+function isStaging(path: string): boolean {
+  return path.endsWith('.tmp');
+}
+
 /** Open a share link: the value after `#share=`, or a URL holding one. */
 export async function connect(share: string | ShareLink, opts: ConnectOptions = {}): Promise<SharedFiles> {
   let link: ShareLink;
@@ -108,14 +116,16 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
 
   /** Meet the sharing device and present the grant; resolves once it is ready. */
   async function open(timeoutMs: number): Promise<Session> {
+    let full = false;
     const conn = await meet({
       url: link.relay,
       keyPair,
       remotePublicKey: link.sharer,
       timeoutMs,
+      onFull: () => (full = true),
       ...(opts.socket ? { socket: opts.socket } : {}),
     });
-    if (!conn) throw new ShareUnavailable('offline', WORDS.offline);
+    if (!conn) throw full ? new ShareUnavailable('in-use', IN_USE) : new ShareUnavailable('offline', WORDS.offline);
     return new Promise<Session>((resolve, reject) => {
       let ready = false;
       let told: ClosedReason | null = null;
@@ -196,7 +206,8 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     try {
       await again;
     } catch (error) {
-      finish(error instanceof ShareUnavailable && error.reason !== 'unreadable' ? error.reason : 'offline');
+      const reason = error instanceof ShareUnavailable ? error.reason : 'offline';
+      finish(reason === 'unreadable' || reason === 'in-use' ? 'offline' : reason);
     }
   }
 
@@ -272,19 +283,32 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   }
 
   async function writeBytes(path: string, bytes: Uint8Array): Promise<void> {
+    if (isStaging(path)) return void staging.set(path, bytes);
     const basedOn = seen.get(path);
     if (basedOn) await sendPieces(path, basedOn, 'base');
     await sendPieces(path, bytes, 'edit');
     seen.set(path, bytes);
   }
 
+  // A staging file (`name.tmp`, as the .table library writes before renaming
+  // it over `name`) stays here: what reaches the sharing device is the save
+  // of the file it is renamed to, made to what this page saw of that file,
+  // so the sharer keeps it as an edit like any other.
+  const staging = new Map<string, Uint8Array>();
+
   const fs: SharedFs = {
     async readText(path) {
-      const bytes = await readBytes(path);
+      const bytes = staging.get(path) ?? (await readBytes(path));
       return bytes === null ? null : new TextDecoder().decode(bytes);
     },
     writeText: (path, content) => writeBytes(path, new TextEncoder().encode(content)),
     async rename(from, to) {
+      const staged = staging.get(from);
+      if (staged) {
+        await writeBytes(to, staged);
+        staging.delete(from);
+        return;
+      }
       await ask('rename', { from, to });
       const was = seen.get(from);
       seen.delete(from);
@@ -297,12 +321,15 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
       return (await ask('list', { path })).result as { name: string; directory: boolean }[] | null;
     },
     async remove(path) {
+      if (staging.delete(path) || isStaging(path)) return;
       await ask('remove', { path });
       seen.delete(path);
     },
-    readBytes,
+    readBytes: async (path) => staging.get(path) ?? readBytes(path),
     writeBytes,
     async size(path) {
+      const staged = staging.get(path);
+      if (staged) return staged.length;
       return (await ask('size', { path })).result as number | null;
     },
     readHead: (path, bytes) => readRange(path, 0, bytes),

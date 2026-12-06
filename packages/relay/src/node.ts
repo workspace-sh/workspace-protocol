@@ -115,14 +115,12 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
     if ((perAddress.get(address) ?? 0) >= maxPerAddress) return refuse(socket, 429, 'Too Many Requests');
     const present = meetings.get(key)?.length ?? 0;
     if (present === 0 && meetings.size >= maxMeetings) return refuse(socket, 503, 'Service Unavailable');
-    const verdict = admit(present);
-    if (!verdict.ok) return refuse(socket, verdict.status, 'Conflict');
-
     wss.handleUpgrade(req, socket, head, (ws) => {
-      // Re-check: another connection may have taken the place meanwhile.
+      // Checked once upgraded, so a full meeting's reason reaches a browser
+      // as a close code: it can't read the status of a refused upgrade.
       const list = meetings.get(key) ?? [];
       const again = admit(list.length);
-      if (!again.ok) return ws.close(CLOSE.PROTOCOL, again.reason);
+      if (!again.ok) return ws.close(CLOSE.FULL, again.reason);
 
       perAddress.set(address, (perAddress.get(address) ?? 0) + 1);
       ws.once('close', () => {

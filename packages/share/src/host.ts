@@ -79,6 +79,9 @@ const random = (n: number) => {
   return out as Uint8Array;
 };
 
+/** How long a turned-off link is still answered, to say it was turned off. */
+const TELL_REVOKED_MS = 7 * 24 * 60 * 60 * 1000;
+
 export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   const now = opts.now ?? Date.now;
   const keyPair = keyPairFromSeed(opts.seed);
@@ -112,8 +115,13 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     };
 
     let on = true;
+    // Once turned off, the link is still answered, to say so, until it would
+    // have expired (a week at most): to its holder that reads "turned off",
+    // where silence would read "offline".
+    let tellingUntil = 0;
     let waiting: RelaySocket | null = null;
     const expired = () => spec.expiresAt !== null && now() >= spec.expiresAt;
+    const answered = () => !closed && !expired() && (on || now() < tellingUntil);
     const factory: RelaySocketFactory = (url) => {
       const make =
         opts.socket ??
@@ -136,7 +144,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
 
     entry.done = (async () => {
       let backoff = 1000;
-      while (on && !closed && !expired()) {
+      while (answered()) {
         const started = now();
         const conn = await meet({
           url: opts.relay,
@@ -149,7 +157,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         if (!conn) {
           // A relay that turned the wait down at once is down or refusing:
           // wait a little longer each time before asking again.
-          if (now() - started < 1000 && on && !closed) {
+          if (now() - started < 1000 && answered()) {
             await new Promise((r) => setTimeout(r, backoff));
             backoff = Math.min(backoff * 2, 30_000);
           }
@@ -187,8 +195,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       revoke() {
         if (!on) return;
         on = false;
+        tellingUntil = Math.min(spec.expiresAt ?? Infinity, now() + TELL_REVOKED_MS);
+        // The guest is told; the link keeps waiting, to tell the next one.
         entry.served?.end('revoked');
-        entry.stop();
       },
     };
   }
