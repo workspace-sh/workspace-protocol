@@ -15,7 +15,7 @@ import b4a from 'b4a';
 import sodium from 'sodium-universal';
 import { meet, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
-import { principalFromSeed, type Did, type IsRevoked } from '@workspace.sh/ucan-boundary';
+import { containerDecode, principalFromSeed, readDelegation, revoke, type Did, type IsRevoked } from '@workspace.sh/ucan-boundary';
 import {
   ShareScope,
   encodeShareLink,
@@ -68,8 +68,15 @@ export interface Share {
   readonly link: ShareLink;
   /** The value that follows `#share=` in the web client's address. */
   readonly fragment: string;
+  /** The guest's DID: whom the link was made for. */
+  readonly guest: Did;
   /** Turn the share off: its guest is told and the link stops working. */
   revoke(): void;
+  /**
+   * The `/ucan/revoke` of each delegation this device made to the guest, as
+   * UCAN containers: carried in the workspace's log, every member refuses the link.
+   */
+  revocations(): Promise<Uint8Array[]>;
   /** Whether it is still on. */
   readonly on: boolean;
 }
@@ -226,6 +233,13 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       id,
       link,
       fragment: encodeShareLink(link),
+      guest,
+      async revocations() {
+        const mine = (await Promise.all(containerDecode(grant).map(readDelegation))).filter(
+          (d) => d.audience === guest && d.issuer === did,
+        );
+        return Promise.all(mine.map((d) => revoke({ issuer: principal, path: [d] })));
+      },
       get on() {
         return on && !closed && !expired();
       },

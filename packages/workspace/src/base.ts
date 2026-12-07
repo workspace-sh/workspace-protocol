@@ -97,7 +97,15 @@ export type SystemRecord =
    * the latest one for an `id` counts. `madeBy` is the invocation's issuer.
    */
   | { t: 'share'; id: string; scope: { kind: 'file' | 'folder'; path: string }; access: 'view' | 'edit'; expiresAt: number | null; guest: Did; updatedAt: number; madeBy: Did; cid: string }
-  | { t: 'unshare'; id: string; updatedAt: number; madeBy: Did; cid: string };
+  | {
+      t: 'unshare';
+      id: string;
+      updatedAt: number;
+      madeBy: Did;
+      cid: string;
+      /** The `/ucan/revoke` of each of the guest's delegations, as UCAN containers in base64: what stops its link on every member. */
+      revocations: string[];
+    };
 
 /** A record carrying the invocation that authorises it: a UCAN container, base64. */
 interface Authorised {
@@ -443,7 +451,8 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const made = [...records].reverse().find((r) => r.t === 'share' && r.id === a.args.share);
         // Only whoever made the share, or the workspace's root, takes it back.
         if (!made || (made.t === 'share' && made.madeBy !== a.issuer && a.issuer !== rootDid)) continue;
-        await record({ t: 'unshare', id: a.args.share, updatedAt: a.args.updatedAt, madeBy: a.issuer, cid: a.cid });
+        const revocations = Array.isArray(a.args.revoke) ? a.args.revoke.filter((r): r is string => typeof r === 'string') : [];
+        await record({ t: 'unshare', id: a.args.share, updatedAt: a.args.updatedAt, madeBy: a.issuer, cid: a.cid, revocations });
       } else if (v.t === 'name' && !node.optimistic) {
         // Never optimistic, so only a writer's block: a device names the log
         // it writes to, and no other. A name it has already given records
@@ -670,9 +679,23 @@ export async function recordShare(
   await base.append(tagged(SYSTEM, enc({ t: 'share', ucan })));
 }
 
-/** Record that a live share was turned off. */
-export async function recordUnshare(base: MultiLog, signer: Signer, rootDid: Did, id: string, updatedAt: number): Promise<void> {
-  const ucan = await signed(signer, rootDid, SHARE, { share: id, updatedAt });
+/**
+ * Record that a live share was turned off, with the `/ucan/revoke` of each of
+ * its guest's delegations (UCAN containers), so every member refuses the link.
+ */
+export async function recordUnshare(
+  base: MultiLog,
+  signer: Signer,
+  rootDid: Did,
+  id: string,
+  updatedAt: number,
+  revocations: readonly Uint8Array[] = [],
+): Promise<void> {
+  const ucan = await signed(signer, rootDid, SHARE, {
+    share: id,
+    updatedAt,
+    ...(revocations.length > 0 ? { revoke: revocations.map((r) => b4a.toString(r, 'base64')) } : {}),
+  });
   await base.append(tagged(SYSTEM, enc({ t: 'unshare', ucan })));
 }
 
