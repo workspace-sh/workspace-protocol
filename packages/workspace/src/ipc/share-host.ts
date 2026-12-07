@@ -22,8 +22,17 @@ import type { StartSharing } from './child.ts';
  */
 export function sharingHost(opts: { socket?: RelaySocketFactory; watch?: boolean } = {}): StartSharing {
   const { socket, watch: watching = true } = opts;
-  return async ({ seed, relay, folder, save }) => {
-    const sharing = await start({ seed, relay, fs: folderFs(folder), save, ...(socket ? { socket } : {}) });
+  return async ({ seed, rootDid, membership, isRevoked, relay, folder, save }) => {
+    const sharing = await start({
+      seed,
+      rootDid,
+      membership,
+      ...(isRevoked ? { isRevoked } : {}),
+      relay,
+      fs: folderFs(folder),
+      save,
+      ...(socket ? { socket } : {}),
+    });
     const watcher = watching
       ? watch(folder, { recursive: true }, (_event: string, name: string | Uint8Array | null) => {
           if (name === null) return;
