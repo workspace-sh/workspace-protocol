@@ -2197,6 +2197,11 @@ export class Workspace {
     // Every grant the root sealed for it: each one is in the folder's bundle (sealAndPersist).
     const { envelopes } = await readBundleFolder(this.folder);
     const memberships = envelopes.filter((e) => e.recipient === memberDid).map((e) => e.ucan);
+    // And a device a member linked: the delegations it was given, kept with the member's vouch.
+    for (const r of await systemRecords(this.base)) {
+      if (r.t === 'member' && r.did === memberDid && r.membership) memberships.push(b4a.from(r.membership, 'base64'));
+    }
+    if (memberships.length === 0) throw new Error('that device holds no grant in this workspace, so there is nothing to revoke');
     const revocations = await createRevocations({ revoker: this.root, memberships, rootDid: this.rootDid });
     for (const revocation of revocations) {
       await publishRevocation(this.keyDeliveryLog, revocation);

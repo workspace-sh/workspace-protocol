@@ -68,7 +68,8 @@ const isRole = (v: unknown): v is Role => v === 'editor' || v === 'viewer';
 /** A record in the system view, and the system blocks that make them. */
 export type SystemRecord =
   /** `via` is the member that vouched for this device; absent when the admin admitted it. */
-  | { t: 'member'; did: Did; via?: Did; role?: Role; cid?: string }
+  /** `membership`: for a vouched device, the delegations its member gave it (a container, base64), so they can be revoked. */
+  | { t: 'member'; did: Did; via?: Did; role?: Role; cid?: string; membership?: string }
   | { t: 'remove'; did: Did; cid?: string }
   /** The admin sets what a member it admitted may do; the latest one counts. */
   | { t: 'role'; did: Did; role: Role; cid?: string }
@@ -397,7 +398,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (!(await delegatedBy(v.membership, by, v.did, rootDid))) continue;
         state.members.add(v.did);
         state.via.set(v.did, by);
-        await record({ t: 'member', did: v.did, via: by });
+        await record({ t: 'member', did: v.did, via: by, membership: v.membership });
       } else if (v.t === 'person' && !node.optimistic) {
         // A device says whose it is, or that it is no one's: its own
         // invocation, tying it to the log it writes to.

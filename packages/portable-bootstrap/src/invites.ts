@@ -25,6 +25,7 @@
 // Android (#243).
 
 import b4a from 'b4a';
+import { containerDecode } from '@workspace.sh/ucan-boundary';
 
 /** How many bytes an invite key's seed is. */
 export const INVITE_SEED_BYTES = 32;
@@ -108,6 +109,11 @@ export function encodeInvite(token: InviteToken): string {
  */
 export function decodeInvite(text: string): InviteToken {
   const bytes = decodeZBase32(text);
+  // Exactly as it was written: a character added, dropped or changed is not the same invite.
+  if (encodeZBase32(bytes) !== text) throw new Error('not an invite: it does not spell its bytes exactly');
   if (bytes.length <= INVITE_SEED_BYTES) throw new Error('an invite holds a key and the chain delegating to it');
-  return { seed: bytes.slice(0, INVITE_SEED_BYTES), chain: bytes.slice(INVITE_SEED_BYTES) };
+  const chain = bytes.slice(INVITE_SEED_BYTES);
+  // The chain is a UCAN container; anything else was never an invite.
+  containerDecode(chain);
+  return { seed: bytes.slice(0, INVITE_SEED_BYTES), chain };
 }
