@@ -457,7 +457,7 @@ export async function consumeBundle(
   verifyManifest(bundle.manifest, bundle.attestation, opts.alsoFormat);
 
   // Step 2: find envelope.
-  const myEnvelope = bundle.envelopes.find((e) => e.recipient === selfDid);
+  const myEnvelope = [...bundle.envelopes].reverse().find((e) => e.recipient === selfDid);
   if (!myEnvelope) {
     return {
       workspaceId: bundle.manifest.workspaceId,

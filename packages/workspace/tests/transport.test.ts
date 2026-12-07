@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 import { didFromSeed, encryptedLog, keyPairFromSeed, signWorkspaceAttestation, type CreateRuntimeOptions } from '@workspace.sh/p2p-runtime';
 import { createBundle, createEnvelope, readBundleFolder, writeBundleFolder } from '@workspace.sh/portable-bootstrap';
+import { FORMAT_VERSION } from '@workspace.sh/portable-bootstrap';
 import { principalFromSeed } from '@workspace.sh/ucan-boundary';
 import { Workspace } from '../src/index.ts';
 import { RemoteWorkspace } from '../src/ipc/remote-base.ts';
@@ -476,7 +477,7 @@ test('a format 2 workspace is updated in place on the device with its root key, 
     await admin.close();
 
     const after = (await readBundleFolder(folder)).manifest;
-    assert.equal(after.formatVersion, 3);
+    assert.equal(after.formatVersion, FORMAT_VERSION);
     assert.equal(after.workspaceId, before.workspaceId);
     assert.equal(after.topicId, before.topicId);
     assert.equal(after.createdAt, before.createdAt);

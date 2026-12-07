@@ -18,6 +18,7 @@ import {
   type CreateRuntimeOptions,
 } from '@workspace.sh/p2p-runtime';
 import { createBundle, createEnvelope, readBundleFolder, writeBundleFolder } from '@workspace.sh/portable-bootstrap';
+import { FORMAT_VERSION } from '@workspace.sh/portable-bootstrap';
 import { principalFromSeed } from '@workspace.sh/ucan-boundary';
 import { NO_MEMBER_ONLINE, Workspace, refuseUpdate } from '../src/index.ts';
 
@@ -112,7 +113,7 @@ test('a member updates its own copy from the updated workspace, history kept, an
     bootstrap: testnet.bootstrap,
   });
   closers.push(() => admin.close());
-  assert.equal((await readBundleFolder(adminFolder)).manifest.formatVersion, 3);
+  assert.equal((await readBundleFolder(adminFolder)).manifest.formatVersion, FORMAT_VERSION);
 
   const bob = await Workspace.open({
     createRuntime: runtimeIn(join(base, 'bob-store')),
@@ -124,7 +125,7 @@ test('a member updates its own copy from the updated workspace, history kept, an
   closers.push(() => bob.close());
 
   const after = (await readBundleFolder(bobFolder)).manifest;
-  assert.equal(after.formatVersion, 3);
+  assert.equal(after.formatVersion, FORMAT_VERSION);
   assert.equal(after.workspaceId, before.workspaceId);
   assert.equal(after.topicId, before.topicId);
   assert.equal(after.logs?.keyDelivery, before.logs?.keyDelivery);

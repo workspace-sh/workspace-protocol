@@ -68,6 +68,7 @@ import {
   invoke,
   principalFromSeed,
   readChain,
+  readChains,
   replayStore,
   type CapabilityDescriptor,
   type Principal,
@@ -710,7 +711,7 @@ export function refuseUpdate(old: Manifest, next: Manifest): string | null {
 async function updateMemberCopy(opts: WorkspaceOpenOptions, bundle: Bundle): Promise<void> {
   const old = bundle.manifest;
   const selfDid = didFromSeed(opts.identitySeed);
-  const own = bundle.envelopes.find(e => e.recipient === selfDid);
+  const own = [...bundle.envelopes].reverse().find(e => e.recipient === selfDid);
   if (!own) throw new Error(`no envelope addressed to ${selfDid} in this workspace — ask an admin to invite you`);
   const rootDid = old.rootDid;
   const resource = `workspace://v1/${old.workspaceId}`;
@@ -938,6 +939,16 @@ export class Workspace {
   private readonly requestHolder: { on: boolean; inbox: RequestInbox | null } | null;
   /** Who the root has said is no longer a member; the same object the gate reads. */
   private readonly revoked: RevokedMembers;
+  private readonly membershipNow: () => Uint8Array;
+
+  /**
+   * This device's membership: its delegations from the workspace root, in a
+   * UCAN container, as it presents them at the gate. What it shares, it
+   * delegates on from these (a live share's chain is workspace → member → guest).
+   */
+  membership(): Uint8Array {
+    return this.membershipNow();
+  }
   /** The invites this device has minted; the same object the gate's door reads. */
   private readonly invites: InviteStore;
   /** Invite claims already answered, kept until they expire: a copied one is refused. */
@@ -969,9 +980,12 @@ export class Workspace {
     announced: Promise<void>;
     requestHolder?: { on: boolean; inbox: RequestInbox | null } | null;
     revoked: RevokedMembers;
+    /** This device's membership as it presents it now: its chains from the root, in a UCAN container. */
+    membership: () => Uint8Array;
     invites: InviteStore;
     members: MemberStore;
   }) {
+    this.membershipNow = args.membership;
     this.runtime = args.runtime;
     this.id = args.id;
     this.did = args.did;
@@ -1352,6 +1366,7 @@ export class Workspace {
       rootKeyPair,
       requestHolder,
       revoked,
+      membership: () => localProof,
       invites,
       members,
     });
@@ -1408,9 +1423,11 @@ export class Workspace {
     }
     const rootKeyPair = root === null ? null : keyPairFromSeed(opts.rootSeed!);
 
-    // Our membership proof is the UCAN from our envelope.
-    const myEnvelope = bundle.envelopes.find((e) => e.recipient === selfDid)!;
-    const localProof = myEnvelope.ucan;
+    // Our membership proof is the UCAN from our newest envelope: a device let
+    // back in after a revocation holds a fresh delegation, and its old ones
+    // stay revoked for good.
+    const myEnvelope = [...bundle.envelopes].reverse().find((e) => e.recipient === selfDid)!;
+    let localProof = myEnvelope.ucan;
     // What an admitted peer is sent: this folder's manifest and attestation,
     // which consumeBundle has just verified.
     const welcome = encodeWelcome({ manifest, attestation: bundle.attestation });
@@ -1450,7 +1467,9 @@ export class Workspace {
       ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
       ...(opts.relays?.length ? { relay: { urls: opts.relays, ...(opts.relaySocket ? { socket: opts.relaySocket } : {}) } } : {}),
       auth: {
-        localProof,
+        get localProof() {
+          return localProof;
+        },
         ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => localProof }),
         // The manifest and attestation, for a peer that joined from a link.
         welcome: () => welcome,
@@ -1481,6 +1500,20 @@ export class Workspace {
     const keyDeliveryLog = opened.keyDeliveryLog;
     await revoked.follow(keyDeliveryLog, rootDid);
 
+    // Revoked and since let back in: the fresh grant is where join-by-link finds
+    // one, on the DHT, since a connection is what the old one can no longer make.
+    if (root === null && (await readChains(localProof)).some((chain) => chain.some((d) => revoked.isRevoked(d.cid)))) {
+      void renewGrant({ runtime, rootDid, selfDid, resource, secretKey: selfSecretKeyOf(opts.identitySeed), folder: opts.folder, revoked })
+        .then((ucan) => {
+          localProof = ucan;
+          runtime.refreshAuth?.();
+        })
+        .catch((error: unknown) => {
+          // eslint-disable-next-line no-console
+          console.warn(`[workspace] no new grant found after a revocation: ${error instanceof Error ? error.message : String(error)}`);
+        });
+    }
+
     // The topic the manifest names, which consumeBundle checked the root signed.
     const announced = announceInBackground(runtime, manifest.topicId);
 
@@ -1499,6 +1532,7 @@ export class Workspace {
       rootKeyPair,
       requestHolder: root === null ? null : requestHolder,
       revoked,
+      membership: () => localProof,
       invites,
       members,
     });
@@ -1651,6 +1685,7 @@ export class Workspace {
         root: null,
         rootKeyPair: null,
         revoked,
+        membership: () => proof,
         invites,
         members,
       });
@@ -1931,6 +1966,7 @@ export class Workspace {
         root: null,
         rootKeyPair: null,
         revoked,
+        membership: () => proof,
         invites,
         members,
       });
@@ -2487,7 +2523,7 @@ export class Workspace {
    */
   async certificate(): Promise<string> {
     const { envelopes } = await readBundleFolder(this.folder);
-    const mine = envelopes.find((e) => e.recipient === this.did);
+    const mine = [...envelopes].reverse().find((e) => e.recipient === this.did);
     if (!mine) throw new Error('this device has no grant in this workspace');
     return b4a.toString(mine.ucan, 'base64');
   }
@@ -2541,7 +2577,7 @@ export class Workspace {
     // for would be left reading a workspace it can never write to.
     if (via.has(this.did)) throw new Error(LINKED_DEVICE_CANNOT_GRANT);
     const { envelopes } = await readBundleFolder(this.folder);
-    const mine = envelopes.find((e) => e.recipient === this.did);
+    const mine = [...envelopes].reverse().find((e) => e.recipient === this.did);
     if (!mine) throw new Error('this device has no grant in this workspace');
     const holder = await principalFromSeed(this.identitySecretKey.subarray(0, 32));
     const envelope = await delegateEnvelope(
@@ -2768,6 +2804,43 @@ export class Workspace {
  * Retries until `deadline`, since a grant can be published moments before a
  * device looks for it.
  */
+function selfSecretKeyOf(identitySeed: Uint8Array): Uint8Array {
+  return keyPairFromSeed(identitySeed).secretKey;
+}
+
+/** How long a device whose grant was revoked looks for a new one on opening. */
+const RENEW_GRANT_MS = 10 * 60_000;
+
+/**
+ * Find a grant newer than a revoked one: published by the admin when it let this
+ * device back in. Checked, kept in the folder beside the old one, and returned.
+ */
+async function renewGrant(args: {
+  runtime: P2PRuntime;
+  rootDid: Did;
+  selfDid: Did;
+  resource: string;
+  secretKey: Uint8Array;
+  folder: string;
+  revoked: RevokedMembers;
+}): Promise<Uint8Array> {
+  const deadline = Date.now() + RENEW_GRANT_MS;
+  for (;;) {
+    const envelope = await findOwnGrant(args.runtime, args.rootDid, args.selfDid, args.resource, deadline, undefined);
+    const chains = await readChains(envelope.ucan);
+    if (!chains.some((chain) => chain.some((d) => args.revoked.isRevoked(d.cid)))) {
+      await consumeEnvelope(envelope, args.selfDid, args.secretKey, args.rootDid);
+      const bundle = await readBundleFolder(args.folder);
+      bundle.envelopes.push(envelope);
+      await writeBundleFolder(bundle, args.folder);
+      return envelope.ucan;
+    }
+    // The index still lists the revoked one: the admin has not published a new grant yet.
+    if (Date.now() > deadline) throw new Error(NO_ACCESS);
+    await sleep(5_000, undefined);
+  }
+}
+
 async function findOwnGrant(
   runtime: P2PRuntime,
   rootDid: Did,
