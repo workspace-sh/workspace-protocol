@@ -5,7 +5,7 @@
 // peer rejects swarm connections from anyone who cannot present a current,
 // valid UCAN proving workspace membership.
 //
-// The peer presents a UCAN invocation of `/workspace/connect`
+// The peer presents a UCAN invocation of `/workspace/files/read/connect`
 // (https://github.com/ucan-wg/invocation), proven by its membership chain.
 // Hyperswarm's Noise handshake authenticates each peer's static key, so the
 // accepting side knows who is on the other end: the invocation must be signed
@@ -36,13 +36,13 @@ import {
 import { didFromPublicKey, type Did } from '@workspace.sh/p2p-runtime';
 
 /** The command a peer invokes to be let in to a workspace's swarm. */
-export const CONNECT = '/workspace/read/connect';
+export const CONNECT = '/workspace/files/read/connect';
 
 /** How long a connect invocation lives, in seconds: long enough to cross a slow link, too short to be worth stealing. */
 export const CONNECT_TTL = 60;
 
 /**
- * What a connecting peer presents: a `/workspace/connect` invocation, signed
+ * What a connecting peer presents: a `/workspace/files/read/connect` invocation, signed
  * by its own key, naming the peer it is connecting to, with the chain that
  * makes it a member as its proofs, in one UCAN container.
  */

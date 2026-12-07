@@ -69,7 +69,7 @@ const rootPrincipal = () => principalFromSeed(ROOT.secretKey.subarray(0, 32));
 
 /** The root's membership for `did`, as the chain it holds. */
 async function membershipOf(did: Did, issuer?: Awaited<ReturnType<typeof rootPrincipal>>): Promise<Uint8Array> {
-  const env = await createEnvelope({ did, resource, key: new Uint8Array(32).fill(4), capability }, issuer ?? (await rootPrincipal()));
+  const env = await createEnvelope({ did, resource, key: new Uint8Array(32).fill(4), role: 'viewer' }, issuer ?? (await rootPrincipal()));
   return env.ucan;
 }
 
@@ -112,7 +112,7 @@ test('a revocation about another workspace does not hold in this one', async () 
 test('a member revokes a device it vouched for; the root can too', async () => {
   const memberKp = seededKey(2);
   const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
-  const vouched = await delegateEnvelope({ did: OTHER, resource, key: new Uint8Array(32), capability }, member, await membershipOf(member.did()));
+  const vouched = await delegateEnvelope({ did: OTHER, resource, key: new Uint8Array(32) }, member, await membershipOf(member.did()));
   const [byMember] = await createRevocations({ revoker: member, memberships: [vouched.ucan], rootDid: ROOT_DID });
   assert.equal((await revocationHolds(byMember!.container, ROOT_DID))?.subject, OTHER);
   const [byRoot] = await createRevocations({ revoker: await rootPrincipal(), memberships: [vouched.ucan], rootDid: ROOT_DID });
@@ -152,7 +152,7 @@ test('a scan resumes rather than re-reading history', async () => {
 
 test('the log carries both kinds, and each scan sees only its own', async () => {
   const log = memoryLog();
-  await publishDelivery(log, await createEnvelope({ did: MEMBER, resource, key: new Uint8Array(32).fill(4), capability }, await rootPrincipal()));
+  await publishDelivery(log, await createEnvelope({ did: MEMBER, resource, key: new Uint8Array(32).fill(4) }, await rootPrincipal()));
   await publishRevocation(log, await revoked(MEMBER, 10));
 
   // A delivery block is not a revocation, and is skipped without complaint.
@@ -224,4 +224,12 @@ test('only the readable prefix is scanned, so a gate never waits on a peer', asy
 test('a revocation cannot be published to a log this peer does not own', async () => {
   const readOnly = memoryLog(false);
   await assert.rejects(() => revoked(MEMBER, 1).then((r) => publishRevocation(readOnly, r)), /not writable/);
+});
+
+test('revoking a manager revokes every command it holds', async () => {
+  const { ucan } = await createEnvelope({ did: MEMBER, resource, key: new Uint8Array(32), role: 'manager' }, await rootPrincipal());
+  const revocations = await createRevocations({ revoker: await rootPrincipal(), memberships: [ucan], rootDid: ROOT_DID, at: 5 });
+  assert.equal(revocations.length, 2);
+  assert.equal(new Set(revocations.map((r) => r.cid)).size, 2);
+  assert.ok(revocations.every((r) => r.subject === MEMBER));
 });

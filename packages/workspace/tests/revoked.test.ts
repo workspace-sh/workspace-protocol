@@ -78,8 +78,7 @@ function holeyLog() {
 /** `revoker` (the root unless said) revokes a membership it gives `subject`. */
 async function revokeBy(seed: Uint8Array, subject: typeof MEMBER, at: number) {
   const revoker = await principalFromSeed(seed);
-  const capability = { can: 'workspace', with: 'workspace://v1/test' };
-  const { ucan } = await createEnvelope({ did: subject, resource: capability.with, key: new Uint8Array(32), capability }, revoker);
+  const { ucan } = await createEnvelope({ did: subject, resource: 'workspace://v1/test', key: new Uint8Array(32), role: 'viewer' }, revoker);
   const [revocation] = await createRevocations({ revoker, memberships: [ucan], rootDid: revoker.did(), at });
   return revocation!;
 }

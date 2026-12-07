@@ -67,7 +67,7 @@ test('round-trip: writeBundleFolder → readBundleFolder produces an equivalent 
     createdAt: 1717200000,
     root,
     rootSecretKey: rootKp.secretKey,
-    recipients: [{ did: alice.did(), resource: RESOURCE, key: k0, capability: CAN }],
+    recipients: [{ did: alice.did(), resource: RESOURCE, key: k0 }],
   });
 
   await withTempWorkspace('acme', async (dir) => {
@@ -121,8 +121,8 @@ test('end-to-end from disk: a consumer can unwrap their key after reading from a
     root,
     rootSecretKey: rootKp.secretKey,
     recipients: [
-      { did: alice.did(), resource: RESOURCE, key: k0, capability: CAN },
-      { did: bob.did(), resource: RESOURCE, key: k0, capability: CAN },
+      { did: alice.did(), resource: RESOURCE, key: k0 },
+      { did: bob.did(), resource: RESOURCE, key: k0 },
     ],
   });
 
@@ -156,7 +156,7 @@ test('on-disk layout: .workspace/ holds manifest, attestation, and envelopes/ su
     createdAt: 1717200000,
     root,
     rootSecretKey: rootKp.secretKey,
-    recipients: [{ did: alice.did(), resource: RESOURCE, key, capability: CAN }],
+    recipients: [{ did: alice.did(), resource: RESOURCE, key }],
   });
 
   await withTempWorkspace('layout', async (dir) => {

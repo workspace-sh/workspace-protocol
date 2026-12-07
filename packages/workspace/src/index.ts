@@ -508,7 +508,7 @@ export interface WorkspaceStatus {
 const CLAIM_TTL_S = 120;
 
 /**
- * An invite's claim, as the joining device makes it: a `/workspace/members/invite`
+ * An invite's claim, as the joining device makes it: a `/workspace/manage/members/invite`
  * invocation signed with the invite's key, naming this device and the role the
  * invite gives, with the link's chain as its proofs. Made fresh for each admin
  * asked, so none sees it twice.
@@ -1234,7 +1234,7 @@ export class Workspace {
     // the opening device, so addressing it to the root only worked while the
     // two seeds were the same value (#317).
     const selfEnvelope = await createEnvelope(
-      { did: selfDid, resource, key: k0, capability: CAP(resource) },
+      { did: selfDid, resource, key: k0 },
       root,
     );
     const localProof = selfEnvelope.ucan;
@@ -2252,8 +2252,10 @@ export class Workspace {
     // then fails partway through delivery is still someone this workspace let
     // in, and an admin looking for them must be able to find them.
     this.members.record(recipientDid, admission);
+    // What it may do: the role asked for, or the invite's, carried as the commands of its delegations.
+    const admitAs = role ?? (admission.via === 'invite' ? this.invites.get(admission.inviteId)?.role : undefined);
     const envelope = await createEnvelope(
-      { did: recipientDid, resource: this.resource, key: this.k0, capability: CAP(this.resource) },
+      { did: recipientDid, resource: this.resource, key: this.k0, role: admitAs ?? 'editor' },
       this.root,
     );
     // Offline carrier: add to the folder bundle.
@@ -2268,7 +2270,6 @@ export class Workspace {
     }
     // Write access: the admin's record in the base, which the member's own
     // signed join is checked against (multi-writer plan § 6).
-    const admitAs = role ?? (admission.via === 'invite' ? this.invites.get(admission.inviteId)?.role : undefined);
     if (this.base.writable) await admitMember(this.base, recipientDid, admitAs);
     // Link carrier: the grant records a device finds from the link alone.
     // Network-bound, so the invite does not wait for it.
@@ -2544,7 +2545,7 @@ export class Workspace {
     if (!mine) throw new Error('this device has no grant in this workspace');
     const holder = await principalFromSeed(this.identitySecretKey.subarray(0, 32));
     const envelope = await delegateEnvelope(
-      { did, resource: this.resource, key: this.k0, capability: CAP(this.resource) },
+      { did, resource: this.resource, key: this.k0 },
       holder,
       mine.ucan,
     );

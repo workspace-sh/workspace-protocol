@@ -33,7 +33,7 @@
 
 import b4a from 'b4a';
 
-import { checkRevocation, readChain, revoke, type Principal } from '@workspace.sh/ucan-boundary';
+import { checkRevocation, readChains, revoke, type Principal } from '@workspace.sh/ucan-boundary';
 import type { Did, Log } from '@workspace.sh/p2p-runtime';
 
 /** The record kind, versioned so a later shape can be told apart rather than guessed at. */
@@ -76,16 +76,18 @@ export async function createRevocations(args: {
   if (!Number.isSafeInteger(at) || at < 0) throw new Error('a revocation time is whole seconds since epoch');
   const out: Revocation[] = [];
   for (const membership of args.memberships) {
-    const chain = await readChain(membership);
-    const leaf = chain.at(-1)!;
-    if (leaf.audience === args.rootDid) {
-      // The root is the authority every chain starts at: revoking a delegation to it means nothing.
-      throw new Error('a workspace root cannot revoke itself');
+    // One chain per command the membership carries: each is cut where it reaches its holder.
+    for (const chain of await readChains(membership)) {
+      const leaf = chain.at(-1)!;
+      if (leaf.audience === args.rootDid) {
+        // The root is the authority every chain starts at: revoking a delegation to it means nothing.
+        throw new Error('a workspace root cannot revoke itself');
+      }
+      const from = chain.findIndex((d) => d.issuer === args.revoker.did());
+      if (from < 0) throw new Error(`${args.revoker.did()} issued nothing on this chain, so cannot revoke it`);
+      const container = await revoke({ issuer: args.revoker, path: chain.slice(from), meta: { at } });
+      out.push({ cid: leaf.cid, subject: leaf.audience, revoker: args.revoker.did(), at, container });
     }
-    const from = chain.findIndex((d) => d.issuer === args.revoker.did());
-    if (from < 0) throw new Error(`${args.revoker.did()} issued nothing on this chain, so cannot revoke it`);
-    const container = await revoke({ issuer: args.revoker, path: chain.slice(from), meta: { at } });
-    out.push({ cid: leaf.cid, subject: leaf.audience, revoker: args.revoker.did(), at, container });
   }
   return out;
 }

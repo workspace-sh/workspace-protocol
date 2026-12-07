@@ -107,21 +107,25 @@ command their role carries, all in one UCAN container.
 | Role | Commands | Policy |
 |---|---|---|
 | Admin | `/workspace` | none |
-| Manager | `/workspace/read`, `/workspace/members`, `/workspace/settings` | none |
-| Collaborator | `/workspace/read`, `/workspace/edit`, `/workspace/share` | `.path` for a folder or file |
-| Viewer | `/workspace/read` | `.path` for a folder or file |
+| Manager | `/workspace/manage`, `/workspace/files/read` | none |
+| Collaborator | `/workspace/files` | `.path` for a folder or file |
+| Viewer | `/workspace/files/read` | `.path` for a folder or file |
+
+Most roles are one delegation, because a grant has to fit one DHT record for
+join-by-link: about 470 bytes for one, about 800 for a Manager's two.
 
 Every use of a grant is an invocation (UCAN Invocation 1.0) of a command the
 grant covers, signed by the device using it, carrying the chain as proofs:
 
 | Invocation | Arguments | Covered by |
 |---|---|---|
-| `/workspace/read/connect` | none | `/workspace/read`, `/workspace` |
-| `/workspace/read` | `{path}` | `/workspace/read`, `/workspace` |
-| `/workspace/edit` | `{path}` | `/workspace/edit`, `/workspace` |
-| `/workspace/edit/join` | `{base, writerKey, blobs?}` | `/workspace/edit`, `/workspace` |
-| `/workspace/members/add`, `/remove`, `/role` | `{did, role?}` | `/workspace/members`, `/workspace` |
-| `/workspace/settings/relays` | `{allow, only?}` | `/workspace/settings`, `/workspace` |
+| `/workspace/files/read/connect` | none | every role |
+| `/workspace/files/read` | `{path}` | Viewer, Collaborator, Manager, Admin |
+| `/workspace/files/edit` | `{path}` | Collaborator, Admin |
+| `/workspace/files/edit/join` | `{base, writerKey, blobs?}` | Collaborator, Admin |
+| `/workspace/files/share` | `{path, access}` | Collaborator, Admin |
+| `/workspace/manage/members/add`, `/remove`, `/role`, `/invite` | `{did, role?}` | Manager, Admin |
+| `/workspace/manage/settings/relays` | `{allow, only?}` | Manager, Admin |
 | `/ucan/revoke` | `{revoke, path}` | an issuer in the revoked chain |
 
 A command covers the commands beneath it (`/workspace` covers every one), and

@@ -1,7 +1,7 @@
 // Tests for topic-layer membership auth (#10) — src/membership.ts.
 //
 // verifyMembership is the security core of the connect-time gate: a connecting
-// peer presents a `/workspace/connect` UCAN invocation, proven by its
+// peer presents a `/workspace/files/read/connect` UCAN invocation, proven by its
 // membership chain. These tests hammer the rejection paths, because that's
 // where the security lives: a valid member must be accepted, and every flavour
 // of invalid peer — replayed, copied off another connection, revoked, expired,
@@ -56,7 +56,7 @@ async function fixture() {
   const capability: CapabilityDescriptor = { can: 'workspace', with: resource };
   async function membershipFor(did: ReturnType<typeof root.principal.did>, opts: { expiration?: number; issuer?: typeof root.principal } = {}) {
     const env = await createEnvelope(
-      { did, resource, key: dummyKey, capability, ...(opts.expiration !== undefined ? { expiration: opts.expiration } : {}) },
+      { did, resource, key: dummyKey, role: 'viewer', ...(opts.expiration !== undefined ? { expiration: opts.expiration } : {}) },
       opts.issuer ?? root.principal,
     );
     return env.ucan;
@@ -142,7 +142,7 @@ test('revoked through: a device a revoked member vouched for is rejected too', a
   const member = await person(2);
   const device = await person(3);
   const chain = await readChain(await membershipFor(member.principal.did()));
-  const passed = await delegate({ issuer: member.principal, audience: device.principal.did(), subject: root.principal.did(), cmd: '/workspace' });
+  const passed = await delegate({ issuer: member.principal, audience: device.principal.did(), subject: root.principal.did(), cmd: '/workspace/files/read' });
   const present = () => presentMembership({ self: device.principal, membership: chainContainer([...chain, passed]), rootDid: root.principal.did(), remotePublicKey: acceptor.kp.publicKey });
   assert.equal((await gate(device.kp.publicKey, await present())).ok, true);
   assert.equal((await gate(device.kp.publicKey, await present(), { isRevoked: (cid) => cid === chain[0]!.cid })).ok, false);

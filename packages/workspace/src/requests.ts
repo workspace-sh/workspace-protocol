@@ -88,7 +88,7 @@ export interface InboxWorkspace {
   /**
    * Answer an invite's claim, spending a use if it is good.
    *
-   * `invitation` is the `/workspace/members/invite` invocation the claiming
+   * `invitation` is the `/workspace/manage/members/invite` invocation the claiming
    * device sent, and `claimer` is the device on the other end of the channel,
    * whose key the connection proved: the invocation must name it. Absent means
    * this device answers no invites, and every claim is answered `unknown`.

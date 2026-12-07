@@ -88,7 +88,7 @@ export interface ClaimMessage {
   /** What the joining person calls this device. Never trusted, only recorded. */
   name: string;
   /**
-   * The claim: a `/workspace/members/invite` invocation in a UCAN container,
+   * The claim: a `/workspace/manage/members/invite` invocation in a UCAN container,
    * signed with the invite's key, naming the claiming device, with the chain
    * from the link as its proofs.
    */

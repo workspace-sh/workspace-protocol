@@ -3,7 +3,7 @@
 // invite; docs/permissions/roles-and-sharing.md § Grants).
 //
 // An invite is a UCAN 1.0 delegation to a key made for that one invite: the
-// inviting admin delegates `/workspace/members/invite` to it, its policy fixing
+// inviting admin delegates `/workspace/manage/members/invite` to it, its policy fixing
 // the role whoever claims it gets, its `exp` the invite's expiry. The link
 // carries that key's seed and the delegation's chain. Claiming is an invocation
 // signed with the seed, naming the claiming device, and any admin checks it the
@@ -29,8 +29,8 @@ import b4a from 'b4a';
 /** How many bytes an invite key's seed is. */
 export const INVITE_SEED_BYTES = 32;
 
-/** The command an invite delegates, and its claim invokes. Covered by `/workspace/members` and `/workspace`. */
-export const INVITE_COMMAND = '/workspace/members/invite';
+/** The command an invite delegates, and its claim invokes. Covered by `/workspace/manage` and `/workspace`. */
+export const INVITE_COMMAND = '/workspace/manage/members/invite';
 
 /** What a link's `#invite=` fragment holds: the invite key's seed, and the chain delegating to it (a UCAN container). */
 export interface InviteToken {

@@ -165,7 +165,7 @@ async function certificate(personSeed: Uint8Array, device: Did): Promise<string>
   const person = didFromSeed(personSeed);
   const resource = `workspace://v1/${workspaceIdForRoot(person)}`;
   const envelope = await createEnvelope(
-    { did: device, resource, key: K, capability: { can: 'workspace/read', with: resource } },
+    { did: device, resource, key: K },
     await principalFromSeed(personSeed),
   );
   return Buffer.from(envelope.ucan).toString('base64');

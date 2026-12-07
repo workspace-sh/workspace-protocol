@@ -66,14 +66,14 @@ test('end-to-end: create + consume produces matching keys for each recipient', a
     root,
     rootSecretKey: rootKp.secretKey,
     recipients: [
-      { did: alice.did(), resource: RESOURCE, key: k0Org, capability: CAN },
-      { did: bob.did(), resource: RESOURCE, key: k0Org, capability: CAN },
+      { did: alice.did(), resource: RESOURCE, key: k0Org },
+      { did: bob.did(), resource: RESOURCE, key: k0Org },
       // Alice also gets her tier-1 key in the same bundle.
       {
         did: alice.did(),
         resource: `${RESOURCE}/alice`,
         key: k1Alice,
-        capability: { can: 'workspace/read', with: `${RESOURCE}/alice` },
+        role: 'viewer',
       },
     ],
   });
@@ -115,7 +115,7 @@ test('non-recipient: consuming a bundle with no envelope for self returns mine: 
     createdAt: 1717200000,
     root,
     rootSecretKey: rootKp.secretKey,
-    recipients: [{ did: alice.did(), resource: RESOURCE, key, capability: CAN }],
+    recipients: [{ did: alice.did(), resource: RESOURCE, key }],
   });
 
   // Eve isn't a recipient; the bundle's still readable (it's not an error to
@@ -232,7 +232,7 @@ test('tampered envelope wrappedKey causes unwrap-level failure', async () => {
     createdAt: 1717200000,
     root,
     rootSecretKey: rootKp.secretKey,
-    recipients: [{ did: alice.did(), resource: RESOURCE, key, capability: CAN }],
+    recipients: [{ did: alice.did(), resource: RESOURCE, key }],
   });
 
   // Flip a bit in alice's wrapped key.
@@ -266,7 +266,7 @@ test('serialise + deserialise round-trip preserves consumability', async () => {
     createdAt: 1717200000,
     root,
     rootSecretKey: rootKp.secretKey,
-    recipients: [{ did: alice.did(), resource: RESOURCE, key, capability: CAN }],
+    recipients: [{ did: alice.did(), resource: RESOURCE, key }],
   });
 
   const serialised = serialiseBundle(original);
@@ -302,7 +302,7 @@ test('audience mismatch: trying to consume someone else\'s envelope is rejected'
     createdAt: 1717200000,
     root,
     rootSecretKey: rootKp.secretKey,
-    recipients: [{ did: alice.did(), resource: RESOURCE, key, capability: CAN }],
+    recipients: [{ did: alice.did(), resource: RESOURCE, key }],
   });
 
   // Re-label alice's envelope as if it were for bob.
@@ -338,7 +338,6 @@ test('expired envelope UCAN is rejected', async () => {
         did: alice.did(),
         resource: RESOURCE,
         key,
-        capability: CAN,
         expiration: past, // already expired
       },
     ],
@@ -364,7 +363,7 @@ async function trivialBundle(rootByte = 99, logs?: Manifest['logs']): Promise<Bu
     createdAt: 1717200000,
     root,
     rootSecretKey: rootKp.secretKey,
-    recipients: [{ did: alice.did(), resource: RESOURCE, key, capability: CAN }],
+    recipients: [{ did: alice.did(), resource: RESOURCE, key }],
     ...(logs ? { logs } : {}),
   });
 }

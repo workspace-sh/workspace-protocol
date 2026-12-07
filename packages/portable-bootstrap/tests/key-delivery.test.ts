@@ -73,7 +73,7 @@ async function fixture() {
   const workspaceId = workspaceIdForRoot(root.did());
   const resource = `workspace://v1/${workspaceId}`;
   const capability: CapabilityDescriptor = { can: 'workspace/read', with: resource };
-  return { rootKp, root, resource, capability };
+  return { rootKp, root, resource };
 }
 
 function freshSymKey(): Uint8Array {
@@ -87,14 +87,14 @@ function freshSymKey(): Uint8Array {
 // ---------------------------------------------------------------------------
 
 test('publish + scan: recipient finds and unwraps their delivery', async () => {
-  const { root, resource, capability } = await fixture();
+  const { root, resource } = await fixture();
   const bobKp = seededKey(2);
   const bob = await principalFromSeed(bobKp.secretKey.subarray(0, 32));
   const key = freshSymKey();
 
   const log = memoryLog();
   const envelope = await createEnvelope(
-    { did: bob.did(), resource, key, capability },
+    { did: bob.did(), resource, key },
     root,
   );
   const len = await publishDelivery(log, envelope);
@@ -114,7 +114,7 @@ test('publish + scan: recipient finds and unwraps their delivery', async () => {
 });
 
 test('a peer not addressed sees no deliveries', async () => {
-  const { root, resource, capability } = await fixture();
+  const { root, resource } = await fixture();
   const bobKp = seededKey(2);
   const carolKp = seededKey(3);
   const bob = await principalFromSeed(bobKp.secretKey.subarray(0, 32));
@@ -123,7 +123,7 @@ test('a peer not addressed sees no deliveries', async () => {
   const log = memoryLog();
   await publishDelivery(
     log,
-    await createEnvelope({ did: bob.did(), resource, key: freshSymKey(), capability }, root),
+    await createEnvelope({ did: bob.did(), resource, key: freshSymKey() }, root),
   );
 
   const result = await scanDeliveries(log, {
@@ -140,7 +140,7 @@ test('a peer not addressed sees no deliveries', async () => {
 // ---------------------------------------------------------------------------
 
 test('cursor: scanning from a cursor only returns new deliveries', async () => {
-  const { root, resource, capability } = await fixture();
+  const { root, resource } = await fixture();
   const bobKp = seededKey(2);
   const bob = await principalFromSeed(bobKp.secretKey.subarray(0, 32));
 
@@ -154,7 +154,7 @@ test('cursor: scanning from a cursor only returns new deliveries', async () => {
   const k1 = freshSymKey();
   await publishDelivery(
     log,
-    await createEnvelope({ did: bob.did(), resource, key: k1, capability }, root),
+    await createEnvelope({ did: bob.did(), resource, key: k1 }, root),
   );
   const first = await scanDeliveries(log, scanOpts);
   assert.equal(first.deliveries.length, 1);
@@ -164,7 +164,7 @@ test('cursor: scanning from a cursor only returns new deliveries', async () => {
   const k2 = freshSymKey();
   await publishDelivery(
     log,
-    await createEnvelope({ did: bob.did(), resource, key: k2, capability }, root),
+    await createEnvelope({ did: bob.did(), resource, key: k2 }, root),
   );
 
   // Resuming from the prior cursor returns only the new delivery.
@@ -180,7 +180,7 @@ test('cursor: scanning from a cursor only returns new deliveries', async () => {
 // ---------------------------------------------------------------------------
 
 test('interleaved deliveries: each peer gets only theirs', async () => {
-  const { root, resource, capability } = await fixture();
+  const { root, resource } = await fixture();
   const bobKp = seededKey(2);
   const carolKp = seededKey(3);
   const bob = await principalFromSeed(bobKp.secretKey.subarray(0, 32));
@@ -188,7 +188,7 @@ test('interleaved deliveries: each peer gets only theirs', async () => {
 
   const log = memoryLog();
   const mk = (did: typeof bob) =>
-    createEnvelope({ did: did.did(), resource, key: freshSymKey(), capability }, root);
+    createEnvelope({ did: did.did(), resource, key: freshSymKey() }, root);
 
   await publishDelivery(log, await mk(bob));
   await publishDelivery(log, await mk(carol));
@@ -220,7 +220,7 @@ test('interleaved deliveries: each peer gets only theirs', async () => {
 // ---------------------------------------------------------------------------
 
 test('unrecognised and unparseable blocks are skipped', async () => {
-  const { root, resource, capability } = await fixture();
+  const { root, resource } = await fixture();
   const bobKp = seededKey(2);
   const bob = await principalFromSeed(bobKp.secretKey.subarray(0, 32));
 
@@ -231,7 +231,7 @@ test('unrecognised and unparseable blocks are skipped', async () => {
   // Then a real delivery.
   await publishDelivery(
     log,
-    await createEnvelope({ did: bob.did(), resource, key: freshSymKey(), capability }, root),
+    await createEnvelope({ did: bob.did(), resource, key: freshSymKey() }, root),
   );
 
   const result = await scanDeliveries(log, {
@@ -245,7 +245,7 @@ test('unrecognised and unparseable blocks are skipped', async () => {
 });
 
 test('a delivery for us that fails validation routes to onError without aborting the scan', async () => {
-  const { root, resource, capability } = await fixture();
+  const { root, resource } = await fixture();
   const fakeRootKp = seededKey(9);
   const fakeRoot = await principalFromSeed(fakeRootKp.secretKey.subarray(0, 32));
   const bobKp = seededKey(2);
@@ -256,13 +256,13 @@ test('a delivery for us that fails validation routes to onError without aborting
   // its chain won't terminate at the workspace root, so validation fails.
   await publishDelivery(
     log,
-    await createEnvelope({ did: bob.did(), resource, key: freshSymKey(), capability }, fakeRoot),
+    await createEnvelope({ did: bob.did(), resource, key: freshSymKey() }, fakeRoot),
   );
   // Block 1: a legitimate delivery from the real root.
   const goodKey = freshSymKey();
   await publishDelivery(
     log,
-    await createEnvelope({ did: bob.did(), resource, key: goodKey, capability }, root),
+    await createEnvelope({ did: bob.did(), resource, key: goodKey }, root),
   );
 
   const errors: Array<{ index: number; message: string }> = [];
@@ -286,11 +286,11 @@ test('a delivery for us that fails validation routes to onError without aborting
 // ---------------------------------------------------------------------------
 
 test('publishDelivery refuses a non-writable log', async () => {
-  const { root, resource, capability } = await fixture();
+  const { root, resource } = await fixture();
   const bobKp = seededKey(2);
   const bob = await principalFromSeed(bobKp.secretKey.subarray(0, 32));
   const envelope = await createEnvelope(
-    { did: bob.did(), resource, key: freshSymKey(), capability },
+    { did: bob.did(), resource, key: freshSymKey() },
     root,
   );
 

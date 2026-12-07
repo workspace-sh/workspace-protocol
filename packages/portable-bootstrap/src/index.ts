@@ -173,15 +173,16 @@ const ONE_YEAR_SECONDS = 60 * 60 * 24 * 365;
 /**
  * A member's role, and the commands it carries (docs/permissions/roles-and-sharing.md
  * § Grants). Each command is one delegation from the workspace root; a command
- * covers those beneath it.
+ * covers those beneath it, so most roles are one delegation and a grant fits
+ * one DHT record (grants.ts).
  */
 export type MemberRole = 'admin' | 'manager' | 'editor' | 'viewer';
 
 export const ROLE_COMMANDS: Record<MemberRole, readonly string[]> = {
   admin: ['/workspace'],
-  manager: ['/workspace/read', '/workspace/members', '/workspace/settings'],
-  editor: ['/workspace/read', '/workspace/edit', '/workspace/share'],
-  viewer: ['/workspace/read'],
+  manager: ['/workspace/manage', '/workspace/files/read'],
+  editor: ['/workspace/files'],
+  viewer: ['/workspace/files/read'],
 };
 
 function defaultExpiration(): number {
@@ -307,7 +308,7 @@ export interface ConsumedEnvelope {
   key: Uint8Array;
   /** The membership, checked: one chain from the root to this peer per command, each root first. */
   chains: Delegated[][];
-  /** The commands it grants, e.g. `/workspace/read`. */
+  /** The commands it grants, e.g. `/workspace/files`. */
   commands: string[];
 }
 

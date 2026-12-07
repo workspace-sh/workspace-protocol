@@ -52,9 +52,8 @@ async function writeFormat2(storage: string, folder: string, docs: string[]): Pr
     keyPairFromSeed(ROOT_SEED).secretKey,
   );
   const resource = `workspace://v1/${workspaceId}`;
-  const capability = { with: resource, can: 'workspace/read' } as never;
   for (const did of [didFromSeed(ROOT_SEED), didFromSeed(BOB_SEED)]) {
-    bundle.envelopes.push(await createEnvelope({ did, resource, key: k0, capability }, root));
+    bundle.envelopes.push(await createEnvelope({ did, resource, key: k0 }, root));
   }
   await writeBundleFolder(bundle, folder);
   for (const key of [rawData.key, keyDelivery.key, blobs.key]) {
