@@ -189,7 +189,7 @@ test('through a real child, an invite crosses as the link spells it, and a near-
 
     // A well-formed invite is accepted by the child, which goes on to look
     // for an admin — there is none without a DHT, so cancel once it starts.
-    const good = encodeInvite(new Uint8Array(32).fill(7));
+    const good = encodeInvite({ seed: new Uint8Array(32).fill(7), chain: new Uint8Array(64).fill(9) });
     const controller = new AbortController();
     const stages: AskStage[] = [];
     await assert.rejects(
@@ -260,7 +260,7 @@ test('through a real child, a claim with no admin online says it is waiting, and
       return stages;
     };
 
-    assert.deepEqual(await run(encodeInvite(new Uint8Array(32).fill(7))), ['finding-admin', 'waiting-for-admin']);
+    assert.deepEqual(await run(encodeInvite({ seed: new Uint8Array(32).fill(7), chain: new Uint8Array(64).fill(9) })), ['finding-admin', 'waiting-for-admin']);
     assert.deepEqual(await run(undefined), ['finding-admin'], 'an ask with no admin borrowed the claim\'s waiting stage');
   } finally {
     await rm(base, { recursive: true, force: true });

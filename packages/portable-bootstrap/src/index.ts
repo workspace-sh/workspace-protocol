@@ -633,16 +633,17 @@ export type {
   RevealMessage,
 } from './requests.ts';
 
-// Invite secrets — the bearer token an invite link carries, and the
-// z-base-32 it is written in.
+// Invites — a delegation to a key made for one invite, carried with that key's
+// seed in a link, and the z-base-32 it is written in.
 export {
-  INVITE_SECRET_BYTES,
+  INVITE_COMMAND,
+  INVITE_SEED_BYTES,
   decodeInvite,
   decodeZBase32,
   encodeInvite,
   encodeZBase32,
-  inviteIdFor,
 } from './invites.ts';
+export type { InviteToken } from './invites.ts';
 export { MAX_WELCOME_BYTES, decodeWelcome, encodeWelcome } from './welcome.ts';
 export type { Welcome } from './welcome.ts';
 

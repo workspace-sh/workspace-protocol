@@ -1,22 +1,24 @@
-// The invites an admin has minted, and what happens when one is presented
-// (workspace-p2p-spike docs/permissions/join-by-link.md § Claiming an invite).
+// The invites an admin knows of, and how many more times each may be claimed
+// (docs/permissions/join-by-link.md § Claiming an invite).
+//
+// An invite is a UCAN delegation to a key made for it (portable-bootstrap
+// invites.ts), so whether a claim is genuine, unexpired and unrevoked is the
+// UCAN check's to say, on any admin. What UCAN does not express is a use
+// count, so each admin keeps one here, keyed by the delegation's CID. An admin
+// that did not mint an invite learns of it from its first claim, with the uses
+// its delegation's meta names.
 //
 // Like ./requests.ts, this decides what happens when and nothing else: no
 // network, no storage, no UI. Records in, a verdict out. The owner persists
-// whatever `toJSON` returns and hands it back next time.
-//
-// It never sees a secret. The caller makes the randomness, keeps the secret
-// for the link, and gives this only `inviteIdFor(secret)` — so a store that
-// leaks (a backup, a synced data directory, a support bundle) cannot be turned
-// back into a working invite. `RequestInbox` is handed `randomNonce` for the
-// same reason: the part that must stay secret stays with the caller.
+// whatever `toJSON` returns and hands it back next time. It never holds an
+// invite's seed: only the link does.
 //
 // This is device-local admin state and belongs in the data directory, never in
 // the workspace folder. The folder is the thing people copy about.
 
-/** What an admin knows about one invite it has minted. */
+/** What an admin knows about one invite. */
 export interface InviteRecord {
-  /** `inviteIdFor(secret)` — SHA-256 of the secret, hex. Never the secret. */
+  /** The CID of the invite's delegation. Never its seed. */
   readonly id: string;
   /** When it was minted, epoch ms. */
   readonly createdAt: number;
@@ -30,6 +32,12 @@ export interface InviteRecord {
   readonly label?: string;
   /** What whoever claims it may do. Absent is an editor, as every invite was before roles. */
   readonly role?: 'editor' | 'viewer';
+  /**
+   * The invite's chain, a UCAN container in base64, on the admin that minted
+   * it: what taking it back revokes. Absent on an admin that learned of it
+   * from a claim.
+   */
+  readonly chain?: string;
 }
 
 /**
@@ -77,6 +85,7 @@ export class InviteStore {
     uses?: number;
     label?: string;
     role?: 'editor' | 'viewer';
+    chain?: string;
     now?: number;
   }): InviteRecord {
     const now = args.now ?? Date.now();
@@ -90,10 +99,21 @@ export class InviteStore {
       revoked: false,
       ...(args.label === undefined ? {} : { label: args.label }),
       ...(args.role === 'viewer' ? { role: args.role } : {}),
+      ...(args.chain === undefined ? {} : { chain: args.chain }),
     };
     this.records.set(record.id, record);
     this.onChange();
     return { ...record };
+  }
+
+  /**
+   * The record for an invite another admin minted, made on its first claim:
+   * its delegation has already been checked, so its expiry, uses and role
+   * are the delegation's. An invite this device knows already is left as it is.
+   */
+  adopt(args: { id: string; expiresAt: number; uses: number; role?: 'editor' | 'viewer'; now?: number }): void {
+    if (this.records.has(args.id)) return;
+    this.create(args);
   }
 
   /** Every invite still worth showing, newest first. */
@@ -121,6 +141,7 @@ export class InviteStore {
 
   /**
    * Answer an invite someone has presented, spending a use if it is good.
+   * Its delegation is checked before this is asked; this is the use count.
    *
    * The order of the checks is the order of the truth: revoked beats expired
    * beats spent, so an admin who took an invite back is told that, whatever
