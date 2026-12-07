@@ -34,7 +34,7 @@ const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
-import { admitMember, askToWrite, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
+import { admitMember, askToWrite, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -116,6 +116,7 @@ import {
   type Manifest,
   type Revocation,
   type Welcome,
+  revocationHolds,
 } from '@workspace.sh/portable-bootstrap';
 import { RevokedMembers } from './revoked.ts';
 import { DEFAULT_INVITE_USES, INVITE_LIFETIME_MS, InviteStore, type ClaimVerdict, type InviteRecord } from './invites.ts';
@@ -1047,6 +1048,7 @@ export class Workspace {
       for (const cb of this.listeners) cb();
       this.askToWriteInBackground();
       this.noteReadmissions();
+      this.noteUnshares();
     });
     // A grant delivered for a new role may arrive after the record that gave it.
     this.offDelivery = this.keyDeliveryLog.on('append', () => this.askToWriteInBackground());
@@ -1085,6 +1087,40 @@ export class Workspace {
    * them, from the base's records: the gate, this device's status and the
    * member lists all ask it.
    */
+/**
+   * Revocations carried by unshare records (workspace#1088): each guest
+   * delegation a link was made with, revoked by whoever made the link, held
+   * with the rest so every member refuses it. Checked before it is believed.
+   */
+  private noteUnshares(): void {
+    void systemRecords(this.base)
+      .then(async (records) => {
+        for (const r of records) {
+          if (r.t !== 'unshare') continue;
+          for (const text of r.revocations) {
+            const revocation = await revocationHolds(new Uint8Array(b4a.from(text, 'base64')), this.rootDid);
+            if (revocation !== null && !this.revoked.isRevoked(revocation.cid)) this.revoked.add(revocation);
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
+  /** Record a live share this device made (workspace#1088), as this device, from its own delegations. */
+  async recordShare(share: Parameters<typeof appendShare>[3]): Promise<void> {
+    await appendShare(this.base, await this.asDevice(), this.rootDid, share);
+  }
+
+  /** Record that a live share this device made was turned off, with the revocations of its guest's delegations. */
+  async recordUnshare(id: string, revocations: readonly Uint8Array[]): Promise<void> {
+    await appendUnshare(this.base, await this.asDevice(), this.rootDid, id, Date.now(), revocations);
+    // Held here at once, as a revocation published to the key log is: a guest asking in the same breath is refused.
+    for (const container of revocations) {
+      const revocation = await revocationHolds(container, this.rootDid);
+      if (revocation !== null) this.revoked.add(revocation);
+    }
+  }
+
   private noteReadmissions(): void {
     if (this.closed) return;
     systemRecords(this.base)
