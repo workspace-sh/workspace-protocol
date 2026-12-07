@@ -21,6 +21,7 @@ import c from 'compact-encoding';
 import { meet, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
 
+import { guestRequest } from './grant.ts';
 import { decodeShareLink, type ShareLink } from './link.ts';
 import { CHUNK, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
 
@@ -190,7 +191,13 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
       });
       conn.on('error', () => {});
       channel.open();
-      message.send(frame({ t: 'hello', id: link.id }, link.grant));
+      // Hello is the grant used once: an invocation to list the share.
+      void guestRequest({ grant: link.grant, guestSeed: link.guestSeed, share: link.id, op: 'list', path: '' }).then(
+        (invocation) => message.send(frame({ t: 'hello', id: link.id }, invocation)),
+        // A grant that isn't this link's own still says hello, with nothing, so
+        // the sharing device answers it as it answers any grant it refuses.
+        () => message.send(frame({ t: 'hello', id: link.id }, new Uint8Array(0))),
+      );
     });
   }
 
@@ -235,10 +242,14 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     if (closedWith) throw new ShareUnavailable(closedWith, WORDS[closedWith]);
     const session = await current;
     const n = ++counter;
+    // Each request is an invocation of its command for the path it names, signed by this guest's key.
+    const named = String(op === 'rename' ? args.from : args.path);
+    const invocation = await guestRequest({ grant: link.grant, guestSeed: link.guestSeed, share: link.id, op, path: named });
+    const inv = b4a.toString(invocation, 'base64');
     return new Promise((resolve, reject) => {
       session.pending.set(n, { resolve, reject });
       try {
-        session.send({ t: 'req', n, op, ...args }, data ?? null);
+        session.send({ t: 'req', n, op, ...args, inv }, data ?? null);
       } catch (error) {
         session.pending.delete(n);
         reject(error as Error);

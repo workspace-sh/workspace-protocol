@@ -2749,6 +2749,24 @@ export class Workspace {
     return [...keys];
   }
 
+  /**
+   * This device's membership as it holds it: the UCAN container from the
+   * root to this device, from the newest envelope addressed to it in the
+   * folder. What a live share's guest grant extends (#141 row 14).
+   */
+  async membership(): Promise<Uint8Array> {
+    const { envelopes } = await readBundleFolder(this.folder);
+    const mine = envelopes.filter((e) => e.recipient === this.did);
+    const newest = mine.at(-1);
+    if (newest === undefined) throw new Error('this device holds no membership in this workspace');
+    return newest.ucan;
+  }
+
+  /** Whether a delegation was revoked in this workspace (`/ucan/revoke`), as the gate reads it. */
+  isRevoked(cid: string): boolean {
+    return this.revoked.isRevoked(cid);
+  }
+
   async close(): Promise<void> {
     if (this.requestHolder?.on) {
       this.requestHolder.on = false;

@@ -72,6 +72,10 @@ import type {
  */
 export type StartSharing = (opts: {
   seed: Uint8Array;
+  /** The workspace's root DID, and this device's membership from it: a guest's grant extends it. */
+  rootDid: Did;
+  membership(): Uint8Array | Promise<Uint8Array>;
+  isRevoked?(cid: string): boolean;
   relay: string;
   folder: string;
   /** Save a guest's write as this device's edit: `path` relative to `folder`. */
@@ -543,7 +547,7 @@ export class WorkspaceChild {
         return this.require(params.handle).status() satisfies WsStatusResult;
       }
       case 'wsShare': {
-        this.require(params.handle);
+        const ws = this.require(params.handle);
         const startSharing = this.startSharing;
         if (!startSharing) throw new Error('live share is not available here');
         const relay = params.relay ?? this.relays[0];
@@ -563,6 +567,9 @@ export class WorkspaceChild {
             ids: new Set(),
             sharing: startSharing({
               seed: hexToBytes(params.identitySeedHex),
+              rootDid: ws.rootDid,
+              membership: () => ws.membership(),
+              isRevoked: (cid) => ws.isRevoked(cid),
               relay,
               folder,
               save: (path, bytes, basedOn) => this.askAppToSave(made.handles.at(-1)!, `${folder}/${path}`, bytes, basedOn),
