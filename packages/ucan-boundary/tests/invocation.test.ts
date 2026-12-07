@@ -172,7 +172,10 @@ test('revocation: an issuer in the chain revokes, with its path witness', async 
   const grant = await delegate({ issuer: member, audience: guest.did(), subject: root.did(), cmd: '/workspace/read' });
 
   const byMember = await checkRevocation(await revoke({ issuer: member, path: [grant] }));
-  assert.deepEqual(byMember, { ok: true, revoked: grant.cid, revoker: member.did() });
+  assert.deepEqual(byMember, { ok: true, revoked: grant.cid, revoker: member.did(), audience: guest.did(), subject: root.did(), meta: {} });
+  const said = await checkRevocation(await revoke({ issuer: member, path: [grant], meta: { at: 1765000000 } }));
+  assert.ok(said.ok);
+  assert.deepEqual(said.meta, { at: 1765000000 });
 
   // The root revokes the guest's grant through the member's membership.
   const byRoot = await checkRevocation(await revoke({ issuer: root, path: [mine, grant] }));

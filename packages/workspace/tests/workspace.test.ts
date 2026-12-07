@@ -22,9 +22,11 @@ import {
   deserialiseEnvelope,
   findGrant,
   readBundleFolder,
+  presentMembership,
   verifyMembership,
   writeBundleFolder,
 } from '@workspace.sh/portable-bootstrap';
+import { principalFromSeed, readChain, replayStore } from '@workspace.sh/ucan-boundary';
 
 import { fakeBases } from './fake-base.ts';
 import { JOIN_CANCELLED, NO_ACCESS, NO_MEMBER_ONLINE, NOT_FOUND, NOT_YET_A_WRITER, Workspace, rootDidFromLink, type JoinStage } from '../src/index.ts';
@@ -1087,19 +1089,27 @@ test('a member passes its grant to its other device, which opens, writes, and go
     assert.equal(listed?.writes, true);
 
     // The gate lets the device in on its delegated grant, until the member it came through is revoked.
-    const proof = { ucan: deserialiseEnvelope(grant).ucan };
-    const gate = (revoked: Did[]) =>
+    const chain = deserialiseEnvelope(grant).ucan;
+    const [bobsMembership] = await readChain(chain);
+    const acceptor = new Uint8Array(32).fill(7);
+    const gate = async (revoked: string[]) =>
       verifyMembership({
-        proof,
+        proof: await presentMembership({
+          self: await principalFromSeed(CAROL_SEED),
+          membership: chain,
+          rootDid: admin.rootDid,
+          remotePublicKey: publicKeyFromDid(didFromSeed(acceptor)),
+        }),
         remotePublicKey: publicKeyFromDid(carolDid),
         rootDid: admin.rootDid,
-        resource: `workspace://v1/${admin.id}`,
-        isRevoked: (did) => revoked.includes(did),
+        self: didFromSeed(acceptor),
+        replayStore: replayStore(),
+        isRevoked: (cid) => revoked.includes(cid),
       });
     assert.equal((await gate([])).ok, true);
-    const refused = await gate([didFromSeed(BOB_SEED)]);
+    const refused = await gate([bobsMembership!.cid]);
     assert.equal(refused.ok, false);
-    assert.match(refused.reason ?? '', /delegated by/);
+    assert.match(refused.reason ?? '', /revoked/);
 
     await assert.rejects(carol.grantDevice(didFromSeed(new Uint8Array(32).fill(5))), /cannot pass it on/);
 

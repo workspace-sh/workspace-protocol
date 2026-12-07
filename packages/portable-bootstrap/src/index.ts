@@ -590,7 +590,7 @@ export type { Delivery, ScanResult, ScanDeliveriesOptions } from './key-delivery
 // Revocation — the other kind of record the key delivery log carries, saying
 // a device is no longer a member. Forward-only: it stops future connections
 // and never recalls what already replicated.
-export { createRevocation, publishRevocation, revocationHolds, scanRevocations } from './revocations.ts';
+export { createRevocations, publishRevocation, revocationHolds, scanRevocations } from './revocations.ts';
 export type { Revocation, ScanRevocationsOptions, ScanRevocationsResult } from './revocations.ts';
 
 // Grant records — how a device holding only a workspace:// link finds the

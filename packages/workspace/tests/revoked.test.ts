@@ -16,7 +16,8 @@ import { createRequire } from 'node:module';
 
 import b4a from 'b4a';
 import { didFromSeed, type Log, type LogKey } from '@workspace.sh/p2p-runtime';
-import { createRevocation, publishRevocation } from '@workspace.sh/portable-bootstrap';
+import { createEnvelope, createRevocations, publishRevocation } from '@workspace.sh/portable-bootstrap';
+import { principalFromSeed } from '@workspace.sh/ucan-boundary';
 
 import { RevokedMembers } from '../src/revoked.ts';
 
@@ -74,12 +75,19 @@ function holeyLog() {
   };
 }
 
-const revoke = (subject: typeof MEMBER, at: number) =>
-  createRevocation({ subject, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey, at });
+/** `revoker` (the root unless said) revokes a membership it gives `subject`. */
+async function revokeBy(seed: Uint8Array, subject: typeof MEMBER, at: number) {
+  const revoker = await principalFromSeed(seed);
+  const capability = { can: 'workspace', with: 'workspace://v1/test' };
+  const { ucan } = await createEnvelope({ did: subject, resource: capability.with, key: new Uint8Array(32), capability }, revoker);
+  const [revocation] = await createRevocations({ revoker, memberships: [ucan], rootDid: revoker.did(), at });
+  return revocation!;
+}
+const revoke = (subject: typeof MEMBER, at: number) => revokeBy(new Uint8Array(32).fill(1), subject, at);
 
 test('a revocation is read when the log already holds it', async () => {
   const { log } = holeyLog();
-  await publishRevocation(log, revoke(MEMBER, 10));
+  await publishRevocation(log, await revoke(MEMBER, 10));
 
   const revoked = new RevokedMembers();
   await revoked.follow(log, ROOT_DID);
@@ -94,7 +102,7 @@ test('a revocation appended later arrives without being asked for', async () => 
   await revoked.follow(log, ROOT_DID);
   assert.equal(revoked.has(MEMBER), false);
 
-  await publishRevocation(log, revoke(MEMBER, 10));
+  await publishRevocation(log, await revoke(MEMBER, 10));
   // The append subscription fires synchronously; the read it starts does not.
   await revoked.refresh();
   assert.equal(revoked.has(MEMBER), true);
@@ -102,8 +110,8 @@ test('a revocation appended later arrives without being asked for', async () => 
 
 test('a revocation hidden behind a gap is not seen, and IS seen once the gap fills', async () => {
   const { log, hold, fill } = holeyLog();
-  await publishRevocation(log, revoke(OTHER, 10));
-  await publishRevocation(log, revoke(MEMBER, 20));
+  await publishRevocation(log, await revoke(OTHER, 10));
+  await publishRevocation(log, await revoke(MEMBER, 20));
   // Block 1 has not arrived, so the revocation in it cannot be read. This is
   // the fail-open: the device goes on admitting someone the root removed.
   hold(1);
@@ -124,7 +132,7 @@ test('a revocation hidden behind a gap is not seen, and IS seen once the gap fil
 
 test('catching up costs nothing when there is nothing new', async () => {
   const { log } = holeyLog();
-  await publishRevocation(log, revoke(MEMBER, 10));
+  await publishRevocation(log, await revoke(MEMBER, 10));
 
   let reads = 0;
   const counting: Log = {
@@ -146,7 +154,7 @@ test('catching up costs nothing when there is nothing new', async () => {
 
 test('a read that fails leaves what was already known intact', async () => {
   const { log, hold } = holeyLog();
-  await publishRevocation(log, revoke(MEMBER, 10));
+  await publishRevocation(log, await revoke(MEMBER, 10));
   const revoked = new RevokedMembers();
   await revoked.follow(log, ROOT_DID);
   assert.equal(revoked.has(MEMBER), true);
@@ -174,7 +182,7 @@ test('a read that fails leaves what was already known intact', async () => {
 
 test('closing is not un-revoking', async () => {
   const { log } = holeyLog();
-  await publishRevocation(log, revoke(MEMBER, 10));
+  await publishRevocation(log, await revoke(MEMBER, 10));
   const revoked = new RevokedMembers();
   await revoked.follow(log, ROOT_DID);
 
@@ -190,7 +198,7 @@ test('an admin knows who it revoked before the log has been read back', async ()
   const revoked = new RevokedMembers();
   await revoked.follow(log, ROOT_DID);
 
-  const revocation = revoke(MEMBER, 10);
+  const revocation = await revoke(MEMBER, 10);
   revoked.add(revocation);
   assert.equal(revoked.has(MEMBER), true, 'an admin that revokes and is connected to at once must refuse');
   assert.deepEqual(revoked.list().map((r) => r.subject), [MEMBER]);
@@ -198,8 +206,8 @@ test('an admin knows who it revoked before the log has been read back', async ()
 
 test('the earliest revocation of a device is the one kept', async () => {
   const { log } = holeyLog();
-  await publishRevocation(log, revoke(MEMBER, 10));
-  await publishRevocation(log, revoke(MEMBER, 99));
+  await publishRevocation(log, await revoke(MEMBER, 10));
+  await publishRevocation(log, await revoke(MEMBER, 99));
 
   const revoked = new RevokedMembers();
   await revoked.follow(log, ROOT_DID);
@@ -208,12 +216,9 @@ test('the earliest revocation of a device is the one kept', async () => {
 
 test('a block signed by someone else revokes nobody', async () => {
   const { log } = holeyLog();
-  const impostor = hypercoreCrypto.keyPair(Buffer.from(new Uint8Array(32).fill(9))) as { secretKey: Buffer };
-  await publishRevocation(
-    log,
-    createRevocation({ subject: MEMBER, rootDid: ROOT_DID, rootSecretKey: impostor.secretKey, at: 10 }),
-  );
-  await publishRevocation(log, revoke(OTHER, 20));
+  // Someone else's workspace revoking their own membership for MEMBER: valid there, nothing here.
+  await publishRevocation(log, await revokeBy(new Uint8Array(32).fill(9), MEMBER, 10));
+  await publishRevocation(log, await revoke(OTHER, 20));
 
   const revoked = new RevokedMembers();
   await revoked.follow(log, ROOT_DID);
@@ -225,7 +230,7 @@ test('a log carrying something else entirely is not mistaken for revocations', a
   const { log } = holeyLog();
   await log.append(b4a.from('not a record at all'));
   await log.append(b4a.from(JSON.stringify({ kind: 'workspace/key-delivery@1', envelope: {} })));
-  await publishRevocation(log, revoke(MEMBER, 10));
+  await publishRevocation(log, await revoke(MEMBER, 10));
 
   const revoked = new RevokedMembers();
   await revoked.follow(log, ROOT_DID);

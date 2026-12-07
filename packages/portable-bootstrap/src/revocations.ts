@@ -11,124 +11,103 @@
 // WHAT REVOCATION CAN AND CANNOT DO. It is forward-only, and saying so plainly
 // matters more than the code does:
 //
-//   - It stops future connections: the gate refuses the DID.
+//   - It stops future connections: the gate refuses any chain through a
+//     revoked delegation.
 //   - Rotating the workspace key after it makes future writes unreadable to
 //     the revoked device.
 //   - It does NOT recall what already replicated. Whatever reached that device
 //     is on that device. No protocol takes that back, here or anywhere, and a
 //     UI that implies otherwise is lying to the person using it.
 //
-// WHY THE ROOT SIGNS. The log is single-writer, and its key is named in the
-// signed manifest, so in v1 anything in it already came from the creating
-// device. The signature is what makes a revocation mean something once that
-// stops being true — more than one admin, or a revocation copied between
-// carriers the way envelopes already are. It costs one signature.
+// WHAT A REVOCATION IS. A UCAN Revocation (1.0.0-rc.1): an invocation of
+// `/ucan/revoke` naming a delegation by CID, signed by an issuer in that
+// delegation's chain, with the path from a delegation it issued down to the
+// revoked one as its witness, in a UCAN container. Revoking a member revokes
+// each delegation the root gave it; any device that member vouched for falls
+// with it, its chain passing through the revoked one. A revocation is never
+// withdrawn: letting someone back in is a new delegation.
+// https://github.com/ucan-wg/revocation
 //
 // b4a rather than Buffer: this file runs in the Bare worklet on iOS and
 // Android (#243).
 
 import b4a from 'b4a';
 
-import { publicKeyFromDid, sign, verify, type Did, type Log } from '@workspace.sh/p2p-runtime';
+import { checkRevocation, readChain, revoke, type Principal } from '@workspace.sh/ucan-boundary';
+import type { Did, Log } from '@workspace.sh/p2p-runtime';
 
-/**
- * The record kind. Versioned like the delivery kind beside it, so a later
- * shape can be told apart rather than guessed at.
- */
-const REVOCATION_KIND = 'workspace/revocation@1' as const;
+/** The record kind, versioned so a later shape can be told apart rather than guessed at. */
+const REVOCATION_KIND = 'workspace/revocation@2' as const;
 
-/** Domain separation: a signature here can never be read as one from elsewhere. */
-const SIGNING_CONTEXT = 'workspace revocation\0';
-
-/** A device the workspace root has said is no longer a member. */
+/** A delegation this workspace has revoked. */
 export interface Revocation {
-  /** The DID that is no longer admitted. */
+  /** The revoked delegation's CID: every chain through it is refused. */
+  cid: string;
+  /** Who it was to: the member, or device, no longer admitted through it. */
   subject: Did;
-  /** When the root revoked it, whole seconds since epoch. */
+  /** Who revoked it. */
+  revoker: Did;
+  /** When, whole seconds since epoch, as the revoker signed it. */
   at: number;
-  /** The root's signature over the canonical payload. */
-  signature: Uint8Array;
+  /** The revocation as it travels: a UCAN container. */
+  container: Uint8Array;
 }
 
 interface SerialisedRevocation {
   kind: typeof REVOCATION_KIND;
-  subject: Did;
-  at: number;
-  /** Hex, because a log block is JSON. */
-  signature: string;
+  /** The container, base64. */
+  revocation: string;
 }
 
 /**
- * The bytes the root signs:
- * "workspace revocation\0" ‖ root key ‖ subject key ‖ at.
- *
- * The root key is in it so a revocation cannot be lifted out of one workspace
- * and replayed into another that happens to hold the same device; `at` is in
- * it so the date cannot be edited after the fact.
+ * Revoke the delegations `memberships` (each a held chain, as a container) give
+ * to their holders. `revoker` must have issued a delegation on each chain: the
+ * root, for a membership it gave.
  */
-function payload(rootDid: Did, subject: Did, at: number): Uint8Array {
-  const when = b4a.alloc(8);
-  // Whole seconds, big-endian, as two 32-bit halves — a date stays exact well
-  // past any range that matters without reaching for BigInt, which this file
-  // would then have to carry through JSON into Bare.
-  writeUint32BE(when, 0, Math.floor(at / 0x1_0000_0000));
-  writeUint32BE(when, 4, at >>> 0);
-  return b4a.concat([
-    b4a.from(SIGNING_CONTEXT),
-    publicKeyFromDid(rootDid),
-    publicKeyFromDid(subject),
-    when,
-  ]);
-}
-
-/** Sign a revocation of `subject`. Only a holder of the root secret key can. */
-export function createRevocation(args: {
-  subject: Did;
+export async function createRevocations(args: {
+  revoker: Principal;
+  /** The chains to cut, each ending at the delegation to revoke. */
+  memberships: readonly Uint8Array[];
   rootDid: Did;
-  /** The root's 64-byte ed25519 secret key. */
-  rootSecretKey: Uint8Array;
   /** Whole seconds since epoch. Defaults to now. */
   at?: number;
-}): Revocation {
+}): Promise<Revocation[]> {
   const at = args.at ?? Math.floor(Date.now() / 1000);
   if (!Number.isSafeInteger(at) || at < 0) throw new Error('a revocation time is whole seconds since epoch');
-  if (args.subject === args.rootDid) {
-    // The root is the authority every proof chains to. A revocation of it
-    // would have to be verified with the very key it claims to withdraw, so it
-    // could never mean anything — refuse it here rather than write a block
-    // that reads as valid and does nothing.
-    throw new Error('a workspace root cannot revoke itself');
+  const out: Revocation[] = [];
+  for (const membership of args.memberships) {
+    const chain = await readChain(membership);
+    const leaf = chain.at(-1)!;
+    if (leaf.audience === args.rootDid) {
+      // The root is the authority every chain starts at: revoking a delegation to it means nothing.
+      throw new Error('a workspace root cannot revoke itself');
+    }
+    const from = chain.findIndex((d) => d.issuer === args.revoker.did());
+    if (from < 0) throw new Error(`${args.revoker.did()} issued nothing on this chain, so cannot revoke it`);
+    const container = await revoke({ issuer: args.revoker, path: chain.slice(from), meta: { at } });
+    out.push({ cid: leaf.cid, subject: leaf.audience, revoker: args.revoker.did(), at, container });
   }
-  return {
-    subject: args.subject,
-    at,
-    signature: sign(payload(args.rootDid, args.subject, at), args.rootSecretKey),
-  };
+  return out;
 }
 
-/** Whether `revocation` really was signed by this workspace's root. */
-export function revocationHolds(revocation: Revocation, rootDid: Did): boolean {
-  try {
-    return verify(
-      payload(rootDid, revocation.subject, revocation.at),
-      revocation.signature,
-      publicKeyFromDid(rootDid),
-    );
-  } catch {
-    // A subject that is not a did:key at all lands here. Not a member either.
-    return false;
-  }
+/** Check a revocation is real and about this workspace. */
+export async function revocationHolds(container: Uint8Array, rootDid: Did): Promise<Revocation | null> {
+  const checked = await checkRevocation(container);
+  if (!checked.ok || checked.subject !== rootDid) return null;
+  const at = checked.meta.at;
+  return {
+    cid: checked.revoked,
+    subject: checked.audience,
+    revoker: checked.revoker,
+    at: typeof at === 'number' && Number.isSafeInteger(at) ? at : 0,
+    container,
+  };
 }
 
 /** Append a revocation to the key delivery log. Returns the log's new length. */
 export async function publishRevocation(log: Log, revocation: Revocation): Promise<number> {
   if (!log.writable) throw new Error('key delivery log is not writable by this peer');
-  const record: SerialisedRevocation = {
-    kind: REVOCATION_KIND,
-    subject: revocation.subject,
-    at: revocation.at,
-    signature: b4a.toString(revocation.signature, 'hex'),
-  };
+  const record: SerialisedRevocation = { kind: REVOCATION_KIND, revocation: b4a.toString(revocation.container, 'base64') };
   return log.append(b4a.from(JSON.stringify(record)));
 }
 
@@ -140,7 +119,7 @@ export interface ScanRevocationsResult {
 }
 
 export interface ScanRevocationsOptions {
-  /** The workspace root, whose signature makes a revocation real. */
+  /** The workspace root: the subject a revoked chain must be about. */
   rootDid: Did;
   /** Resume from this block index (default 0). */
   fromCursor?: number;
@@ -161,10 +140,7 @@ export interface ScanRevocationsOptions {
  * the block, which for an offline log is forever — and a gate that hangs is
  * worse than one that has not yet heard about a revocation.
  */
-export async function scanRevocations(
-  log: Log,
-  opts: ScanRevocationsOptions,
-): Promise<ScanRevocationsResult> {
+export async function scanRevocations(log: Log, opts: ScanRevocationsOptions): Promise<ScanRevocationsResult> {
   const from = opts.fromCursor ?? 0;
   const to = log.contiguousLength ?? log.length;
   const revocations: Revocation[] = [];
@@ -179,12 +155,8 @@ export async function scanRevocations(
       opts.onError?.(index, asError(error));
       continue;
     }
-
     // Anything that is not a revocation record is skipped in silence, and that
-    // includes bytes that are not a record at all. This scanner only speaks up
-    // about blocks CLAIMING to be revocations — a block it cannot parse makes
-    // no claim, and is equally not the delivery scanner's, so complaining here
-    // would report the same block twice from two places.
+    // includes bytes that are not a record at all.
     let parsed: unknown;
     try {
       parsed = JSON.parse(b4a.toString(block, 'utf8'));
@@ -194,19 +166,10 @@ export async function scanRevocations(
     if (parsed === null || typeof parsed !== 'object') continue;
     const record = parsed as Partial<SerialisedRevocation>;
     if (record.kind !== REVOCATION_KIND) continue;
-
     try {
-      if (typeof record.subject !== 'string' || typeof record.at !== 'number' || typeof record.signature !== 'string') {
-        throw new Error('a revocation block is missing a field');
-      }
-      const revocation: Revocation = {
-        subject: record.subject as Did,
-        at: record.at,
-        signature: b4a.from(record.signature, 'hex'),
-      };
-      if (!revocationHolds(revocation, opts.rootDid)) {
-        throw new Error('a revocation block is not signed by this workspace root');
-      }
+      if (typeof record.revocation !== 'string') throw new Error('a revocation block has no revocation');
+      const revocation = await revocationHolds(b4a.from(record.revocation, 'base64'), opts.rootDid);
+      if (revocation === null) throw new Error('a revocation block is not a valid revocation in this workspace');
       revocations.push(revocation);
     } catch (error) {
       opts.onError?.(index, asError(error));
@@ -218,11 +181,4 @@ export async function scanRevocations(
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
-}
-
-function writeUint32BE(out: Uint8Array, at: number, value: number): void {
-  out[at] = (value >>> 24) & 0xff;
-  out[at + 1] = (value >>> 16) & 0xff;
-  out[at + 2] = (value >>> 8) & 0xff;
-  out[at + 3] = value & 0xff;
 }

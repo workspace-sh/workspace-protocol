@@ -871,6 +871,8 @@ export interface RevokeOptions {
    * The revoked delegation alone, when the revoker issued it.
    */
   readonly path: readonly Delegated[];
+  /** Said with it, and signed: a time, a reason. */
+  readonly meta?: Record<string, unknown>;
 }
 
 /** Sign a revocation, as a container holding it and its path witness. */
@@ -885,11 +887,24 @@ export async function revoke(opts: RevokeOptions): Promise<Uint8Array> {
     args: { revoke: revoked.cid, path: opts.path.map((d) => d.cid) },
     nonce: new Uint8Array(0),
     expiration: null,
+    ...(opts.meta ? { meta: opts.meta } : {}),
   });
   return containerEncode([inv.bytes, ...opts.path.map((d) => d.bytes)], 'bytes');
 }
 
-export type RevocationCheck = { ok: true; revoked: string; revoker: Did } | { ok: false; error: string };
+export type RevocationCheck =
+  | {
+      ok: true;
+      /** The revoked delegation's CID. */
+      revoked: string;
+      revoker: Did;
+      /** Who the revoked delegation was to. */
+      audience: Did;
+      /** The subject of the chain it was in: the workspace. */
+      subject: Did | null;
+      meta: Record<string, unknown>;
+    }
+  | { ok: false; error: string };
 
 /**
  * Check a revocation: signed by its issuer, and its path witness a chain of
@@ -909,7 +924,7 @@ export async function checkRevocation(container: Uint8Array | string): Promise<R
         throw new Error('a revocation is made on the revoker’s own authority');
       },
     } as unknown as Parameters<typeof Invocation.from>[0]);
-    const p = inv.payload as { iss: string; sub: string; cmd: string; args: { revoke?: unknown; path?: unknown } };
+    const p = inv.payload as { iss: string; sub: string; cmd: string; args: { revoke?: unknown; path?: unknown }; meta?: Record<string, unknown> };
     if (p.cmd !== REVOKE) return { ok: false, error: `not a revocation: ${p.cmd}` };
     if (parseDid(p.iss).did !== p.sub) return { ok: false, error: 'a revocation is about its own issuer' };
     const revokedCid = p.args.revoke;
@@ -919,6 +934,8 @@ export async function checkRevocation(container: Uint8Array | string): Promise<R
     }
     if (path.at(-1) !== revokedCid) return { ok: false, error: 'the path must end at the revoked delegation' };
     let expectedIssuer: string = p.sub;
+    let subject: Did | null = null;
+    let audience: Did | null = null;
     for (const cid of path as string[]) {
       const d = delegations.get(cid);
       if (!d) return { ok: false, error: `delegation ${cid} on the path is not in the container` };
@@ -928,9 +945,11 @@ export async function checkRevocation(container: Uint8Array | string): Promise<R
         return { ok: false, error: `delegation ${cid} on the path: ${(error as Error).message}` };
       }
       if (parseDid(d.iss.toString()).did !== expectedIssuer) return { ok: false, error: `delegation ${cid} on the path was not issued by ${expectedIssuer}` };
+      if (subject === null) subject = (d.sub ?? null) as Did | null;
+      audience = d.aud as Did;
       expectedIssuer = d.aud;
     }
-    return { ok: true, revoked: revokedCid, revoker: p.sub as Did };
+    return { ok: true, revoked: revokedCid, revoker: p.sub as Did, audience: audience!, subject, meta: p.meta ?? {} };
   } catch (error) {
     return { ok: false, error: (error as Error).message };
   }

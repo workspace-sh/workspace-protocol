@@ -1,7 +1,7 @@
 // Who this workspace has been told is no longer a member.
 //
-// The gate needs one question answered synchronously — "is this DID revoked?"
-// — while the answer arrives asynchronously, in blocks of a replicated log
+// The gate needs one question answered synchronously — "is this delegation
+// revoked?", by CID — while the answer arrives asynchronously, in blocks of a replicated log
 // that keeps growing. This holds the answer between those two facts: read what
 // the log has, keep reading as it grows, and be a plain `has` to the gate.
 //
@@ -16,7 +16,8 @@ import { scanRevocations, type Revocation } from '@workspace.sh/portable-bootstr
 import type { Did, Log } from '@workspace.sh/p2p-runtime';
 
 export class RevokedMembers {
-  private readonly revocations = new Map<Did, Revocation>();
+  /** By the revoked delegation's CID. */
+  private readonly revocations = new Map<string, Revocation>();
   private cursor = 0;
   private log: Log | null = null;
   private rootDid: Did | null = null;
@@ -32,10 +33,10 @@ export class RevokedMembers {
    */
   private readmitted = new Set<Did>();
 
-  /** The gate's question. */
-  /** The revocation naming `did`, if one has been read. */
+  /** The earliest revocation of a delegation to `did`, if one has been read. */
   of(did: Did): Revocation | undefined {
-    return this.readmitted.has(did) ? undefined : this.revocations.get(did);
+    if (this.readmitted.has(did)) return undefined;
+    return [...this.revocations.values()].filter((r) => r.subject === did).sort((a, b) => a.at - b.at)[0];
   }
 
   /**
@@ -57,8 +58,18 @@ export class RevokedMembers {
     };
   }
 
+  /** Whether a delegation to `did` has been revoked (and it was not let back in since). */
   has(did: Did): boolean {
-    return this.revocations.has(did) && !this.readmitted.has(did);
+    return this.of(did) !== undefined;
+  }
+
+  /**
+   * The gate's question: whether the delegation with this CID is revoked. A
+   * revocation is never withdrawn, so this holds even for someone let back in:
+   * they come back with a new delegation.
+   */
+  isRevoked(cid: string): boolean {
+    return this.revocations.has(cid);
   }
 
   /**
@@ -90,7 +101,11 @@ export class RevokedMembers {
 
   /** Everyone revoked, oldest first — for an admin looking at who they removed. */
   list(): Revocation[] {
-    return [...this.revocations.values()].filter((r) => !this.readmitted.has(r.subject)).sort((a, b) => a.at - b.at);
+    const earliest = new Map<Did, Revocation>();
+    for (const r of [...this.revocations.values()].sort((a, b) => a.at - b.at)) {
+      if (!this.readmitted.has(r.subject) && !earliest.has(r.subject)) earliest.set(r.subject, r);
+    }
+    return [...earliest.values()];
   }
 
   /**
@@ -159,8 +174,8 @@ export class RevokedMembers {
   }
 
   private keep(revocation: Revocation): void {
-    if (this.revocations.has(revocation.subject)) return;
-    this.revocations.set(revocation.subject, revocation);
+    if (this.revocations.has(revocation.cid)) return;
+    this.revocations.set(revocation.cid, revocation);
     for (const cb of this.listeners) cb();
   }
 

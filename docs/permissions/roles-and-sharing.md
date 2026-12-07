@@ -98,21 +98,41 @@ against a modified client by cryptography alone, which is why reading is keys.
 
 ### Grants
 
-A grant is a UCAN delegation (`packages/ucan-boundary`), issued by someone
-holding the role it gives:
+A grant is a UCAN 1.0 delegation (`packages/ucan-boundary`, on `iso-ucan`),
+issued by someone holding the role it gives. Its subject is the workspace's
+root DID; its command is the role; a path, when it has one, is a policy over
+the `path` argument of what it is used for. A person holds one delegation per
+command their role carries, all in one UCAN container.
 
-| Role | Command | Resource |
+| Role | Commands | Policy |
 |---|---|---|
-| Admin | `/workspace` | `workspace://v1/<id>` |
-| Manager | `/workspace/members`, `/workspace/settings` | `workspace://v1/<id>` |
-| Collaborator | `/workspace/edit`, `/workspace/share` | `workspace://v1/<id>/<path>` |
-| Viewer | `/workspace/read` | `workspace://v1/<id>/<path>` |
+| Admin | `/workspace` | none |
+| Manager | `/workspace/read`, `/workspace/members`, `/workspace/settings` | none |
+| Collaborator | `/workspace/read`, `/workspace/edit`, `/workspace/share` | `.path` for a folder or file |
+| Viewer | `/workspace/read` | `.path` for a folder or file |
 
-`/workspace/edit` includes reading, and a path covers everything beneath it
-(the resource policy is a path prefix ending in `/`). A grant's chain must end
-at the workspace's root key, so an Admin's or Collaborator's re-shares verify
-like the Owner's own. The log records each grant and each withdrawal as a
-membership record, so every device computes the same roles at the same point
+Every use of a grant is an invocation (UCAN Invocation 1.0) of a command the
+grant covers, signed by the device using it, carrying the chain as proofs:
+
+| Invocation | Arguments | Covered by |
+|---|---|---|
+| `/workspace/read/connect` | none | `/workspace/read`, `/workspace` |
+| `/workspace/read` | `{path}` | `/workspace/read`, `/workspace` |
+| `/workspace/edit` | `{path}` | `/workspace/edit`, `/workspace` |
+| `/workspace/edit/join` | `{base, writerKey, blobs?}` | `/workspace/edit`, `/workspace` |
+| `/workspace/members/add`, `/remove`, `/role` | `{did, role?}` | `/workspace/members`, `/workspace` |
+| `/workspace/settings/relays` | `{allow, only?}` | `/workspace/settings`, `/workspace` |
+| `/ucan/revoke` | `{revoke, path}` | an issuer in the revoked chain |
+
+A command covers the commands beneath it (`/workspace` covers every one), and
+an invocation is accepted only when every delegation in its chain admits its
+arguments: a folder grant is `["like", ".path", "Projects/*"]`, a file grant
+`["==", ".path", "Projects/Plan.md"]`. A grant's chain must start at the
+workspace's root key, so an Admin's or Collaborator's re-shares verify like the
+Owner's own. Who may write is still decided in the log (the settled
+multi-writer design): a writer's `join` is a `/workspace/edit/join`
+invocation, and membership, role and settings records are invocations too,
+checked in `apply`, so every device computes the same roles at the same point
 in the log.
 
 ### Content keys

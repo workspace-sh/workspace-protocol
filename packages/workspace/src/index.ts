@@ -58,8 +58,9 @@ import {
   type CreateRuntimeOptions,
   type RequestChannel,
   type PeerRoute,
+  type ConnectionAuth,
 } from '@workspace.sh/p2p-runtime';
-import { principalFromSeed, type Principal, type CapabilityDescriptor } from '@workspace.sh/ucan-boundary';
+import { principalFromSeed, readChain, replayStore, type Principal, type CapabilityDescriptor } from '@workspace.sh/ucan-boundary';
 import {
   createBundle,
   consumeBundle,
@@ -71,6 +72,7 @@ import {
   readBundleFolder,
   publishDelivery,
   verifyMembership,
+  presentMembership,
   workspaceIdForRoot,
   MAX_GRANTS,
   consumeEnvelope,
@@ -85,7 +87,7 @@ import {
   grantTag,
   topicIdForRoot,
   requestTopicForRoot,
-  createRevocation,
+  createRevocations,
   publishRevocation,
   encodeInvite,
   inviteIdFor,
@@ -502,10 +504,19 @@ export interface WorkspaceStatus {
  */
 function membershipGate(args: {
   rootDid: Did;
-  resource: string;
   revoked: RevokedMembers;
-}): (remotePublicKey: Uint8Array, remoteProof: Uint8Array) => Promise<boolean> {
-  return async (remotePublicKey, remoteProof) => {
+  /** This device's seed: it signs what it presents, and is the executor a peer's invocation must name. */
+  identitySeed: Uint8Array;
+  /** This device's membership as it holds it now: a chain in a container, empty until it has one. */
+  membership: () => Uint8Array;
+}): Pick<ConnectionAuth, 'verify' | 'present'> {
+  const self = didFromSeed(args.identitySeed);
+  const principal = principalFromSeed(args.identitySeed);
+  // Invocations already accepted, kept until they expire: a copied one is refused.
+  const seen = replayStore();
+  const present = async (remotePublicKey: Uint8Array) =>
+    presentMembership({ self: await principal, membership: args.membership(), rootDid: args.rootDid, remotePublicKey });
+  const verify = async (remotePublicKey: Uint8Array, remoteProof: Uint8Array): Promise<boolean> => {
     // Read any revocation that has become readable since the last connection,
     // before deciding this one. A scan stops at the log's contiguous prefix,
     // so a gap can hide a revocation, and nothing signals a gap filling —
@@ -520,11 +531,12 @@ function membershipGate(args: {
       console.warn(`[workspace] could not read revocations: ${error instanceof Error ? error.message : String(error)}`);
     });
     return verifyMembership({
-      proof: { ucan: remoteProof },
+      proof: remoteProof,
       remotePublicKey,
       rootDid: args.rootDid,
-      resource: args.resource,
-      isRevoked: (did) => args.revoked.has(did),
+      self,
+      replayStore: seen,
+      isRevoked: (cid) => args.revoked.isRevoked(cid),
     }).then((verdict) => {
       // Said on stderr: a peer that never connects looks like no peer at all,
       // and the reason is the one thing worth knowing.
@@ -533,10 +545,11 @@ function membershipGate(args: {
       return verdict.ok;
     });
   };
+  return { verify, present };
 }
 
 const CAP: (resource: string) => CapabilityDescriptor = (resource) => ({
-  can: 'workspace/read',
+  can: 'workspace',
   with: resource,
 });
 
@@ -675,7 +688,7 @@ async function updateMemberCopy(opts: WorkspaceOpenOptions, bundle: Bundle): Pro
     ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
     auth: {
       localProof: own.ucan,
-      verify: membershipGate({ rootDid, resource, revoked: new RevokedMembers() }),
+      ...membershipGate({ rootDid, revoked: new RevokedMembers(), identitySeed: opts.identitySeed, membership: () => own.ucan }),
       welcome: () => null,
       onWelcome: (_from, bytes) => {
         if (welcomed !== null) return;
@@ -1232,7 +1245,7 @@ export class Workspace {
       ...(opts.relays?.length ? { relay: { urls: opts.relays, ...(opts.relaySocket ? { socket: opts.relaySocket } : {}) } } : {}),
       auth: {
         localProof,
-        verify: membershipGate({ rootDid, resource, revoked }),
+        ...membershipGate({ rootDid, revoked, identitySeed, membership: () => localProof }),
         // The manifest and attestation, for a peer that joined from a link.
         welcome: () => welcome,
         requests: {
@@ -1402,7 +1415,7 @@ export class Workspace {
       ...(opts.relays?.length ? { relay: { urls: opts.relays, ...(opts.relaySocket ? { socket: opts.relaySocket } : {}) } } : {}),
       auth: {
         localProof,
-        verify: membershipGate({ rootDid, resource, revoked }),
+        ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => localProof }),
         // The manifest and attestation, for a peer that joined from a link.
         welcome: () => welcome,
         ...(root === null
@@ -1522,7 +1535,7 @@ export class Workspace {
         get localProof() {
           return proof;
         },
-        verify: membershipGate({ rootDid, resource, revoked }),
+        ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => proof }),
         welcome: () => welcome,
         onWelcome: (_from, bytes) => {
           if (welcomed !== null) return;
@@ -1700,7 +1713,7 @@ export class Workspace {
         get localProof() {
           return proof;
         },
-        verify: membershipGate({ rootDid, resource, revoked }),
+        ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => proof }),
         welcome: () => welcome,
         onWelcome: (_from, bytes) => {
           if (welcomed !== null) return;
@@ -1987,7 +2000,10 @@ export class Workspace {
   }
 
   /**
-   * Stop admitting a device, by publishing a revocation the root has signed.
+   * Stop admitting a device, by revoking every membership the root gave it: a
+   * UCAN `/ucan/revoke` of each delegation, by CID, published on the key
+   * delivery log. A device it vouched for falls with it, its chain passing
+   * through a revoked delegation.
    *
    * Forward-only, and the limits matter more than the call does:
    *
@@ -2006,17 +2022,18 @@ export class Workspace {
       throw new Error('only a device holding the root key can revoke a member');
     }
     if (memberDid === this.did) throw new Error('a device cannot revoke itself');
-    const revocation = createRevocation({
-      subject: memberDid,
-      rootDid: this.rootDid,
-      rootSecretKey: this.rootKeyPair.secretKey,
-    });
-    await publishRevocation(this.keyDeliveryLog, revocation);
+    // Every grant the root sealed for it: each one is in the folder's bundle (sealAndPersist).
+    const { envelopes } = await readBundleFolder(this.folder);
+    const memberships = envelopes.filter((e) => e.recipient === memberDid).map((e) => e.ucan);
+    const revocations = await createRevocations({ revoker: this.root, memberships, rootDid: this.rootDid });
+    for (const revocation of revocations) {
+      await publishRevocation(this.keyDeliveryLog, revocation);
+      // Held immediately rather than waiting to read back what we just wrote: an
+      // admin that revokes and is connected to in the same breath should refuse.
+      this.revoked.add(revocation);
+    }
     // And its writes: every writer key it has stops counting.
     if (this.base.writable) await removeMember(this.base, memberDid);
-    // Held immediately rather than waiting to read back what we just wrote: an
-    // admin that revokes and is connected to in the same breath should refuse.
-    this.revoked.add(revocation);
   }
 
   /**
