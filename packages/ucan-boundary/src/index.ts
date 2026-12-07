@@ -31,8 +31,13 @@ import { DIDKey } from 'iso-did/key';
 import { EdDSASigner } from 'iso-signatures/signers/eddsa.js';
 import { verify as verifyEd25519 } from 'iso-signatures/verifiers/eddsa.js';
 import { Resolver } from 'iso-signatures/verifiers/resolver.js';
+import { parse as parseDid } from 'iso-did';
 import { Delegation } from 'iso-ucan/delegation';
+import { decode as decodeEnvelope } from 'iso-ucan/envelope';
+import { Invocation } from 'iso-ucan/invocation';
 import { validate as policyAllows } from 'iso-ucan/policy';
+import { KVReplayStore } from 'iso-ucan/replay';
+import type { CID } from 'multiformats/cid';
 import sodiumModule from 'sodium-universal';
 
 const sodium = sodiumModule;
@@ -182,9 +187,11 @@ function tokenFromChain(chain: Chain): DelegationToken {
 // Principals
 // ---------------------------------------------------------------------------
 
-/** Generate a fresh ed25519 keypair principal. */
+/** Generate a fresh ed25519 keypair principal, from sodium's randomness (no `crypto` global in the worklet). */
 export async function generatePrincipal(): Promise<Principal> {
-  return wrap(await EdDSASigner.generate());
+  const seed = b4a.alloc(32);
+  sodium.randombytes_buf(seed);
+  return wrap(await EdDSASigner.generate(seed));
 }
 
 /**
@@ -499,4 +506,432 @@ export async function checkShareGrant(bytes: Uint8Array, opts: CheckShareGrantOp
   if (!access) return { ok: false, error: `not a share grant: ${result.capability.can}`, expired: false };
   const exp = token.meta.expiration;
   return { ok: true, access, expiresAt: exp === undefined ? null : exp * 1000 };
+}
+
+// ===========================================================================
+// UCAN 1.0 in full: delegations, invocations, revocations, containers
+// ===========================================================================
+//
+// Every use of a capability is an invocation (https://github.com/ucan-wg/invocation)
+// carrying the delegations that prove it, checked by `iso-ucan`'s `Invocation.from`:
+// signatures, principal and subject alignment, command coverage at segment
+// boundaries, each delegation's policy against the invocation's `args`, time
+// bounds, revocation and replay. Tokens travel together in a UCAN Container
+// (https://github.com/ucan-wg/container). A revocation is an invocation of
+// `/ucan/revoke` (https://github.com/ucan-wg/revocation, 1.0.0-rc.1).
+
+/** A UCAN policy: statements over an invocation's `args` (https://github.com/ucan-wg/delegation#policy). */
+export type Policy = readonly unknown[];
+
+/** A signed delegation, opaque but for what is safe to read. */
+export interface Delegated {
+  /** Its canonical CID, as a string: what a revocation names. */
+  readonly cid: string;
+  readonly issuer: Did;
+  readonly audience: Did;
+  /** The subject the chain is about; null for a powerline delegation (any subject the issuer holds). */
+  readonly subject: Did | null;
+  readonly cmd: string;
+  readonly policy: Policy;
+  /** Whole seconds since epoch; null for none. */
+  readonly expiration: number | null;
+  readonly notBefore?: number;
+  readonly meta?: Record<string, unknown>;
+  /** The signed envelope, as it travels. */
+  readonly bytes: Uint8Array;
+  /** Internal — do not access. */
+  // eslint-disable-next-line @typescript-eslint/naming-convention
+  readonly _delegation: unknown;
+}
+
+/** A signed invocation and the delegations that prove it, root first. */
+export interface Invoked {
+  readonly cid: string;
+  readonly issuer: Did;
+  /** The executor, when it isn't the subject. */
+  readonly audience?: Did;
+  readonly subject: Did;
+  readonly cmd: string;
+  readonly args: Record<string, unknown>;
+  readonly expiration: number | null;
+  readonly bytes: Uint8Array;
+  readonly proofs: readonly Delegated[];
+}
+
+/** Remembers invocations already seen until they expire, so none is accepted twice. */
+export interface ReplayStore {
+  checkAndSet(key: string, expiration: number | null): Promise<boolean>;
+}
+
+/** An in-memory replay store. */
+export function replayStore(): ReplayStore {
+  return new KVReplayStore();
+}
+
+/** Whether a delegation, by CID, has been revoked. */
+export type IsRevoked = (cid: string) => boolean | Promise<boolean>;
+
+function delegated(d: Delegation): Delegated {
+  return {
+    cid: d.cid.toString(),
+    issuer: d.iss.toString() as Did,
+    audience: d.aud as Did,
+    subject: (d.sub ?? null) as Did | null,
+    cmd: d.cmd,
+    policy: d.pol as Policy,
+    expiration: d.exp,
+    ...(d.nbf === undefined ? {} : { notBefore: d.nbf }),
+    ...(d.meta === undefined ? {} : { meta: d.meta }),
+    bytes: d.bytes,
+    _delegation: d,
+  };
+}
+
+function delegationOf(token: Delegated): Delegation {
+  return token._delegation as Delegation;
+}
+
+function invoked(inv: Invocation, proofs: readonly Delegated[]): Invoked {
+  const p = inv.payload as { iss: string; aud?: string; sub: string; cmd: string; args: Record<string, unknown>; exp: number | null };
+  return {
+    cid: inv.cid.toString(),
+    issuer: p.iss as Did,
+    ...(p.aud ? { audience: p.aud as Did } : {}),
+    subject: p.sub as Did,
+    cmd: p.cmd,
+    args: p.args,
+    expiration: p.exp,
+    bytes: inv.bytes,
+    proofs,
+  };
+}
+
+export interface DelegateOptions {
+  readonly issuer: Principal;
+  readonly audience: Did;
+  /** The subject; null for a powerline delegation. */
+  readonly subject: Did | null;
+  /** e.g. `/workspace`. */
+  readonly cmd: string;
+  /** Narrows what an invocation's `args` may be. None: anything the command allows. */
+  readonly policy?: Policy;
+  /** Whole seconds since epoch; omit or null for none. */
+  readonly expiration?: number | null;
+  readonly notBefore?: number;
+  readonly meta?: Record<string, unknown>;
+}
+
+/** Sign a delegation (https://github.com/ucan-wg/delegation). */
+export async function delegate(opts: DelegateOptions): Promise<Delegated> {
+  const d = await Delegation.create({
+    iss: signerOf(opts.issuer),
+    aud: opts.audience,
+    sub: opts.subject,
+    cmd: opts.cmd,
+    pol: opts.policy ?? [],
+    nonce: randomNonce(),
+    exp: opts.expiration === undefined || opts.expiration === null ? null : Math.floor(opts.expiration),
+    ...(opts.notBefore === undefined ? {} : { nbf: Math.floor(opts.notBefore) }),
+    ...(opts.meta === undefined ? {} : { meta: opts.meta }),
+    // Issuing is not checking: an expired delegation can be made, and is refused where it's used.
+    now: 0,
+  } as unknown as Parameters<typeof Delegation.create>[0]);
+  return delegated(d);
+}
+
+/** Read a delegation from its envelope: its shape only. Signatures and times are checked where it's used. */
+export async function readDelegation(bytes: Uint8Array): Promise<Delegated> {
+  return delegated(await Delegation.fromString(base64.encode(bytes), { now: 0 }));
+}
+
+/** Read and verify a delegation on its own: its signature, and that it isn't revoked. */
+export async function verifyDelegation(token: Delegated, opts: { isRevoked?: IsRevoked; now?: number } = {}): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    await delegationOf(token).validate({
+      verifierResolver,
+      now: opts.now ?? Math.floor(Date.now() / 1000),
+      ...(opts.isRevoked ? { isRevoked: async (cid: CID) => !!(await opts.isRevoked!(cid.toString())) } : {}),
+    });
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
+}
+
+export interface InvokeOptions {
+  readonly issuer: Principal;
+  /** The executor. Left out when it is the subject. */
+  readonly audience?: Did;
+  readonly subject: Did;
+  readonly cmd: string;
+  readonly args?: Record<string, unknown>;
+  /** The delegations that prove it, root first. None when the issuer is the subject. */
+  readonly proofs?: readonly Delegated[];
+  /** Whole seconds since epoch; null for none. Default: five minutes from now. */
+  readonly expiration?: number | null;
+  /** Instead of an expiration, seconds from now. */
+  readonly ttl?: number;
+  /** Override the nonce (a revocation's is empty). */
+  readonly nonce?: Uint8Array;
+  readonly meta?: Record<string, unknown>;
+  /** Override "now" in whole seconds, for the proofs' check as it's made. */
+  readonly now?: number;
+}
+
+/** Sign an invocation (https://github.com/ucan-wg/invocation), checking its proofs as it's made. */
+export async function invoke(opts: InvokeOptions): Promise<Invoked> {
+  const proofs = opts.proofs ?? [];
+  const inv = await Invocation.create({
+    iss: signerOf(opts.issuer),
+    ...(opts.audience && opts.audience !== opts.subject ? { aud: opts.audience } : {}),
+    sub: opts.subject,
+    cmd: opts.cmd,
+    args: opts.args ?? {},
+    prf: proofs.map(delegationOf),
+    nonce: opts.nonce ?? randomNonce(),
+    ...(opts.expiration !== undefined ? { exp: opts.expiration === null ? null : Math.floor(opts.expiration) } : {}),
+    ...(opts.ttl !== undefined ? { ttl: opts.ttl } : {}),
+    ...(opts.meta && Object.keys(opts.meta).length > 0 ? { meta: opts.meta } : {}),
+    verifierResolver,
+    ...(opts.now === undefined ? {} : { now: opts.now }),
+  } as unknown as Parameters<typeof Invocation.create>[0]);
+  return invoked(inv, proofs);
+}
+
+// ---------------------------------------------------------------------------
+// Containers (https://github.com/ucan-wg/container)
+// ---------------------------------------------------------------------------
+
+const CONTAINER_KEY = 'ctn-v1';
+/** Header bytes: raw CBOR, and base64url without padding. */
+const RAW = 0x40;
+const BASE64URL = 0x43;
+
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
+  return a.length - b.length;
+}
+
+/** Bundle tokens' bytes into a container: raw CBOR, or base64url text for a link. */
+export function containerEncode(tokens: readonly Uint8Array[], as: 'bytes'): Uint8Array;
+export function containerEncode(tokens: readonly Uint8Array[], as: 'text'): string;
+export function containerEncode(tokens: readonly Uint8Array[], as: 'bytes' | 'text'): Uint8Array | string {
+  const unique: Uint8Array[] = [];
+  for (const t of [...tokens].sort(compareBytes)) if (!unique.length || compareBytes(unique.at(-1)!, t) !== 0) unique.push(t);
+  const cbor = dagCbor.encode({ [CONTAINER_KEY]: unique });
+  if (as === 'text') return String.fromCharCode(BASE64URL) + b4a.toString(b4a.from(cbor), 'base64url');
+  const out = b4a.alloc(cbor.length + 1);
+  out[0] = RAW;
+  out.set(cbor, 1);
+  return out;
+}
+
+/** The tokens in a container, as bytes. Compressed containers aren't read. */
+export function containerDecode(container: Uint8Array | string): Uint8Array[] {
+  let header: number;
+  let cbor: Uint8Array;
+  if (typeof container === 'string') {
+    header = container.charCodeAt(0);
+    const body = container.slice(1);
+    if (header === BASE64URL) cbor = b4a.from(body, 'base64url');
+    else if (header === 0x42) cbor = b4a.from(body, 'base64');
+    else if (header === RAW) throw new Error('a raw container is bytes, not text');
+    else throw new Error(`unsupported container header ${JSON.stringify(container[0] ?? '')}`);
+  } else {
+    header = container[0] ?? -1;
+    if (header !== RAW) throw new Error(`unsupported container header 0x${header.toString(16)}`);
+    cbor = container.subarray(1);
+  }
+  let decoded: unknown;
+  try {
+    decoded = dagCbor.decode(cbor);
+  } catch (error) {
+    throw new Error(`not a UCAN container: ${(error as Error).message}`);
+  }
+  const tokens = decoded && typeof decoded === 'object' ? (decoded as Record<string, unknown>)[CONTAINER_KEY] : undefined;
+  if (!Array.isArray(tokens) || Object.keys(decoded as object).length !== 1 || !tokens.every((t) => t instanceof Uint8Array)) {
+    throw new Error('not a UCAN container: expected a map with only ctn-v1, an array of tokens');
+  }
+  return tokens as Uint8Array[];
+}
+
+/** An invocation with its proofs, as one container. */
+export function invocationContainer(inv: Invoked): Uint8Array {
+  return containerEncode([inv.bytes, ...inv.proofs.map((p) => p.bytes)], 'bytes');
+}
+
+/** Which kind of token some bytes are: `dlg`, `inv`, or null when they aren't one. */
+function kindOf(bytes: Uint8Array): 'dlg' | 'inv' | null {
+  try {
+    const spec = (decodeEnvelope({ envelope: bytes }) as { spec: string }).spec;
+    return spec === 'dlg' || spec === 'inv' ? spec : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The one invocation in a container, and its delegations by CID. */
+async function unpack(container: Uint8Array | string): Promise<{ invocation: Uint8Array; delegations: Map<string, Delegation> }> {
+  const tokens = containerDecode(container);
+  const invocations = tokens.filter((t) => kindOf(t) === 'inv');
+  if (invocations.length !== 1) throw new Error(`a container must hold one invocation, it holds ${invocations.length}`);
+  const delegations = new Map<string, Delegation>();
+  for (const t of tokens) {
+    if (kindOf(t) !== 'dlg') continue;
+    const d = await Delegation.fromString(base64.encode(t), { now: 0 });
+    delegations.set(d.cid.toString(), d);
+  }
+  return { invocation: invocations[0]!, delegations };
+}
+
+// ---------------------------------------------------------------------------
+// Checking an invocation
+// ---------------------------------------------------------------------------
+
+export interface CheckInvocationOptions {
+  /** Who is checking it: the executor it must name (or, when it names none, the subject). */
+  readonly audience: Did;
+  /** The subject it must be about: the workspace's root. */
+  readonly subject: Did;
+  /** The command it must invoke, exactly. */
+  readonly cmd: string;
+  /** Whole seconds since epoch. Defaults to the clock. */
+  readonly now?: number;
+  /** Refuses an invocation seen before, until it expires. */
+  readonly replayStore?: ReplayStore;
+  /** Refuses a chain with a revoked delegation in it. */
+  readonly isRevoked?: IsRevoked;
+  /** It must expire within this many seconds. */
+  readonly maxTtl?: number;
+}
+
+export type InvocationCheck =
+  | {
+      ok: true;
+      invocation: Invoked;
+      /** Every DID the authority passed through: the root, each holder, then the invoker. */
+      holders: Did[];
+    }
+  | { ok: false; error: string };
+
+/**
+ * Check a container holding one invocation and its proofs: everything UCAN
+ * Invocation 1.0 asks (signatures, the chain's alignment, command coverage,
+ * each policy against the args, time bounds, revocation, replay), then that it
+ * is the command and subject this caller serves.
+ */
+export async function checkInvocation(container: Uint8Array | string, opts: CheckInvocationOptions): Promise<InvocationCheck> {
+  try {
+    const { invocation, delegations } = await unpack(container);
+    const now = opts.now ?? Math.floor(Date.now() / 1000);
+    const inv = await Invocation.from({
+      bytes: invocation,
+      audience: parseDid(opts.audience),
+      verifierResolver,
+      now,
+      resolveProof: async (cid: CID) => {
+        const d = delegations.get(cid.toString());
+        if (!d) throw new Error(`proof ${cid.toString()} is not in the container`);
+        return d;
+      },
+      ...(opts.isRevoked ? { isRevoked: async (cid: CID) => !!(await opts.isRevoked!(cid.toString())) } : {}),
+      ...(opts.replayStore ? { replayStore: opts.replayStore } : {}),
+      ...(opts.maxTtl === undefined ? {} : { maxTtl: opts.maxTtl }),
+    } as unknown as Parameters<typeof Invocation.from>[0]);
+    const proofs = inv.delegations.map(delegated);
+    const result = invoked(inv, proofs);
+    if (result.subject !== opts.subject) return { ok: false, error: `the invocation is about ${result.subject}, not ${opts.subject}` };
+    if (result.cmd !== opts.cmd) return { ok: false, error: `the invocation is ${result.cmd}, not ${opts.cmd}` };
+    // The library checks a powerline proof's subject against the invocation's; the root of a chain must be the subject itself.
+    const holders = proofs.length === 0 ? [result.issuer] : [proofs[0]!.issuer, ...proofs.map((p) => p.audience)];
+    return { ok: true, invocation: result, holders };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Revocation (https://github.com/ucan-wg/revocation, 1.0.0-rc.1)
+// ---------------------------------------------------------------------------
+//
+// An issuer in a delegation's chain revokes it with an invocation of
+// `/ucan/revoke` about itself (it is its own authority over what it issued),
+// naming the delegation by CID, with a path witness: the delegations from the
+// one it issued down to the revoked one, carried in the same container. The
+// nonce is empty, as the spec asks: revoking is idempotent.
+
+export const REVOKE = '/ucan/revoke';
+
+export interface RevokeOptions {
+  /** An issuer in the revoked delegation's chain. */
+  readonly issuer: Principal;
+  /**
+   * The delegations from the one the revoker issued down to the revoked one.
+   * The revoked delegation alone, when the revoker issued it.
+   */
+  readonly path: readonly Delegated[];
+}
+
+/** Sign a revocation, as a container holding it and its path witness. */
+export async function revoke(opts: RevokeOptions): Promise<Uint8Array> {
+  const revoked = opts.path.at(-1);
+  if (!revoked) throw new Error('a revocation names the delegation it revokes');
+  if (opts.path[0]!.issuer !== opts.issuer.did()) throw new Error('the path must start at a delegation the revoker issued');
+  const inv = await invoke({
+    issuer: opts.issuer,
+    subject: opts.issuer.did(),
+    cmd: REVOKE,
+    args: { revoke: revoked.cid, path: opts.path.map((d) => d.cid) },
+    nonce: new Uint8Array(0),
+    expiration: null,
+  });
+  return containerEncode([inv.bytes, ...opts.path.map((d) => d.bytes)], 'bytes');
+}
+
+export type RevocationCheck = { ok: true; revoked: string; revoker: Did } | { ok: false; error: string };
+
+/**
+ * Check a revocation: signed by its issuer, and its path witness a chain of
+ * delegations, each signed, the first issued by the revoker and the last the
+ * one revoked. It says nothing about who may hold the revoked delegation:
+ * every chain through it is broken.
+ */
+export async function checkRevocation(container: Uint8Array | string): Promise<RevocationCheck> {
+  try {
+    const { invocation, delegations } = await unpack(container);
+    const inv = await Invocation.from({
+      bytes: invocation,
+      verifierResolver,
+      // Revocations last: their time doesn't run out.
+      now: 0,
+      resolveProof: async () => {
+        throw new Error('a revocation is made on the revoker’s own authority');
+      },
+    } as unknown as Parameters<typeof Invocation.from>[0]);
+    const p = inv.payload as { iss: string; sub: string; cmd: string; args: { revoke?: unknown; path?: unknown } };
+    if (p.cmd !== REVOKE) return { ok: false, error: `not a revocation: ${p.cmd}` };
+    if (parseDid(p.iss).did !== p.sub) return { ok: false, error: 'a revocation is about its own issuer' };
+    const revokedCid = p.args.revoke;
+    const path = p.args.path;
+    if (typeof revokedCid !== 'string' || !Array.isArray(path) || path.length === 0 || !path.every((c) => typeof c === 'string')) {
+      return { ok: false, error: 'a revocation names the delegation it revokes and its path' };
+    }
+    if (path.at(-1) !== revokedCid) return { ok: false, error: 'the path must end at the revoked delegation' };
+    let expectedIssuer: string = p.sub;
+    for (const cid of path as string[]) {
+      const d = delegations.get(cid);
+      if (!d) return { ok: false, error: `delegation ${cid} on the path is not in the container` };
+      try {
+        await d.validate({ verifierResolver, now: 0 });
+      } catch (error) {
+        return { ok: false, error: `delegation ${cid} on the path: ${(error as Error).message}` };
+      }
+      if (parseDid(d.iss.toString()).did !== expectedIssuer) return { ok: false, error: `delegation ${cid} on the path was not issued by ${expectedIssuer}` };
+      expectedIssuer = d.aud;
+    }
+    return { ok: true, revoked: revokedCid, revoker: p.sub as Did };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
 }
