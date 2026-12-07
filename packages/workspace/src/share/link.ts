@@ -19,7 +19,7 @@ export interface ShareLink {
   sharer: Uint8Array;
   /** The guest's key seed: 32 bytes. */
   guestSeed: Uint8Array;
-  /** The grant, as ucan-boundary's issueShareGrant made it. */
+  /** The guest's grant: a UCAN container, the member's chain and the guest's delegations (./grant.ts). */
   grant: Uint8Array;
   /** The share's id. */
   id: string;

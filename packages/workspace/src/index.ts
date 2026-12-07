@@ -2783,6 +2783,13 @@ export class Workspace {
     return [...keys];
   }
 
+
+
+  /** Whether a delegation was revoked in this workspace (`/ucan/revoke`), as the gate reads it. */
+  isRevoked(cid: string): boolean {
+    return this.revoked.isRevoked(cid);
+  }
+
   async close(): Promise<void> {
     if (this.requestHolder?.on) {
       this.requestHolder.on = false;
