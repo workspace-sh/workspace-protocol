@@ -14,7 +14,8 @@ import b4a from 'b4a';
 import { didFromSeed, type Did, type Log, type LogKey } from '@workspace.sh/p2p-runtime';
 
 import {
-  createRevocation,
+  createRevocations,
+  delegateEnvelope,
   publishDelivery,
   publishRevocation,
   revocationHolds,
@@ -62,64 +63,74 @@ const MEMBER: Did = didFromSeed(new Uint8Array(32).fill(2));
 const OTHER: Did = didFromSeed(new Uint8Array(32).fill(3));
 const IMPOSTOR = seededKey(9);
 
-test('a revocation the root signed is the one that holds', () => {
-  const revocation = createRevocation({
-    subject: MEMBER,
-    rootDid: ROOT_DID,
-    rootSecretKey: ROOT.secretKey,
-    at: 1_700_000_000,
-  });
+const resource = 'workspace://v1/whatever';
+const capability: CapabilityDescriptor = { can: 'workspace', with: resource };
+const rootPrincipal = () => principalFromSeed(ROOT.secretKey.subarray(0, 32));
 
-  assert.equal(revocation.subject, MEMBER);
-  assert.equal(revocation.at, 1_700_000_000);
-  assert.equal(revocationHolds(revocation, ROOT_DID), true);
+/** The root's membership for `did`, as the chain it holds. */
+async function membershipOf(did: Did, issuer?: Awaited<ReturnType<typeof rootPrincipal>>): Promise<Uint8Array> {
+  const env = await createEnvelope({ did, resource, key: new Uint8Array(32).fill(4), role: 'viewer' }, issuer ?? (await rootPrincipal()));
+  return env.ucan;
+}
+
+/** The root revokes `did`'s membership. */
+async function revoked(did: Did, at: number) {
+  const [revocation] = await createRevocations({ revoker: await rootPrincipal(), memberships: [await membershipOf(did)], rootDid: ROOT_DID, at });
+  return revocation!;
+}
+
+test('a revocation the root signed holds, and names the delegation, its holder and its time', async () => {
+  const r = await revoked(MEMBER, 10);
+  const held = await revocationHolds(r.container, ROOT_DID);
+  assert.ok(held);
+  assert.equal(held.cid, r.cid);
+  assert.equal(held.subject, MEMBER);
+  assert.equal(held.revoker, ROOT_DID);
+  assert.equal(held.at, 10);
 });
 
-test('nothing about a revocation can be edited after it is signed', () => {
-  const revocation = createRevocation({
-    subject: MEMBER,
-    rootDid: ROOT_DID,
-    rootSecretKey: ROOT.secretKey,
-    at: 1_700_000_000,
-  });
-
-  // Pointing it at a different person.
-  assert.equal(revocationHolds({ ...revocation, subject: OTHER }, ROOT_DID), false);
-  // Back-dating or post-dating it.
-  assert.equal(revocationHolds({ ...revocation, at: 1_600_000_000 }, ROOT_DID), false);
-  // And it belongs to THIS workspace: a genuine revocation from another one,
-  // for the same device, means nothing here.
-  assert.equal(revocationHolds(revocation, didFromSeed(new Uint8Array(32).fill(7))), false);
+test('nothing about a revocation can be edited after it is signed', async () => {
+  const r = await revoked(MEMBER, 10);
+  const edited = new Uint8Array(r.container);
+  edited[edited.length - 5] = edited[edited.length - 5]! ^ 0xff;
+  assert.equal(await revocationHolds(edited, ROOT_DID), null);
 });
 
-test('someone who is not the root cannot revoke a member', () => {
-  const forged = createRevocation({
-    subject: MEMBER,
-    rootDid: ROOT_DID,
-    rootSecretKey: IMPOSTOR.secretKey,
-    at: 1_700_000_000,
-  });
-  assert.equal(revocationHolds(forged, ROOT_DID), false);
+test('someone who issued nothing on the chain cannot revoke it', async () => {
+  const impostor = await principalFromSeed(IMPOSTOR.secretKey.subarray(0, 32));
+  const membership = await membershipOf(MEMBER);
+  await assert.rejects(() => createRevocations({ revoker: impostor, memberships: [membership], rootDid: ROOT_DID }), /issued nothing/);
 });
 
-test('a root cannot revoke itself, because nothing could check it', () => {
-  assert.throws(
-    () => createRevocation({ subject: ROOT_DID, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey }),
-    /cannot revoke itself/,
-  );
+test('a revocation about another workspace does not hold in this one', async () => {
+  const impostor = await principalFromSeed(IMPOSTOR.secretKey.subarray(0, 32));
+  const theirs = await membershipOf(MEMBER, impostor);
+  const [r] = await createRevocations({ revoker: impostor, memberships: [theirs], rootDid: impostor.did() });
+  assert.equal(await revocationHolds(r!.container, ROOT_DID), null);
 });
 
-test('a revocation time is whole seconds since epoch', () => {
-  const bad = { subject: MEMBER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey };
-  assert.throws(() => createRevocation({ ...bad, at: -1 }), /whole seconds/);
-  assert.throws(() => createRevocation({ ...bad, at: 1.5 }), /whole seconds/);
-  assert.throws(() => createRevocation({ ...bad, at: Number.MAX_SAFE_INTEGER + 2 }), /whole seconds/);
+test('a member revokes a device it vouched for; the root can too', async () => {
+  const memberKp = seededKey(2);
+  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
+  const vouched = await delegateEnvelope({ did: OTHER, resource, key: new Uint8Array(32) }, member, await membershipOf(member.did()));
+  const [byMember] = await createRevocations({ revoker: member, memberships: [vouched.ucan], rootDid: ROOT_DID });
+  assert.equal((await revocationHolds(byMember!.container, ROOT_DID))?.subject, OTHER);
+  const [byRoot] = await createRevocations({ revoker: await rootPrincipal(), memberships: [vouched.ucan], rootDid: ROOT_DID });
+  assert.equal((await revocationHolds(byRoot!.container, ROOT_DID))?.cid, byMember!.cid);
+});
+
+test('a root cannot revoke itself, because nothing could check it', async () => {
+  await assert.rejects(() => revoked(ROOT_DID, 1), /cannot revoke itself/);
+});
+
+test('a revocation time is whole seconds since epoch', async () => {
+  await assert.rejects(() => revoked(MEMBER, 1.5), /whole seconds/);
 });
 
 test('revocations round-trip through the log', async () => {
   const log = memoryLog();
-  await publishRevocation(log, createRevocation({ subject: MEMBER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey, at: 10 }));
-  await publishRevocation(log, createRevocation({ subject: OTHER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey, at: 20 }));
+  await publishRevocation(log, await revoked(MEMBER, 10));
+  await publishRevocation(log, await revoked(OTHER, 20));
 
   const { revocations, cursor } = await scanRevocations(log, { rootDid: ROOT_DID });
   assert.deepEqual(revocations.map((r) => r.subject), [MEMBER, OTHER]);
@@ -129,10 +140,10 @@ test('revocations round-trip through the log', async () => {
 
 test('a scan resumes rather than re-reading history', async () => {
   const log = memoryLog();
-  await publishRevocation(log, createRevocation({ subject: MEMBER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey, at: 10 }));
+  await publishRevocation(log, await revoked(MEMBER, 10));
   const first = await scanRevocations(log, { rootDid: ROOT_DID });
 
-  await publishRevocation(log, createRevocation({ subject: OTHER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey, at: 20 }));
+  await publishRevocation(log, await revoked(OTHER, 20));
   const second = await scanRevocations(log, { rootDid: ROOT_DID, fromCursor: first.cursor });
 
   assert.deepEqual(second.revocations.map((r) => r.subject), [OTHER]);
@@ -141,15 +152,8 @@ test('a scan resumes rather than re-reading history', async () => {
 
 test('the log carries both kinds, and each scan sees only its own', async () => {
   const log = memoryLog();
-  const root = await principalFromSeed(ROOT.secretKey.subarray(0, 32));
-  const resource = 'workspace://v1/whatever';
-  const capability: CapabilityDescriptor = { can: 'workspace/read', with: resource };
-
-  await publishDelivery(
-    log,
-    await createEnvelope({ did: MEMBER, resource, key: new Uint8Array(32).fill(4), capability }, root),
-  );
-  await publishRevocation(log, createRevocation({ subject: MEMBER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey, at: 10 }));
+  await publishDelivery(log, await createEnvelope({ did: MEMBER, resource, key: new Uint8Array(32).fill(4) }, await rootPrincipal()));
+  await publishRevocation(log, await revoked(MEMBER, 10));
 
   // A delivery block is not a revocation, and is skipped without complaint.
   const errors: Array<[number, string]> = [];
@@ -163,9 +167,10 @@ test('the log carries both kinds, and each scan sees only its own', async () => 
 
 test('a block claiming to be a revocation and failing is reported, not swallowed', async () => {
   const log = memoryLog();
-  const forged = createRevocation({ subject: MEMBER, rootDid: ROOT_DID, rootSecretKey: IMPOSTOR.secretKey, at: 10 });
-  await publishRevocation(log, forged);
-  await publishRevocation(log, createRevocation({ subject: OTHER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey, at: 20 }));
+  const impostor = await principalFromSeed(IMPOSTOR.secretKey.subarray(0, 32));
+  const [forged] = await createRevocations({ revoker: impostor, memberships: [await membershipOf(MEMBER, impostor)], rootDid: impostor.did() });
+  await publishRevocation(log, forged!);
+  await publishRevocation(log, await revoked(OTHER, 20));
 
   const errors: Array<[number, string]> = [];
   const { revocations } = await scanRevocations(log, {
@@ -177,34 +182,28 @@ test('a block claiming to be a revocation and failing is reported, not swallowed
   // bad block must not stop a gate hearing about a real revocation.
   assert.deepEqual(revocations.map((r) => r.subject), [OTHER]);
   assert.equal(errors.length, 1);
-  assert.match(errors[0]![1], /not signed by this workspace root/);
+  assert.match(errors[0]![1], /not a valid revocation in this workspace/);
   assert.equal(errors[0]![0], 0);
 });
 
 test('a malformed block is reported rather than read half-way', async () => {
   const log = memoryLog();
   await log.append(b4a.from('not json at all'));
-  await log.append(b4a.from(JSON.stringify({ kind: 'workspace/revocation@1', subject: 'did:key:z6Mk' })));
-  await log.append(b4a.from(JSON.stringify({ kind: 'workspace/revocation@1', subject: 42, at: 1, signature: 'ab' })));
+  await log.append(b4a.from(JSON.stringify({ kind: 'workspace/revocation@2' })));
+  await log.append(b4a.from(JSON.stringify({ kind: 'workspace/revocation@2', revocation: 'QUJD' })));
 
   const errors: number[] = [];
   const { revocations } = await scanRevocations(log, { rootDid: ROOT_DID, onError: (index) => errors.push(index) });
   assert.equal(revocations.length, 0);
-  // Block 0 is not a record at all, so it makes no claim to be a revocation
-  // and is skipped in silence — the delivery scanner would otherwise report
-  // the same block, from a second place, about the same problem. Blocks 1 and
-  // 2 DO claim to be revocations, and are not.
+  // Block 0 makes no claim to be a revocation and is skipped in silence; 1 and 2 do, and are not.
   assert.deepEqual(errors, [1, 2]);
 });
 
 test('only the readable prefix is scanned, so a gate never waits on a peer', async () => {
   const log = memoryLog();
-  await publishRevocation(log, createRevocation({ subject: MEMBER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey, at: 10 }));
-  await publishRevocation(log, createRevocation({ subject: OTHER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey, at: 20 }));
+  await publishRevocation(log, await revoked(MEMBER, 10));
+  await publishRevocation(log, await revoked(OTHER, 20));
 
-  // A log with a hole: `length` counts the second block, but it cannot be read
-  // without a peer supplying it, and a gate that blocks is worse than one that
-  // has not yet heard.
   const withHole: Log = {
     ...log,
     get length() {
@@ -224,8 +223,13 @@ test('only the readable prefix is scanned, so a gate never waits on a peer', asy
 
 test('a revocation cannot be published to a log this peer does not own', async () => {
   const readOnly = memoryLog(false);
-  await assert.rejects(
-    () => publishRevocation(readOnly, createRevocation({ subject: MEMBER, rootDid: ROOT_DID, rootSecretKey: ROOT.secretKey })),
-    /not writable/,
-  );
+  await assert.rejects(() => revoked(MEMBER, 1).then((r) => publishRevocation(readOnly, r)), /not writable/);
+});
+
+test('revoking a manager revokes every command it holds', async () => {
+  const { ucan } = await createEnvelope({ did: MEMBER, resource, key: new Uint8Array(32), role: 'manager' }, await rootPrincipal());
+  const revocations = await createRevocations({ revoker: await rootPrincipal(), memberships: [ucan], rootDid: ROOT_DID, at: 5 });
+  assert.equal(revocations.length, 2);
+  assert.equal(new Set(revocations.map((r) => r.cid)).size, 2);
+  assert.ok(revocations.every((r) => r.subject === MEMBER));
 });

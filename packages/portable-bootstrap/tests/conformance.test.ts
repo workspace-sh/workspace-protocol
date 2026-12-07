@@ -59,7 +59,7 @@ async function makeWorkspace(fn: (dir: string) => Promise<void>): Promise<void> 
       createdAt: 1717200000,
       root,
       rootSecretKey: rootKp.secretKey,
-      recipients: [{ did: alice.did(), resource: RESOURCE, key: k0, capability: CAN }],
+      recipients: [{ did: alice.did(), resource: RESOURCE, key: k0 }],
     });
     await writeBundleFolder(bundle, dir);
 

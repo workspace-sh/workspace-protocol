@@ -12,6 +12,7 @@
 // assertion that matters is "the creating device can reopen its own workspace",
 // and nothing weaker would have caught it.
 
+import { containerEncode } from '@workspace.sh/ucan-boundary';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -189,7 +190,7 @@ test('through a real child, an invite crosses as the link spells it, and a near-
 
     // A well-formed invite is accepted by the child, which goes on to look
     // for an admin — there is none without a DHT, so cancel once it starts.
-    const good = encodeInvite(new Uint8Array(32).fill(7));
+    const good = encodeInvite({ seed: new Uint8Array(32).fill(7), chain: containerEncode([new Uint8Array(64).fill(9)], 'bytes') });
     const controller = new AbortController();
     const stages: AskStage[] = [];
     await assert.rejects(
@@ -205,7 +206,7 @@ test('through a real child, an invite crosses as the link spells it, and a near-
     // Every way a string can be almost an invite, refused before anything is
     // sent — and none of them is a JOIN_CANCELLED or a timeout.
     const nearMisses: Array<[string, string]> = [
-      [good.slice(0, 51), 'copied one character short'],
+      [good.slice(0, -1), 'copied one character short'],
       [`${good}y`, 'one character too many'],
       [good.replace(/.$/, '9'), 'non-canonical final character'],
       [good.replace(/^./, '0'), 'a character outside the alphabet'],
@@ -260,7 +261,7 @@ test('through a real child, a claim with no admin online says it is waiting, and
       return stages;
     };
 
-    assert.deepEqual(await run(encodeInvite(new Uint8Array(32).fill(7))), ['finding-admin', 'waiting-for-admin']);
+    assert.deepEqual(await run(encodeInvite({ seed: new Uint8Array(32).fill(7), chain: containerEncode([new Uint8Array(64).fill(9)], 'bytes') })), ['finding-admin', 'waiting-for-admin']);
     assert.deepEqual(await run(undefined), ['finding-admin'], 'an ask with no admin borrowed the claim\'s waiting stage');
   } finally {
     await rm(base, { recursive: true, force: true });
@@ -313,7 +314,8 @@ test('through a real child, invites are minted, listed and taken back', async ()
     const { link, invite } = await admin.createInvite({ label: 'for a laptop' });
     // The link carries the secret and the record does not — this is the whole
     // property the store is built around, so it is checked over the wire too.
-    assert.match(link, /^workspace:\/\/v1\/z[^#]+#invite=[ybndrfg8ejkmcpqxot1uwisza345h769]{52}$/);
+    // The invite: its key's seed and the delegation to it, in z-base-32.
+    assert.match(link, /^workspace:\/\/v1\/z[^#]+#invite=[ybndrfg8ejkmcpqxot1uwisza345h769]+$/);
     const secret = link.slice(link.indexOf('#invite=') + '#invite='.length);
     assert.equal(JSON.stringify(invite).includes(secret), false, 'a record carried the secret over the wire');
     assert.equal(invite.usesLeft, 1);
@@ -354,14 +356,16 @@ test('through a real child, a member can be revoked and is remembered', async ()
     });
 
     assert.deepEqual(await admin.revokedMembers(), []);
+    // Only a grant can be revoked: one for a device never let in is refused.
+    await assert.rejects(admin.revokeMember(MEMBER), /nothing to revoke/);
+    await admin.invite(MEMBER);
     await admin.revokeMember(MEMBER);
 
     const revoked = await admin.revokedMembers();
     assert.deepEqual(revoked.map((r) => r.subject), [MEMBER]);
     assert.equal(typeof revoked[0]!.at, 'number');
-    // The signature does not cross: it is checked where the block is read, and
-    // nothing on this side holds a key to check it against.
-    assert.equal('signature' in revoked[0]!, false);
+    // The revocation itself does not cross: it is checked where the block is read.
+    assert.equal('container' in revoked[0]!, false);
 
     // That a revoked device is actually REFUSED needs two devices and a real
     // network; yarn p2p:smoke:revocation proves it. This is the wire.

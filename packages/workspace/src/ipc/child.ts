@@ -72,6 +72,10 @@ import type {
  */
 export type StartSharing = (opts: {
   seed: Uint8Array;
+  /** The workspace's root DID, and this device's membership from it: a guest's grant extends it. */
+  rootDid: Did;
+  membership(): Uint8Array | Promise<Uint8Array>;
+  isRevoked?(cid: string): boolean;
   relay: string;
   folder: string;
   /** Save a guest's write as this device's edit: `path` relative to `folder`. */
@@ -82,7 +86,11 @@ export interface ChildSharing {
   share(spec: { paths: string[]; access: 'view' | 'edit'; expiresAt: number | null }): Promise<{
     id: string;
     fragment: string;
+    /** Whom the link was made for. */
+    guest: Did;
     revoke(): void;
+    /** The `/ucan/revoke` of each delegation made to the guest (UCAN containers). */
+    revocations(): Promise<Uint8Array[]>;
   }>;
   /** A file changed on this device, `path` relative to the folder: its guests are told. */
   changed(path: string): void;
@@ -142,7 +150,7 @@ export class WorkspaceChild {
    */
   private sharings = new Map<string, HeldSharing>();
   /** Live shares, by id. */
-  private shares = new Map<string, { revoke(): void }>();
+  private shares = new Map<string, { revoke(): void; revocations(): Promise<Uint8Array[]>; handle: string }>();
   /** Guests' saves waiting for the app's answer, by `saveId`. */
   private shareSaves = new Map<number, { resolve(): void; reject(e: Error): void }>();
   private nextSaveId = 1;
@@ -543,7 +551,7 @@ export class WorkspaceChild {
         return this.require(params.handle).status() satisfies WsStatusResult;
       }
       case 'wsShare': {
-        this.require(params.handle);
+        const ws = this.require(params.handle);
         const startSharing = this.startSharing;
         if (!startSharing) throw new Error('live share is not available here');
         const relay = params.relay ?? this.relays[0];
@@ -563,6 +571,9 @@ export class WorkspaceChild {
             ids: new Set(),
             sharing: startSharing({
               seed: hexToBytes(params.identitySeedHex),
+              rootDid: ws.rootDid,
+              membership: () => ws.membership(),
+              isRevoked: (cid) => ws.isRevoked(cid),
               relay,
               folder,
               save: (path, bytes, basedOn) => this.askAppToSave(made.handles.at(-1)!, `${folder}/${path}`, bytes, basedOn),
@@ -578,13 +589,42 @@ export class WorkspaceChild {
           access: params.access,
           expiresAt: params.expiresAt,
         });
-        this.shares.set(share.id, share);
+        this.shares.set(share.id, { revoke: () => share.revoke(), revocations: () => share.revocations(), handle: params.handle });
         held.ids.add(share.id);
+        // Recorded in the workspace's log (workspace#1088): what, with whom and how, so every member knows it.
+        const now = Date.now();
+        await ws
+          .recordShare({
+            id: share.id,
+            scope: { kind: 'file', path: paths[0]! },
+            access: params.access,
+            expiresAt: params.expiresAt,
+            guest: share.guest,
+            updatedAt: now,
+          })
+          .catch((error: unknown) => {
+            // eslint-disable-next-line no-console
+            console.warn(`[workspace] the share was made, but not recorded: ${error instanceof Error ? error.message : String(error)}`);
+          });
         return { id: share.id, fragment: share.fragment } satisfies WsShareResult;
       }
       case 'wsShareRevoke': {
-        this.shares.get(params.id)?.revoke();
+        const held = this.shares.get(params.id);
+        held?.revoke();
         this.shares.delete(params.id);
+        // Taken back the UCAN way, in the workspace's log: a /ucan/revoke of each guest delegation, so every member refuses it.
+        if (held) {
+          const ws = this.workspaces.get(held.handle);
+          if (ws) {
+            await held
+              .revocations()
+              .then((revocations) => ws.recordUnshare(params.id, revocations))
+              .catch((error: unknown) => {
+                // eslint-disable-next-line no-console
+                console.warn(`[workspace] the share was turned off here, but not recorded: ${error instanceof Error ? error.message : String(error)}`);
+              });
+          }
+        }
         for (const held of this.sharings.values()) held.ids.delete(params.id);
         return {};
       }

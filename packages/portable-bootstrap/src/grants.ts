@@ -127,7 +127,16 @@ export function decodeGrant(bytes: Uint8Array, recipient: Did, resource: string,
   return { recipient, resource, ucan: ucan.value, wrappedKey: wrappedKey.value };
 }
 
-/** The most devices an index names as answering for the workspace. */
+/**
+ * The most devices an index names as answering for the workspace.
+ *
+ * Who answers is a routing hint, not an authority (workspace-protocol#141,
+ * row 12): a joining device meets these devices through a relay and asks them
+ * to admit it, and what they hand back is a grant whose UCAN chain must end at
+ * the workspace's root, checked when the grant is opened (`consumeEnvelope`).
+ * A device named here that holds no members grant can admit nobody. The index
+ * itself stays signed by the root key, as the DHT's mutable records require.
+ */
 export const MAX_ANSWERING = 4;
 const DEVICE_KEY_BYTES = 32;
 

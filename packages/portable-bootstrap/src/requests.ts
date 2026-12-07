@@ -30,7 +30,6 @@ import b4a from 'b4a';
 
 import { publicKeyFromDid, sha256, type Did } from '@workspace.sh/p2p-runtime';
 
-import { INVITE_SECRET_BYTES } from './invites.ts';
 import type { Envelope } from './index.ts';
 
 const VERSION = 1;
@@ -88,8 +87,12 @@ export interface ClaimMessage {
   kind: 'claim';
   /** What the joining person calls this device. Never trusted, only recorded. */
   name: string;
-  /** The invite secret from the link's `#invite=` fragment. */
-  secret: Uint8Array;
+  /**
+   * The claim: a `/workspace/manage/members/invite` invocation in a UCAN container,
+   * signed with the invite's key, naming the claiming device, with the chain
+   * from the link as its proofs.
+   */
+  invitation: Uint8Array;
 }
 
 /** Why a claim was not admitted. The four `no`s an invite store can give. */
@@ -176,14 +179,14 @@ export function encodeRequestMessage(message: RequestMessage): Uint8Array {
       if (message.name.length > MAX_REQUEST_NAME) {
         throw new Error(`a request name is at most ${MAX_REQUEST_NAME} characters`);
       }
-      if (message.secret.length !== INVITE_SECRET_BYTES) {
-        throw new Error(`an invite secret is ${INVITE_SECRET_BYTES} bytes`);
+      if (message.invitation.length === 0 || message.invitation.length > 0xffff) {
+        throw new Error('a claim carries one invitation, under 64 KiB');
       }
-      const out = b4a.alloc(2 + INVITE_SECRET_BYTES + 2 + name.length);
+      const out = b4a.alloc(2 + 2 + message.invitation.length + 2 + name.length);
       out[0] = VERSION;
       out[1] = KINDS.indexOf('claim');
-      out.set(message.secret, 2);
-      writeBytes(out, 2 + INVITE_SECRET_BYTES, name);
+      const at = writeBytes(out, 2, message.invitation);
+      writeBytes(out, at, name);
       return out;
     }
   }
@@ -226,13 +229,13 @@ export function decodeRequestMessage(bytes: Uint8Array): RequestMessage {
       return { kind: 'refuse', reason };
     }
     case 'claim': {
-      if (bytes.length < 2 + INVITE_SECRET_BYTES) throw new Error('request message is truncated');
-      const secret = bytes.slice(2, 2 + INVITE_SECRET_BYTES);
-      const name = readBytes(bytes, 2 + INVITE_SECRET_BYTES);
+      const invitation = readBytes(bytes, 2);
+      if (invitation.value.length === 0) throw new Error('a claim carries an invitation');
+      const name = readBytes(bytes, invitation.end);
       if (name.end !== bytes.length) throw new Error('request message has trailing bytes');
       const text = b4a.toString(name.value);
       if (text.length > MAX_REQUEST_NAME) throw new Error(`a request name is at most ${MAX_REQUEST_NAME} characters`);
-      return { kind: 'claim', name: text, secret };
+      return { kind: 'claim', name: text, invitation: invitation.value };
     }
     default:
       throw new Error('not a request message this version reads');

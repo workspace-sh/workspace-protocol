@@ -86,15 +86,14 @@ export interface InboxWorkspace {
    */
   grantFor(did: Did, admission: Admission): Promise<{ ucan: Uint8Array; wrappedKey: Uint8Array }>;
   /**
-   * Answer a bearer invite, spending a use if it is good.
+   * Answer an invite's claim, spending a use if it is good.
    *
-   * Takes the secret rather than its id because only this workspace knows how
-   * its invites are keyed; the store it consults never holds a secret either.
-   * Absent means this workspace admits nobody by invite, and every claim is
-   * answered `unknown` — which is also what a device that has never minted an
-   * invite should say.
+   * `invitation` is the `/workspace/manage/members/invite` invocation the claiming
+   * device sent, and `claimer` is the device on the other end of the channel,
+   * whose key the connection proved: the invocation must name it. Absent means
+   * this device answers no invites, and every claim is answered `unknown`.
    */
-  claimInvite?(secret: Uint8Array): { verdict: ClaimVerdict; inviteId: string };
+  claimInvite?(invitation: Uint8Array, claimer: Did): Promise<{ verdict: ClaimVerdict; inviteId: string }>;
 }
 
 interface Live {
@@ -155,29 +154,30 @@ export class RequestInbox {
         // have and nothing for a person to compare. It never enters the
         // inbox — an admin is not asked to answer something already answered
         // by whoever handed out the link.
-        const { verdict, inviteId } = this.workspace.claimInvite?.(message.secret) ?? {
-          verdict: 'unknown' as const,
-          inviteId: '',
-        };
-        if (verdict !== 'ok') {
-          channel.send(encodeRequestMessage({ kind: 'refuse', reason: verdict }));
-          // Long enough for the refusal to leave, for the same reason `accept`
-          // waits: a message sent and then closed over in the same tick may
-          // never reach the wire.
-          setTimeout(() => channel.close(), FLUSH_BEFORE_CLOSE_MS);
-          return;
-        }
-        void this.workspace
-          .grantFor(did, { via: 'invite', inviteId })
-          .then((grant) => {
-            channel.send(encodeRequestMessage({ kind: 'grant', ...grant }));
-            setTimeout(() => channel.close(), FLUSH_BEFORE_CLOSE_MS);
-          })
-          .catch(() => {
-            // The use is spent either way — an invite that failed to seal is
-            // not handed back, because trying again is what a person does and
-            // a store that un-spends on every error is a store with no limit.
-            channel.close();
+        const claimInvite = this.workspace.claimInvite;
+        void (claimInvite ? claimInvite(message.invitation, did) : Promise.resolve({ verdict: 'unknown' as const, inviteId: '' }))
+          .catch(() => ({ verdict: 'unknown' as const, inviteId: '' }))
+          .then(({ verdict, inviteId }) => {
+            if (verdict !== 'ok') {
+              channel.send(encodeRequestMessage({ kind: 'refuse', reason: verdict }));
+              // Long enough for the refusal to leave, for the same reason `accept`
+              // waits: a message sent and then closed over in the same tick may
+              // never reach the wire.
+              setTimeout(() => channel.close(), FLUSH_BEFORE_CLOSE_MS);
+              return;
+            }
+            void this.workspace
+              .grantFor(did, { via: 'invite', inviteId })
+              .then((grant) => {
+                channel.send(encodeRequestMessage({ kind: 'grant', ...grant }));
+                setTimeout(() => channel.close(), FLUSH_BEFORE_CLOSE_MS);
+              })
+              .catch(() => {
+                // The use is spent either way — an invite that failed to seal is
+                // not handed back, because trying again is what a person does and
+                // a store that un-spends on every error is a store with no limit.
+                channel.close();
+              });
           });
         return;
       }
@@ -376,7 +376,8 @@ export class Claim {
   constructor(args: {
     channel: RequestChannel;
     name: string;
-    secret: Uint8Array;
+    /** Makes the claim: a fresh invocation for each channel, so no admin sees one twice. */
+    invitation: () => Promise<Uint8Array>;
     callbacks: {
       onGrant(grant: { ucan: Uint8Array; wrappedKey: Uint8Array }): void;
       /** The invite was not honoured, and why. */
@@ -408,13 +409,18 @@ export class Claim {
       if (!this.done) args.callbacks.onClosed?.();
     });
 
-    args.channel.send(
-      encodeRequestMessage({
-        kind: 'claim',
-        name: args.name.slice(0, MAX_REQUEST_NAME),
-        secret: args.secret,
-      }),
-    );
+    void args
+      .invitation()
+      .then((invitation) =>
+        args.channel.send(
+          encodeRequestMessage({
+            kind: 'claim',
+            name: args.name.slice(0, MAX_REQUEST_NAME),
+            invitation,
+          }),
+        ),
+      )
+      .catch(() => args.channel.close());
   }
 }
 

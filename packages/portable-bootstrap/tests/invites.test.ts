@@ -8,15 +8,15 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { containerEncode } from '@workspace.sh/ucan-boundary';
 import { randomBytes } from 'node:crypto';
 
 import {
-  INVITE_SECRET_BYTES,
+  INVITE_SEED_BYTES,
   decodeInvite,
   decodeZBase32,
   encodeInvite,
   encodeZBase32,
-  inviteIdFor,
 } from '../src/invites.ts';
 
 test('z-base-32 round-trips whatever length it is given', () => {
@@ -36,7 +36,7 @@ test('z-base-32 writes the alphabet it says it does', () => {
   assert.deepEqual([...decodeZBase32('9h')], [0xff]);
 
   // 32 bytes is 52 characters, which is the length an invite link carries.
-  assert.equal(encodeZBase32(new Uint8Array(INVITE_SECRET_BYTES)).length, 52);
+  assert.equal(encodeZBase32(new Uint8Array(INVITE_SEED_BYTES)).length, 52);
 });
 
 test('a spelling that is not the canonical one is refused', () => {
@@ -56,30 +56,19 @@ test('characters outside the alphabet are refused, including the confusable ones
   assert.throws(() => decodeZBase32('YY'), /not a z-base-32 character/, 'upper case is a different string');
 });
 
-test('an invite is a fixed length, in both directions', () => {
-  const secret = randomBytes(INVITE_SECRET_BYTES);
-  const text = encodeInvite(secret);
-  assert.deepEqual([...decodeInvite(text)], [...secret]);
+test('an invite carries its key and its chain, in both directions', () => {
+  const seed = randomBytes(INVITE_SEED_BYTES);
+  const chain = containerEncode([randomBytes(300)], 'bytes');
+  const text = encodeInvite({ seed, chain });
+  const back = decodeInvite(text);
+  assert.deepEqual([...back.seed], [...seed]);
+  assert.deepEqual([...back.chain], [...chain]);
+  // A chain that is not a UCAN container was never an invite.
+  assert.throws(() => decodeInvite(encodeInvite({ seed, chain: randomBytes(300) })));
 
-  assert.throws(() => encodeInvite(randomBytes(31)), /32 bytes/);
-  assert.throws(() => encodeInvite(randomBytes(33)), /32 bytes/);
-  // Well-formed z-base-32 that is simply not an invite's length.
-  assert.throws(() => decodeInvite(encodeZBase32(randomBytes(31))), /32 bytes/);
-  assert.throws(() => decodeInvite(encodeZBase32(randomBytes(33))), /32 bytes/);
-  // And a link that was copied short is refused rather than read as far as it
-  // goes — the characters that are missing carried some of the secret.
-  assert.throws(() => decodeInvite(text.slice(0, 51)));
-  assert.throws(() => decodeInvite(''), /32 bytes/);
-});
-
-test('what the admin stores cannot be turned back into a link', () => {
-  const secret = randomBytes(INVITE_SECRET_BYTES);
-  const id = inviteIdFor(secret);
-
-  assert.match(id, /^[0-9a-f]{64}$/);
-  assert.equal(id, inviteIdFor(secret), 'the same secret must find the same record');
-  assert.notEqual(id, inviteIdFor(randomBytes(INVITE_SECRET_BYTES)));
-  // The stored id is a hash, so the secret is not sitting inside it.
-  assert.equal(id.includes(encodeInvite(secret)), false);
-  assert.throws(() => inviteIdFor(randomBytes(31)), /32 bytes/);
+  assert.throws(() => encodeInvite({ seed: randomBytes(31), chain }), /32 bytes/);
+  assert.throws(() => encodeInvite({ seed, chain: new Uint8Array(0) }), /chain/);
+  // A key with no chain is not an invite, nor is less than a key.
+  assert.throws(() => decodeInvite(encodeZBase32(randomBytes(INVITE_SEED_BYTES))), /key and the chain/);
+  assert.throws(() => decodeInvite(''), /key and the chain/);
 });

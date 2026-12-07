@@ -33,12 +33,12 @@ test('a grant record round-trips to an envelope its recipient can open', async (
   const device = seed(2);
   const key = new Uint8Array(32).fill(9);
   const envelope = await createEnvelope(
-    { did: didFromSeed(device), resource, key, capability: { can: 'workspace/read', with: resource } },
+    { did: didFromSeed(device), resource, key },
     root,
   );
 
   const bytes = encodeGrant(envelope, root.did());
-  assert.ok(bytes.length < 600, `a grant fits one DHT record (${bytes.length} bytes)`);
+  assert.ok(bytes.length < 600, `an editor's grant fits one DHT record with room to spare (${bytes.length} bytes)`);
   const restored = decodeGrant(bytes, didFromSeed(device), resource, root.did());
   const opened = await consumeEnvelope(restored, didFromSeed(device), keyPairFromSeed(device).secretKey, root.did());
   assert.deepEqual([...opened.key], [...key]);
@@ -47,7 +47,7 @@ test('a grant record round-trips to an envelope its recipient can open', async (
 test('a grant is useless to any device but its recipient', async () => {
   const { root, resource } = await workspace();
   const envelope = await createEnvelope(
-    { did: didFromSeed(seed(2)), resource, key: new Uint8Array(32), capability: { can: 'workspace/read', with: resource } },
+    { did: didFromSeed(seed(2)), resource, key: new Uint8Array(32) },
     root,
   );
   const other = seed(3);
@@ -71,7 +71,7 @@ test('a workspace id alone does not say who is in it', async () => {
   const { root, resource } = await workspace();
   const device = didFromSeed(seed(2));
   const envelope = await createEnvelope(
-    { did: device, resource, key: new Uint8Array(32).fill(4), capability: { can: 'workspace/read', with: resource } },
+    { did: device, resource, key: new Uint8Array(32).fill(4) },
     root,
   );
   const bytes = encodeGrant(envelope, root.did());

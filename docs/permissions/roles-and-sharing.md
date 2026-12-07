@@ -5,8 +5,8 @@ without a server. Sharing is meant to work the way people know from Dropbox and
 Google Drive: share a workspace, a folder or a file with a person, at a role,
 and change or take it back at any time.
 
-**Status (18 Nov 2026):** specified here, not built, except the whole-workspace
-roles noted under [What is built](#what-is-built). This document supersedes the
+**Status (7 Dec 2026):** specified here; the whole-workspace roles and live
+shares are built, as [What is built](#what-is-built) says. This document supersedes the
 role names in [`workspace-format.md`](../format/workspace-format.md) § Permission
 semantics (`read` / `edit` / `admin`) and settles open question 3 of
 [`join-by-link.md`](./join-by-link.md) (a folder key hierarchy).
@@ -98,21 +98,45 @@ against a modified client by cryptography alone, which is why reading is keys.
 
 ### Grants
 
-A grant is a UCAN delegation (`packages/ucan-boundary`), issued by someone
-holding the role it gives:
+A grant is a UCAN 1.0 delegation (`packages/ucan-boundary`, on `iso-ucan`),
+issued by someone holding the role it gives. Its subject is the workspace's
+root DID; its command is the role; a path, when it has one, is a policy over
+the `path` argument of what it is used for. A person holds one delegation per
+command their role carries, all in one UCAN container.
 
-| Role | Command | Resource |
+| Role | Commands | Policy |
 |---|---|---|
-| Admin | `/workspace` | `workspace://v1/<id>` |
-| Manager | `/workspace/members`, `/workspace/settings` | `workspace://v1/<id>` |
-| Collaborator | `/workspace/edit`, `/workspace/share` | `workspace://v1/<id>/<path>` |
-| Viewer | `/workspace/read` | `workspace://v1/<id>/<path>` |
+| Admin | `/workspace` | none |
+| Manager | `/workspace/manage`, `/workspace/files/read` | none |
+| Collaborator | `/workspace/files` | `.path` for a folder or file |
+| Viewer | `/workspace/files/read` | `.path` for a folder or file |
 
-`/workspace/edit` includes reading, and a path covers everything beneath it
-(the resource policy is a path prefix ending in `/`). A grant's chain must end
-at the workspace's root key, so an Admin's or Collaborator's re-shares verify
-like the Owner's own. The log records each grant and each withdrawal as a
-membership record, so every device computes the same roles at the same point
+Most roles are one delegation, because a grant has to fit one DHT record for
+join-by-link: about 470 bytes for one, about 800 for a Manager's two.
+
+Every use of a grant is an invocation (UCAN Invocation 1.0) of a command the
+grant covers, signed by the device using it, carrying the chain as proofs:
+
+| Invocation | Arguments | Covered by |
+|---|---|---|
+| `/workspace/files/read/connect` | none | every role |
+| `/workspace/files/read` | `{path}` | Viewer, Collaborator, Manager, Admin |
+| `/workspace/files/edit` | `{path}` | Collaborator, Admin |
+| `/workspace/files/edit/join` | `{base, writerKey, blobs?}` | Collaborator, Admin |
+| `/workspace/files/share` | `{path, access}` | Collaborator, Admin |
+| `/workspace/manage/members/add`, `/remove`, `/role`, `/invite` | `{did, role?}` | Manager, Admin |
+| `/workspace/manage/settings/relays` | `{allow, only?}` | Manager, Admin |
+| `/ucan/revoke` | `{revoke, path}` | an issuer in the revoked chain |
+
+A command covers the commands beneath it (`/workspace` covers every one), and
+an invocation is accepted only when every delegation in its chain admits its
+arguments: a folder grant is `["like", ".path", "Projects/*"]`, a file grant
+`["==", ".path", "Projects/Plan.md"]`. A grant's chain must start at the
+workspace's root key, so an Admin's or Collaborator's re-shares verify like the
+Owner's own. Who may write is still decided in the log (the settled
+multi-writer design): a writer's `join` is a `/workspace/edit/join`
+invocation, and membership, role and settings records are invocations too,
+checked in `apply`, so every device computes the same roles at the same point
 in the log.
 
 ### Content keys
@@ -309,15 +333,20 @@ that nothing waits on another document or device:
 
 ## What is built
 
-As of 18 Nov 2026, in the workspace repository (`packages/workspace`):
+As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
+`packages/portable-bootstrap`:
 
-- One role on the whole workspace: the admin (today's Owner), `editor`
-  (Collaborator) and `viewer` (Viewer), as Autobase records checked in
-  `apply`.
-- One content key (`K0`) and one grant (`/workspace/read` on
-  `workspace://v1/<id>`) per member.
-- Taking access back refuses the person's device from its next connection and
-  their writes from then on.
+- The roles on the whole workspace as UCAN delegations: Admin, Manager,
+  Collaborator (`editor`) and Viewer, each the commands in [Grants](#grants).
+  An Admin's or Manager's delegation admits, removes, changes roles and sets
+  relays as the root does, by invocations checked in `apply`; a role change
+  re-grants the member.
+- Live shares of a file or folder to a guest, as a chain workspace → member →
+  guest, recorded in the log.
+- One content key (`K0`) for the whole workspace.
+- Taking access back revokes the person's delegations (`/ucan/revoke`):
+  their devices are refused from their next connection, and their writes
+  from then on.
 
 ## Order of work
 

@@ -14,7 +14,9 @@
 import b4a from 'b4a';
 import Protomux from 'protomux';
 import c from 'compact-encoding';
-import { checkShareGrant, type Did } from '@workspace.sh/ucan-boundary';
+import { replayStore as newReplayStore, type Did, type IsRevoked, type ReplayStore } from '@workspace.sh/ucan-boundary';
+
+import { checkGuestRequest } from './grant.ts';
 
 import { ShareScope, SharePathError, cleanPath, isPrivateName } from './paths.ts';
 import { CHUNK, MAX_WRITE_BYTES, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
@@ -43,8 +45,12 @@ export interface ServeShareOptions {
   paths: readonly string[];
   /** The most the share allows, whatever the grant says. */
   access: Access;
-  /** This device's DID: the grant must be its own. */
-  sharer: Did;
+  /** The workspace's root DID: every request's chain must start there. */
+  rootDid: Did;
+  /** Invocations already accepted, kept until they expire. One per connection when not given. */
+  replayStore?: ReplayStore;
+  /** Whether a delegation in a request's chain was revoked (`/ucan/revoke`). */
+  isRevoked?: IsRevoked;
   /** The guest's DID: the grant must be for it. */
   guest: Did;
   /** Whether the share is still on; asked on every request. */
@@ -148,12 +154,28 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     return null;
   }
 
-  async function hello(header: Header, grant: Uint8Array): Promise<void> {
+  const seen = opts.replayStore ?? newReplayStore();
+  /** Check a request's invocation: `op` on `path`, under this share, by this guest. */
+  const authorised = (invocation: Uint8Array, op: string, path: string) =>
+    checkGuestRequest(invocation, {
+      rootDid: opts.rootDid,
+      guest: opts.guest,
+      share: opts.id,
+      op,
+      path,
+      replayStore: seen,
+      ...(opts.isRevoked ? { isRevoked: opts.isRevoked } : {}),
+      now: now(),
+    });
+
+  /** The guest says hello with an invocation to list the share: its grant, used once, proves the link. */
+  async function hello(header: Header, invocation: Uint8Array): Promise<void> {
     if (helloTimer) clearTimeout(helloTimer);
     if (header.id !== opts.id) return end('revoked');
-    const checked = await checkShareGrant(grant, { sharer: opts.sharer, guest: opts.guest, id: opts.id, now: now() });
+    const checked = await authorised(invocation, 'list', '');
     if (!checked.ok) return end(checked.expired ? 'expired' : 'revoked');
-    access = checked.access === 'edit' && opts.access === 'edit' ? 'edit' : 'view';
+    // What a guest may do is each request's to prove; what it is told is the share's own record.
+    access = opts.access;
     expiresAt = checked.expiresAt;
     const why = stopped();
     if (why) return end(why);
@@ -180,6 +202,15 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     if (header.t !== 'req' || typeof header.n !== 'number') return;
     const why = stopped();
     if (why) return end(why);
+    // Every request is an invocation of its command, for this share and its path (row 14 of #141).
+    const named = String(header.op === 'rename' ? header.from : header.path);
+    const invocation = typeof header.inv === 'string' ? b4a.from(header.inv, 'base64') : null;
+    const allowed = invocation === null ? null : await authorised(invocation, String(header.op), named);
+    if (allowed === null || !allowed.ok) {
+      if (allowed !== null && allowed.expired) return end('expired');
+      send({ t: 'res', n: header.n, error: 'this link does not allow that' });
+      return;
+    }
     try {
       const { result, data: out } = await answer(header, data);
       send({ t: 'res', n: header.n, result: result ?? null }, out ?? null);

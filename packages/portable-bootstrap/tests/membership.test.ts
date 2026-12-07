@@ -1,22 +1,26 @@
 // Tests for topic-layer membership auth (#10) — src/membership.ts.
 //
-// verifyMembership is the security core of the connect-time gate. These tests
-// hammer the rejection paths, because that's where the security lives: a
-// valid member must be accepted, and every flavour of invalid peer — replay,
-// revoked, expired, wrong-root, garbage — must be rejected.
+// verifyMembership is the security core of the connect-time gate: a connecting
+// peer presents a `/workspace/files/read/connect` UCAN invocation, proven by its
+// membership chain. These tests hammer the rejection paths, because that's
+// where the security lives: a valid member must be accepted, and every flavour
+// of invalid peer — replayed, copied off another connection, revoked, expired,
+// wrong root, forged, garbage — must be rejected.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
-import { principalFromSeed } from '@workspace.sh/ucan-boundary';
+import { delegate, chainContainer, principalFromSeed, readChain, replayStore } from '@workspace.sh/ucan-boundary';
 import {
+  CONNECT_TTL,
   createEnvelope,
-  createMembershipProof,
+  presentMembership,
   verifyMembership,
   workspaceIdForRoot,
   type CapabilityDescriptor,
 } from '../src/index.ts';
+
 /**
  * For a workspace with nothing revoked.
  *
@@ -27,7 +31,6 @@ import {
  */
 const nobodyRevoked = () => false;
 
-
 const require = createRequire(import.meta.url);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const hypercoreCrypto = require('hypercore-crypto') as any;
@@ -35,279 +38,155 @@ const hypercoreCrypto = require('hypercore-crypto') as any;
 function seededKey(byte: number): { publicKey: Buffer; secretKey: Buffer } {
   const seed = new Uint8Array(32);
   seed.fill(byte);
-  return hypercoreCrypto.keyPair(Buffer.from(seed)) as {
-    publicKey: Buffer;
-    secretKey: Buffer;
-  };
+  return hypercoreCrypto.keyPair(Buffer.from(seed)) as { publicKey: Buffer; secretKey: Buffer };
 }
 
 const dummyKey = new Uint8Array(32); // membership cares about the UCAN, not the wrapped key
 
-// Build a fixture: a workspace root, a resource, a read capability, and a
-// helper to mint a membership proof (root → audience delegation bytes).
-async function fixture() {
-  const rootKp = seededKey(1);
-  const root = await principalFromSeed(rootKp.secretKey.subarray(0, 32));
-  const workspaceId = workspaceIdForRoot(root.did());
-  const resource = `workspace://v1/${workspaceId}`;
-  const capability: CapabilityDescriptor = { can: 'workspace/read', with: resource };
-
-  async function proofFor(
-    audienceDid: ReturnType<Awaited<ReturnType<typeof principalFromSeed>>['did']>,
-    issuer = root,
-    expiration?: number,
-  ) {
-    const env = await createEnvelope(
-      { did: audienceDid, resource, key: dummyKey, capability, ...(expiration !== undefined ? { expiration } : {}) },
-      issuer,
-    );
-    return createMembershipProof(env.ucan);
-  }
-
-  return { rootKp, root, resource, capability, proofFor };
+async function person(byte: number) {
+  const kp = seededKey(byte);
+  return { kp, principal: await principalFromSeed(kp.secretKey.subarray(0, 32)) };
 }
 
-// ---------------------------------------------------------------------------
-// Accept the legitimate member
-// ---------------------------------------------------------------------------
+// A workspace root, the accepting peer, and a helper to issue a membership (a chain in a container).
+async function fixture() {
+  const root = await person(1);
+  const acceptor = await person(9);
+  const resource = `workspace://v1/${workspaceIdForRoot(root.principal.did())}`;
+  const capability: CapabilityDescriptor = { can: 'workspace', with: resource };
+  async function membershipFor(did: ReturnType<typeof root.principal.did>, opts: { expiration?: number; issuer?: typeof root.principal } = {}) {
+    const env = await createEnvelope(
+      { did, resource, key: dummyKey, role: 'viewer', ...(opts.expiration !== undefined ? { expiration: opts.expiration } : {}) },
+      opts.issuer ?? root.principal,
+    );
+    return env.ucan;
+  }
+  const gate = (remotePublicKey: Uint8Array, proof: Uint8Array, extra: Partial<Parameters<typeof verifyMembership>[0]> = {}) =>
+    verifyMembership({
+      proof,
+      remotePublicKey,
+      rootDid: root.principal.did(),
+      self: acceptor.principal.did(),
+      replayStore: replayStore(),
+      isRevoked: nobodyRevoked,
+      ...extra,
+    });
+  return { root, acceptor, membershipFor, gate };
+}
 
-test('valid member: accepted, verdict carries the verified DID + capability', async () => {
-  const { root, resource, proofFor } = await fixture();
-  const memberKp = seededKey(2);
-  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
-
-  const proof = await proofFor(member.did());
-  const verdict = await verifyMembership({
-    proof,
-    remotePublicKey: memberKp.publicKey,
-    rootDid: root.did(),
-    resource,
-    isRevoked: nobodyRevoked,
+test('valid member: accepted, verdict carries the verified DID and the chain', async () => {
+  const { root, acceptor, membershipFor, gate } = await fixture();
+  const member = await person(2);
+  const proof = await presentMembership({
+    self: member.principal,
+    membership: await membershipFor(member.principal.did()),
+    rootDid: root.principal.did(),
+    remotePublicKey: acceptor.kp.publicKey,
   });
-
-  assert.equal(verdict.ok, true);
-  assert.equal(verdict.did, member.did());
-  assert.ok(verdict.capability);
+  const verdict = await gate(member.kp.publicKey, proof);
+  assert.equal(verdict.ok, true, verdict.reason);
+  assert.equal(verdict.did, member.principal.did());
+  assert.deepEqual(verdict.holders, [root.principal.did(), member.principal.did()]);
 });
 
-// ---------------------------------------------------------------------------
-// Replay: a sniffed UCAN presented on someone else's connection
-// ---------------------------------------------------------------------------
-
-test('replay: a proof for member A presented on member B-authenticated connection is rejected', async () => {
-  const { root, resource, proofFor } = await fixture();
-  const memberKp = seededKey(2);
-  const attackerKp = seededKey(3);
-  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
-
-  // The attacker sniffed the member's UCAN and presents it — but the Noise
-  // handshake authenticated the attacker's OWN key, not the member's.
-  const stolenProof = await proofFor(member.did());
-  const verdict = await verifyMembership({
-    proof: stolenProof,
-    remotePublicKey: attackerKp.publicKey, // attacker's authenticated identity
-    rootDid: root.did(),
-    resource,
-    isRevoked: nobodyRevoked,
+test('the root connects on its own authority', async () => {
+  const { root, acceptor, membershipFor, gate } = await fixture();
+  const proof = await presentMembership({
+    self: root.principal,
+    membership: await membershipFor(root.principal.did()),
+    rootDid: root.principal.did(),
+    remotePublicKey: acceptor.kp.publicKey,
   });
+  assert.equal((await gate(root.kp.publicKey, proof)).ok, true);
+});
 
+test('copied: member A’s invocation presented on a connection authenticated as B is rejected', async () => {
+  const { root, acceptor, membershipFor, gate } = await fixture();
+  const a = await person(2);
+  const b = await person(3);
+  const proof = await presentMembership({ self: a.principal, membership: await membershipFor(a.principal.did()), rootDid: root.principal.did(), remotePublicKey: acceptor.kp.publicKey });
+  const verdict = await gate(b.kp.publicKey, proof);
   assert.equal(verdict.ok, false);
-  assert.match(verdict.reason!, /does not match connection identity/);
+  assert.match(verdict.reason!, /signed by/);
 });
 
-// ---------------------------------------------------------------------------
-// Revocation
-// ---------------------------------------------------------------------------
+test('replayed: the same invocation accepted once, refused the second time', async () => {
+  const { root, acceptor, membershipFor, gate } = await fixture();
+  const member = await person(2);
+  const proof = await presentMembership({ self: member.principal, membership: await membershipFor(member.principal.did()), rootDid: root.principal.did(), remotePublicKey: acceptor.kp.publicKey });
+  const store = replayStore();
+  assert.equal((await gate(member.kp.publicKey, proof, { replayStore: store })).ok, true);
+  assert.equal((await gate(member.kp.publicKey, proof, { replayStore: store })).ok, false);
+});
 
-test('revoked: a member with a valid UCAN is rejected when isRevoked returns true', async () => {
-  const { root, resource, proofFor } = await fixture();
-  const memberKp = seededKey(2);
-  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
+test('another peer’s: an invocation naming another executor is rejected', async () => {
+  const { root, membershipFor, gate } = await fixture();
+  const member = await person(2);
+  const elsewhere = await person(4);
+  const proof = await presentMembership({ self: member.principal, membership: await membershipFor(member.principal.did()), rootDid: root.principal.did(), remotePublicKey: elsewhere.kp.publicKey });
+  assert.equal((await gate(member.kp.publicKey, proof)).ok, false);
+});
 
-  const proof = await proofFor(member.did());
-  const verdict = await verifyMembership({
-    proof,
-    remotePublicKey: memberKp.publicKey,
-    rootDid: root.did(),
-    resource,
-    isRevoked: (did) => did === member.did(),
-  });
+test('revoked: a member whose membership is revoked is rejected; another revocation does not touch it', async () => {
+  const { root, acceptor, membershipFor, gate } = await fixture();
+  const member = await person(2);
+  const membership = await membershipFor(member.principal.did());
+  const [held] = await readChain(membership);
+  const proof = () => presentMembership({ self: member.principal, membership, rootDid: root.principal.did(), remotePublicKey: acceptor.kp.publicKey });
+  assert.equal((await gate(member.kp.publicKey, await proof(), { isRevoked: (cid) => cid === held!.cid })).ok, false);
+  assert.equal((await gate(member.kp.publicKey, await proof(), { isRevoked: (cid) => cid === 'bafy-not-this-one' })).ok, true);
+});
 
+test('revoked through: a device a revoked member vouched for is rejected too', async () => {
+  const { root, acceptor, membershipFor, gate } = await fixture();
+  const member = await person(2);
+  const device = await person(3);
+  const chain = await readChain(await membershipFor(member.principal.did()));
+  const passed = await delegate({ issuer: member.principal, audience: device.principal.did(), subject: root.principal.did(), cmd: '/workspace/files/read' });
+  const present = () => presentMembership({ self: device.principal, membership: chainContainer([...chain, passed]), rootDid: root.principal.did(), remotePublicKey: acceptor.kp.publicKey });
+  assert.equal((await gate(device.kp.publicKey, await present())).ok, true);
+  assert.equal((await gate(device.kp.publicKey, await present(), { isRevoked: (cid) => cid === chain[0]!.cid })).ok, false);
+});
+
+test('expired: a membership past its expiration is rejected', async () => {
+  const { root, acceptor, membershipFor, gate } = await fixture();
+  const member = await person(2);
+  const t = Math.floor(Date.now() / 1000);
+  const membership = await membershipFor(member.principal.did(), { expiration: t + 10 });
+  const proof = await presentMembership({ self: member.principal, membership, rootDid: root.principal.did(), remotePublicKey: acceptor.kp.publicKey, now: t });
+  assert.equal((await gate(member.kp.publicKey, proof, { now: t + 30 })).ok, false);
+});
+
+test('stale: an invocation older than its short life is rejected', async () => {
+  const { root, acceptor, membershipFor, gate } = await fixture();
+  const member = await person(2);
+  const t = Math.floor(Date.now() / 1000);
+  const proof = await presentMembership({ self: member.principal, membership: await membershipFor(member.principal.did()), rootDid: root.principal.did(), remotePublicKey: acceptor.kp.publicKey, now: t });
+  assert.equal((await gate(member.kp.publicKey, proof, { now: t + CONNECT_TTL + 1 })).ok, false);
+});
+
+test('wrong root: a membership from someone else is rejected', async () => {
+  const { root, acceptor, membershipFor, gate } = await fixture();
+  const member = await person(2);
+  const stranger = await person(5);
+  const membership = await membershipFor(member.principal.did(), { issuer: stranger.principal });
+  // The chain is rooted at the stranger: no invocation about this workspace can be made with it.
+  await assert.rejects(() => presentMembership({ self: member.principal, membership, rootDid: root.principal.did(), remotePublicKey: acceptor.kp.publicKey }));
+  // Nor is one about the stranger's workspace accepted here.
+  const theirs = await presentMembership({ self: member.principal, membership, rootDid: stranger.principal.did(), remotePublicKey: acceptor.kp.publicKey });
+  assert.equal((await gate(member.kp.publicKey, theirs)).ok, false);
+});
+
+test('garbage proof: undecodable bytes are rejected, not thrown', async () => {
+  const { gate } = await fixture();
+  const member = await person(2);
+  const verdict = await gate(member.kp.publicKey, new Uint8Array([0x40, 1, 2, 3]));
   assert.equal(verdict.ok, false);
-  assert.match(verdict.reason!, /revoked/);
-});
-
-test('not revoked: isRevoked returning false for this DID still accepts', async () => {
-  const { root, resource, proofFor } = await fixture();
-  const memberKp = seededKey(2);
-  const other = seededKey(8);
-  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
-  const otherPrincipal = await principalFromSeed(other.secretKey.subarray(0, 32));
-
-  const proof = await proofFor(member.did());
-  const verdict = await verifyMembership({
-    proof,
-    remotePublicKey: memberKp.publicKey,
-    rootDid: root.did(),
-    resource,
-    isRevoked: (did) => did === otherPrincipal.did(), // someone else is revoked
-  });
-
-  assert.equal(verdict.ok, true);
-});
-
-// ---------------------------------------------------------------------------
-// Expiry
-// ---------------------------------------------------------------------------
-
-test('expired: a UCAN whose expiration is in the past is rejected', async () => {
-  const { root, resource, proofFor } = await fixture();
-  const memberKp = seededKey(2);
-  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
-
-  const pastExpiry = Math.floor(Date.now() / 1000) - 100;
-  const proof = await proofFor(member.did(), root, pastExpiry);
-
-  const verdict = await verifyMembership({
-    proof,
-    remotePublicKey: memberKp.publicKey,
-    rootDid: root.did(),
-    resource,
-    isRevoked: nobodyRevoked,
-  });
-
-  assert.equal(verdict.ok, false);
-  assert.match(verdict.reason!, /validation failed/);
-});
-
-// ---------------------------------------------------------------------------
-// Wrong root
-// ---------------------------------------------------------------------------
-
-test('wrong root: a UCAN delegated by a non-root issuer is rejected', async () => {
-  const { root, resource, proofFor } = await fixture();
-  const fakeRootKp = seededKey(9);
-  const fakeRoot = await principalFromSeed(fakeRootKp.secretKey.subarray(0, 32));
-  const memberKp = seededKey(2);
-  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
-
-  // Proof issued by fakeRoot, but verified against the real workspace root.
-  const proof = await proofFor(member.did(), fakeRoot);
-  const verdict = await verifyMembership({
-    proof,
-    remotePublicKey: memberKp.publicKey,
-    rootDid: root.did(),
-    resource,
-    isRevoked: nobodyRevoked,
-  });
-
-  assert.equal(verdict.ok, false);
-  assert.match(verdict.reason!, /validation failed/);
-});
-
-// A proof whose issuer field names the real root is accepted only if the root
-// signed it; one signed with any other key is rejected.
-test('forged root: a UCAN naming the real root as issuer but signed by another key is rejected', async () => {
-  const { root, resource, proofFor } = await fixture();
-  const eveKp = seededKey(3);
-  const eve = await principalFromSeed(eveKp.secretKey.subarray(0, 32));
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const eveSigner = (eve as any)._signer;
-  const posingAsRoot = {
-    did: () => root.did(),
-    _signer: { toString: () => root.did(), signatureType: eveSigner.signatureType, sign: (m: Uint8Array) => eveSigner.sign(m) },
-  } as typeof root;
-
-  // Eve's own authenticated connection, presenting a proof addressed to her.
-  const proof = await proofFor(eve.did(), posingAsRoot);
-  const verdict = await verifyMembership({
-    proof,
-    remotePublicKey: eveKp.publicKey,
-    rootDid: root.did(),
-    resource,
-    isRevoked: nobodyRevoked,
-  });
-
-  assert.equal(verdict.ok, false);
-  assert.match(verdict.reason!, /not signed by its issuer/);
-});
-
-// ---------------------------------------------------------------------------
-// Malformed inputs are rejections, not exceptions
-// ---------------------------------------------------------------------------
-
-test('garbage proof: undecodable UCAN bytes are rejected, not thrown', async () => {
-  const { root, resource } = await fixture();
-  const memberKp = seededKey(2);
-  const verdict = await verifyMembership({
-    proof: { ucan: new Uint8Array([1, 2, 3, 4]) },
-    remotePublicKey: memberKp.publicKey,
-    rootDid: root.did(),
-    resource,
-    isRevoked: nobodyRevoked,
-  });
-  assert.equal(verdict.ok, false);
-  assert.match(verdict.reason!, /undecodable proof/);
 });
 
 test('bad remote key: a wrong-length public key is rejected, not thrown', async () => {
-  const { root, resource, proofFor } = await fixture();
-  const memberKp = seededKey(2);
-  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
-  const proof = await proofFor(member.did());
-
-  const verdict = await verifyMembership({
-    proof,
-    remotePublicKey: new Uint8Array(16), // not a 32-byte ed25519 key
-    rootDid: root.did(),
-    resource,
-    isRevoked: nobodyRevoked,
-  });
+  const { gate } = await fixture();
+  const verdict = await gate(new Uint8Array(5), new Uint8Array([0x40]));
   assert.equal(verdict.ok, false);
   assert.match(verdict.reason!, /bad remote key/);
-});
-
-// ---------------------------------------------------------------------------
-// The proof must be for this workspace
-// ---------------------------------------------------------------------------
-
-test('other workspace: a genuine root-signed proof for a different resource is rejected', async () => {
-  const { root, resource } = await fixture();
-  const memberKp = seededKey(2);
-  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
-  const elsewhere = `workspace://v1/${'ab'.repeat(32)}`;
-  const env = await createEnvelope(
-    { did: member.did(), resource: elsewhere, key: dummyKey, capability: { can: 'workspace/read', with: elsewhere } },
-    root,
-  );
-
-  const verdict = await verifyMembership({
-    proof: createMembershipProof(env.ucan),
-    remotePublicKey: memberKp.publicKey,
-    rootDid: root.did(),
-    resource,
-    isRevoked: nobodyRevoked,
-  });
-  assert.equal(verdict.ok, false);
-  assert.match(verdict.reason!, /not a workspace capability on/);
-});
-
-test('other capability: a genuine root-signed proof for a non-workspace capability is rejected', async () => {
-  const { root, resource } = await fixture();
-  const memberKp = seededKey(2);
-  const member = await principalFromSeed(memberKp.secretKey.subarray(0, 32));
-  const env = await createEnvelope(
-    { did: member.did(), resource, key: dummyKey, capability: { can: 'table/edit', with: resource } },
-    root,
-  );
-
-  const verdict = await verifyMembership({
-    proof: createMembershipProof(env.ucan),
-    remotePublicKey: memberKp.publicKey,
-    rootDid: root.did(),
-    resource,
-    isRevoked: nobodyRevoked,
-  });
-  assert.equal(verdict.ok, false);
-  assert.match(verdict.reason!, /not a workspace capability on/);
 });

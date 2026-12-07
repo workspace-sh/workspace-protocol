@@ -34,7 +34,7 @@ const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
-import { admitMember, askToWrite, roleOf, setRole, type Role, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
+import { admitMember, askToWrite, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -49,6 +49,7 @@ import {
   didFromPublicKey,
   keyPairFromSeed,
   publicKeyFromDid,
+  wrap,
   type RecordKeyPair,
   type P2PRuntime,
   type Log,
@@ -58,8 +59,22 @@ import {
   type CreateRuntimeOptions,
   type RequestChannel,
   type PeerRoute,
+  type ConnectionAuth,
 } from '@workspace.sh/p2p-runtime';
-import { principalFromSeed, type Principal, type CapabilityDescriptor } from '@workspace.sh/ucan-boundary';
+import {
+  chainContainer,
+  checkInvocation,
+  delegate,
+  invocationContainer,
+  invoke,
+  principalFromSeed,
+  chainFor,
+  readChain,
+  readChains,
+  replayStore,
+  type CapabilityDescriptor,
+  type Principal,
+} from '@workspace.sh/ucan-boundary';
 import {
   createBundle,
   consumeBundle,
@@ -70,7 +85,10 @@ import {
   writeBundleFolder,
   readBundleFolder,
   publishDelivery,
+  scanDeliveries,
+  type MemberRole,
   verifyMembership,
+  presentMembership,
   workspaceIdForRoot,
   MAX_GRANTS,
   consumeEnvelope,
@@ -85,11 +103,12 @@ import {
   grantTag,
   topicIdForRoot,
   requestTopicForRoot,
-  createRevocation,
+  createRevocations,
   publishRevocation,
   encodeInvite,
-  inviteIdFor,
-  INVITE_SECRET_BYTES,
+  INVITE_COMMAND,
+  INVITE_SEED_BYTES,
+  type InviteToken,
   type Bundle,
   type Envelope,
   type SerialisedEnvelope,
@@ -97,9 +116,10 @@ import {
   type Manifest,
   type Revocation,
   type Welcome,
+  revocationHolds,
 } from '@workspace.sh/portable-bootstrap';
 import { RevokedMembers } from './revoked.ts';
-import { InviteStore, type ClaimVerdict, type InviteRecord } from './invites.ts';
+import { DEFAULT_INVITE_USES, INVITE_LIFETIME_MS, InviteStore, type ClaimVerdict, type InviteRecord } from './invites.ts';
 import { MemberStore, type Admission, type MemberRecord } from './members.ts';
 import {
   Ask,
@@ -263,7 +283,7 @@ export interface WorkspaceAskOptions {
    * decided already. Everything after admission is identical, which is why
    * this is an option here rather than a method of its own.
    */
-  invite?: Uint8Array;
+  invite?: InviteToken;
   /**
    * The folder already holds this workspace: a copy this device can no longer
    * get into, such as one whose access was revoked. Ask into it, keeping its
@@ -490,6 +510,31 @@ export interface WorkspaceStatus {
   accessRevokedAt?: number;
 }
 
+/** How long an invite's claim stays good, in seconds: long enough to cross a relay, short enough not to keep. */
+const CLAIM_TTL_S = 120;
+
+/**
+ * An invite's claim, as the joining device makes it: a `/workspace/manage/members/invite`
+ * invocation signed with the invite's key, naming this device and the role the
+ * invite gives, with the link's chain as its proofs. Made fresh for each admin
+ * asked, so none sees it twice.
+ */
+async function claimInvitation(invite: InviteToken, selfDid: Did, rootDid: Did): Promise<Uint8Array> {
+  const key = await principalFromSeed(invite.seed);
+  const chain = await readChain(invite.chain);
+  const leaf = chain.at(-1)!;
+  const role = leaf.meta?.role === 'viewer' ? 'viewer' : 'editor';
+  const invocation = await invoke({
+    issuer: key,
+    subject: rootDid,
+    cmd: INVITE_COMMAND,
+    args: { did: selfDid, role },
+    proofs: chain,
+    ttl: CLAIM_TTL_S,
+  });
+  return invocationContainer(invocation);
+}
+
 /**
  * The gate, shared by every way a workspace comes into being.
  *
@@ -502,10 +547,19 @@ export interface WorkspaceStatus {
  */
 function membershipGate(args: {
   rootDid: Did;
-  resource: string;
   revoked: RevokedMembers;
-}): (remotePublicKey: Uint8Array, remoteProof: Uint8Array) => Promise<boolean> {
-  return async (remotePublicKey, remoteProof) => {
+  /** This device's seed: it signs what it presents, and is the executor a peer's invocation must name. */
+  identitySeed: Uint8Array;
+  /** This device's membership as it holds it now: a chain in a container, empty until it has one. */
+  membership: () => Uint8Array;
+}): Pick<ConnectionAuth, 'verify' | 'present'> {
+  const self = didFromSeed(args.identitySeed);
+  const principal = principalFromSeed(args.identitySeed);
+  // Invocations already accepted, kept until they expire: a copied one is refused.
+  const seen = replayStore();
+  const present = async (remotePublicKey: Uint8Array) =>
+    presentMembership({ self: await principal, membership: args.membership(), rootDid: args.rootDid, remotePublicKey });
+  const verify = async (remotePublicKey: Uint8Array, remoteProof: Uint8Array): Promise<boolean> => {
     // Read any revocation that has become readable since the last connection,
     // before deciding this one. A scan stops at the log's contiguous prefix,
     // so a gap can hide a revocation, and nothing signals a gap filling —
@@ -520,11 +574,12 @@ function membershipGate(args: {
       console.warn(`[workspace] could not read revocations: ${error instanceof Error ? error.message : String(error)}`);
     });
     return verifyMembership({
-      proof: { ucan: remoteProof },
+      proof: remoteProof,
       remotePublicKey,
       rootDid: args.rootDid,
-      resource: args.resource,
-      isRevoked: (did) => args.revoked.has(did),
+      self,
+      replayStore: seen,
+      isRevoked: (cid) => args.revoked.isRevoked(cid),
     }).then((verdict) => {
       // Said on stderr: a peer that never connects looks like no peer at all,
       // and the reason is the one thing worth knowing.
@@ -533,10 +588,11 @@ function membershipGate(args: {
       return verdict.ok;
     });
   };
+  return { verify, present };
 }
 
 const CAP: (resource: string) => CapabilityDescriptor = (resource) => ({
-  can: 'workspace/read',
+  can: 'workspace',
   with: resource,
 });
 
@@ -598,12 +654,12 @@ async function migrateFromFormat2(opts: WorkspaceOpenOptions, bundle: Bundle): P
     const readable = old.contiguousLength ?? old.length;
     if (!runtime.createBase) throw new Error('this runtime has no multi-writer bases');
     let baseKey = '';
-    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey) });
+    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey, consumed.rootDid) });
     baseKey = base.key;
     const data = baseDataLog(base);
     for (let i = 0; i < readable; i++) await data.append(await old.get(i));
     for (const envelope of bundle.envelopes) {
-      if (envelope.recipient !== selfDid) await admitMember(base, envelope.recipient);
+      if (envelope.recipient !== selfDid) await admitMember(base, { principal: root, membership: null }, consumed.rootDid, envelope.recipient);
     }
     await base.update();
     // The new log goes into the folder before the manifest names it, so a
@@ -660,7 +716,7 @@ export function refuseUpdate(old: Manifest, next: Manifest): string | null {
 async function updateMemberCopy(opts: WorkspaceOpenOptions, bundle: Bundle): Promise<void> {
   const old = bundle.manifest;
   const selfDid = didFromSeed(opts.identitySeed);
-  const own = bundle.envelopes.find(e => e.recipient === selfDid);
+  const own = [...bundle.envelopes].reverse().find(e => e.recipient === selfDid);
   if (!own) throw new Error(`no envelope addressed to ${selfDid} in this workspace — ask an admin to invite you`);
   const rootDid = old.rootDid;
   const resource = `workspace://v1/${old.workspaceId}`;
@@ -675,7 +731,7 @@ async function updateMemberCopy(opts: WorkspaceOpenOptions, bundle: Bundle): Pro
     ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
     auth: {
       localProof: own.ucan,
-      verify: membershipGate({ rootDid, resource, revoked: new RevokedMembers() }),
+      ...membershipGate({ rootDid, revoked: new RevokedMembers(), identitySeed: opts.identitySeed, membership: () => own.ucan }),
       welcome: () => null,
       onWelcome: (_from, bytes) => {
         if (welcomed !== null) return;
@@ -751,7 +807,7 @@ async function openWorkspaceLogs(
 }> {
   const logs = manifest.logs!;
   if (!runtime.openBase) throw new Error('this runtime has no multi-writer bases');
-  const base = await runtime.openBase(logs.data, { encryptionKey: k0, apply: workspaceApply(() => logs.data) });
+  const base = await runtime.openBase(logs.data, { encryptionKey: k0, apply: workspaceApply(() => logs.data, manifest.rootDid) });
   // Apply what this device already holds (from its store, or hydrated from the
   // folder) before anything reads the view.
   await base.update();
@@ -888,8 +944,20 @@ export class Workspace {
   private readonly requestHolder: { on: boolean; inbox: RequestInbox | null } | null;
   /** Who the root has said is no longer a member; the same object the gate reads. */
   private readonly revoked: RevokedMembers;
+  private readonly membershipNow: () => Uint8Array;
+
+  /**
+   * This device's membership: its delegations from the workspace root, in a
+   * UCAN container, as it presents them at the gate. What it shares, it
+   * delegates on from these (a live share's chain is workspace → member → guest).
+   */
+  membership(): Uint8Array {
+    return this.membershipOverride ?? this.membershipNow();
+  }
   /** The invites this device has minted; the same object the gate's door reads. */
   private readonly invites: InviteStore;
+  /** Invite claims already answered, kept until they expire: a copied one is refused. */
+  private readonly claimsSeen = replayStore();
   /** How each member this device admitted got in; the same object `sealAndPersist` writes. */
   private readonly members: MemberStore;
   /** Whether this device is currently announcing itself on the request topic. */
@@ -917,9 +985,12 @@ export class Workspace {
     announced: Promise<void>;
     requestHolder?: { on: boolean; inbox: RequestInbox | null } | null;
     revoked: RevokedMembers;
+    /** This device's membership as it presents it now: its chains from the root, in a UCAN container. */
+    membership: () => Uint8Array;
     invites: InviteStore;
     members: MemberStore;
   }) {
+    this.membershipNow = args.membership;
     this.runtime = args.runtime;
     this.id = args.id;
     this.did = args.did;
@@ -954,10 +1025,7 @@ export class Workspace {
             sodium.randombytes_buf(nonce);
             return nonce;
           },
-          claimInvite: (secret) => {
-            const inviteId = inviteIdFor(secret);
-            return { verdict: this.invites.claim(inviteId), inviteId };
-          },
+          claimInvite: (invitation, claimer) => this.answerClaim(invitation, claimer),
         grantFor: async (recipientDid, admission) => {
             const envelope = await this.sealAndPersist(recipientDid, admission);
             return { ucan: envelope.ucan, wrappedKey: envelope.wrappedKey };
@@ -980,7 +1048,10 @@ export class Workspace {
       for (const cb of this.listeners) cb();
       this.askToWriteInBackground();
       this.noteReadmissions();
+      this.noteUnshares();
     });
+    // A grant delivered for a new role may arrive after the record that gave it.
+    this.offDelivery = this.keyDeliveryLog.on('append', () => this.askToWriteInBackground());
     // Becoming a writer changes what the apps offer (and what they reconcile).
     this.offWritable = this.base.on('writable', () => {
       // Made a viewer: if it is made an editor again, it asks again.
@@ -1016,6 +1087,40 @@ export class Workspace {
    * them, from the base's records: the gate, this device's status and the
    * member lists all ask it.
    */
+/**
+   * Revocations carried by unshare records (workspace#1088): each guest
+   * delegation a link was made with, revoked by whoever made the link, held
+   * with the rest so every member refuses it. Checked before it is believed.
+   */
+  private noteUnshares(): void {
+    void systemRecords(this.base)
+      .then(async (records) => {
+        for (const r of records) {
+          if (r.t !== 'unshare') continue;
+          for (const text of r.revocations) {
+            const revocation = await revocationHolds(new Uint8Array(b4a.from(text, 'base64')), this.rootDid);
+            if (revocation !== null && !this.revoked.isRevoked(revocation.cid)) this.revoked.add(revocation);
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
+  /** Record a live share this device made (workspace#1088), as this device, from its own delegations. */
+  async recordShare(share: Parameters<typeof appendShare>[3]): Promise<void> {
+    await appendShare(this.base, await this.asDevice(), this.rootDid, share);
+  }
+
+  /** Record that a live share this device made was turned off, with the revocations of its guest's delegations. */
+  async recordUnshare(id: string, revocations: readonly Uint8Array[]): Promise<void> {
+    await appendUnshare(this.base, await this.asDevice(), this.rootDid, id, Date.now(), revocations);
+    // Held here at once, as a revocation published to the key log is: a guest asking in the same breath is refused.
+    for (const container of revocations) {
+      const revocation = await revocationHolds(container, this.rootDid);
+      if (revocation !== null) this.revoked.add(revocation);
+    }
+  }
+
   private noteReadmissions(): void {
     if (this.closed) return;
     systemRecords(this.base)
@@ -1076,7 +1181,9 @@ export class Workspace {
   private askToWriteInBackground(): void {
     if (this.closed || this.askedToWrite || this.askingToWrite || this.base.writable) return;
     this.askingToWrite = true;
-    askToWrite(this.base, this.did, this.identitySecretKey, this.blobLog?.key)
+    this.mayJoin()
+      .then(async (may) => (may || (await this.takeUpDeliveredGrant())) && (await this.asDevice()))
+      .then((signer) => (signer ? askToWrite(this.base, signer, this.rootDid, this.blobLog?.key) : false))
       .then((asked) => {
         if (asked) this.askedToWrite = true;
       })
@@ -1133,9 +1240,51 @@ export class Workspace {
     };
   }
 
-  /** True if this handle can invite members (i.e. holds the root key). */
+  /**
+   * True if this device manages the workspace: it holds the root key, or an
+   * Admin's or Manager's delegation (`/workspace`, `/workspace/manage`).
+   */
   get isAdmin(): boolean {
-    return this.root !== null;
+    return this.root !== null || this.manages;
+  }
+
+  /** Whether this device's delegations let it manage members and settings: read once its membership is known. */
+  private manages = false;
+  private devicePrincipalHeld: Promise<Principal> | null = null;
+
+  private devicePrincipal(): Promise<Principal> {
+    return (this.devicePrincipalHeld ??= principalFromSeed(this.identitySecretKey.subarray(0, 32)));
+  }
+
+  /** This device signing as itself, with its delegations from the root: a writer's join, whose device it is. */
+  private async asDevice(): Promise<Signer> {
+    return { principal: await this.devicePrincipal(), membership: this.membership() };
+  }
+
+  /** Whoever signs what a manager records: the root key on its own authority, else this device's delegations. */
+  private async asManager(): Promise<Signer> {
+    if (this.root) return { principal: this.root, membership: null };
+    if (!this.manages) throw new Error('only an Admin or a Manager of this workspace can do that');
+    return this.asDevice();
+  }
+
+  /** Whether this device's delegations cover joining as a writer. */
+  private async mayJoin(): Promise<boolean> {
+    try {
+      return chainFor(await readChains(this.membership()), JOIN) !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Read whether this device's delegations let it manage. */
+  private async learnRole(): Promise<void> {
+    try {
+      const chains = await readChains(this.membership());
+      this.manages = chainFor(chains, MEMBERS_ADD) !== undefined;
+    } catch {
+      this.manages = false;
+    }
   }
 
   /**
@@ -1185,7 +1334,7 @@ export class Workspace {
     // the opening device, so addressing it to the root only worked while the
     // two seeds were the same value (#317).
     const selfEnvelope = await createEnvelope(
-      { did: selfDid, resource, key: k0, capability: CAP(resource) },
+      { did: selfDid, resource, key: k0 },
       root,
     );
     const localProof = selfEnvelope.ucan;
@@ -1232,7 +1381,7 @@ export class Workspace {
       ...(opts.relays?.length ? { relay: { urls: opts.relays, ...(opts.relaySocket ? { socket: opts.relaySocket } : {}) } } : {}),
       auth: {
         localProof,
-        verify: membershipGate({ rootDid, resource, revoked }),
+        ...membershipGate({ rootDid, revoked, identitySeed, membership: () => localProof }),
         // The manifest and attestation, for a peer that joined from a link.
         welcome: () => welcome,
         requests: {
@@ -1255,7 +1404,7 @@ export class Workspace {
     // is the base's key (multi-writer plan § 6, finding 2).
     if (!runtime.createBase) throw new Error('this runtime has no multi-writer bases');
     let baseKey = '';
-    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey) });
+    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey, rootDid) });
     baseKey = base.key;
     const keyDeliveryLog = await runtime.createLog();
     const rawBlobLog = await runtime.createLog();
@@ -1303,6 +1452,7 @@ export class Workspace {
       rootKeyPair,
       requestHolder,
       revoked,
+      membership: () => localProof,
       invites,
       members,
     });
@@ -1359,9 +1509,11 @@ export class Workspace {
     }
     const rootKeyPair = root === null ? null : keyPairFromSeed(opts.rootSeed!);
 
-    // Our membership proof is the UCAN from our envelope.
-    const myEnvelope = bundle.envelopes.find((e) => e.recipient === selfDid)!;
-    const localProof = myEnvelope.ucan;
+    // Our membership proof is the UCAN from our newest envelope: a device let
+    // back in after a revocation holds a fresh delegation, and its old ones
+    // stay revoked for good.
+    const myEnvelope = [...bundle.envelopes].reverse().find((e) => e.recipient === selfDid)!;
+    let localProof = myEnvelope.ucan;
     // What an admitted peer is sent: this folder's manifest and attestation,
     // which consumeBundle has just verified.
     const welcome = encodeWelcome({ manifest, attestation: bundle.attestation });
@@ -1401,8 +1553,10 @@ export class Workspace {
       ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
       ...(opts.relays?.length ? { relay: { urls: opts.relays, ...(opts.relaySocket ? { socket: opts.relaySocket } : {}) } } : {}),
       auth: {
-        localProof,
-        verify: membershipGate({ rootDid, resource, revoked }),
+        get localProof() {
+          return localProof;
+        },
+        ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => localProof }),
         // The manifest and attestation, for a peer that joined from a link.
         welcome: () => welcome,
         ...(root === null
@@ -1450,12 +1604,27 @@ export class Workspace {
       rootKeyPair,
       requestHolder: root === null ? null : requestHolder,
       revoked,
+      membership: () => localProof,
       invites,
       members,
     });
     // Not awaited: joining the request topic waits for the DHT announce
     // (40 s on cellular, as above), and opening a workspace is local.
     ws.resumeAnsweringInvitesInBackground();
+    // Revoked and since let back in: the fresh grant is where join-by-link finds
+    // one, on the DHT, since a connection is what the old one can no longer make.
+    if (root === null && (await readChains(localProof)).some((chain) => chain.some((d) => revoked.isRevoked(d.cid)))) {
+      void renewGrant({ runtime, rootDid, selfDid, resource, secretKey: selfSecretKeyOf(opts.identitySeed), folder: opts.folder, revoked, signal: ws.closing.signal })
+        .then((ucan) => {
+          localProof = ucan;
+          runtime.refreshAuth?.();
+        })
+        .catch((error: unknown) => {
+          // eslint-disable-next-line no-console
+          if (!ws.closing.signal.aborted) console.warn(`[workspace] no new grant found after a revocation: ${error instanceof Error ? error.message : String(error)}`);
+        });
+    }
+
     return ws;
   }
 
@@ -1522,7 +1691,7 @@ export class Workspace {
         get localProof() {
           return proof;
         },
-        verify: membershipGate({ rootDid, resource, revoked }),
+        ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => proof }),
         welcome: () => welcome,
         onWelcome: (_from, bytes) => {
           if (welcomed !== null) return;
@@ -1602,6 +1771,7 @@ export class Workspace {
         root: null,
         rootKeyPair: null,
         revoked,
+        membership: () => proof,
         invites,
         members,
       });
@@ -1700,7 +1870,7 @@ export class Workspace {
         get localProof() {
           return proof;
         },
-        verify: membershipGate({ rootDid, resource, revoked }),
+        ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => proof }),
         welcome: () => welcome,
         onWelcome: (_from, bytes) => {
           if (welcomed !== null) return;
@@ -1731,10 +1901,11 @@ export class Workspace {
                 // An invite answers itself, so there is no code and no wait
                 // for a person: a grant, or a refusal that says which no it
                 // is.
+                const invite = opts.invite;
                 new Claim({
                   channel,
                   name: opts.name,
-                  secret: opts.invite,
+                  invitation: () => claimInvitation(invite, selfDid, rootDid),
                   callbacks: {
                     onGrant: (grant) => {
                       if (grantEnvelope !== null) return;
@@ -1881,6 +2052,7 @@ export class Workspace {
         root: null,
         rootKeyPair: null,
         revoked,
+        membership: () => proof,
         invites,
         members,
       });
@@ -1968,26 +2140,78 @@ export class Workspace {
    * never the public ones they list themselves. Admin only.
    */
   async setRelaysAllowed(allow: boolean, only?: RelayDescription[]): Promise<void> {
-    if (this.root === null) throw new Error('only a device holding the root key can change whether this workspace uses relays');
+    const signer = await this.asManager();
     if (!this.base.writable) throw new Error(NOT_YET_A_WRITER);
     if (only !== undefined && (only.length === 0 || only.length > MAX_WORKSPACE_RELAYS)) {
       throw new Error(`a workspace names between 1 and ${MAX_WORKSPACE_RELAYS} relays`);
     }
-    await setRelaysAllowed(this.base, allow, only);
+    await setRelaysAllowed(this.base, signer, this.rootDid, allow, only);
   }
 
   async setMemberRole(memberDid: Did, role: Role): Promise<void> {
-    if (this.root === null) throw new Error('only a device holding the root key can change a member\'s role');
+    const signer = await this.asManager();
     if (memberDid === this.did) throw new Error('a device cannot change its own role');
     if (!this.base.writable) throw new Error(NOT_YET_A_WRITER);
     const { members, removed, via } = membership(await systemRecords(this.base));
     if (!members.has(memberDid) || removed.has(memberDid)) throw new Error('that device is not a member of this workspace');
     if (via.has(memberDid)) throw new Error('a linked device has the role of the device it was linked from');
-    await setRole(this.base, memberDid, role);
+    // The role is also the command its delegations carry: an editor's cover
+    // joining as a writer, a viewer's only reading. A fresh grant says so,
+    // delivered as any grant is, ahead of the record; the member's device takes it up.
+    await this.regrant(memberDid, role === 'viewer' ? 'viewer' : 'editor');
+    await setRole(this.base, signer, this.rootDid, memberDid, role);
+  }
+
+  /** Seal `did` a new grant for `role` and deliver it, without admitting it again. */
+  private async regrant(did: Did, role: MemberRole): Promise<void> {
+    const issuer = this.root ?? (await this.devicePrincipal());
+    const envelope = await createEnvelope(
+      { did, resource: this.resource, key: this.k0, role },
+      issuer,
+      ...(this.root ? [] : [this.membership()]),
+    );
+    const bundle: Bundle = await readBundleFolder(this.folder);
+    bundle.envelopes.push(envelope);
+    await writeBundleFolder(bundle, this.folder);
+    if (this.keyDeliveryLog.writable) await publishDelivery(this.keyDeliveryLog, envelope);
+    if (this.publishesGrants()) this.publishGrantsInBackground();
+  }
+
+  /** A grant delivered to this device since it opened, newer than the one it presents. */
+  private membershipOverride: Uint8Array | null = null;
+  private deliveryCursor = 0;
+
+  /**
+   * Take up the newest grant delivered to this device on the key delivery log
+   * (a role changed, or it was let back in): checked, kept in the folder, and
+   * presented from then on. True when one was taken up.
+   */
+  private async takeUpDeliveredGrant(): Promise<boolean> {
+    const { deliveries, cursor } = await scanDeliveries(this.keyDeliveryLog, {
+      selfDid: this.did,
+      selfSecretKey: this.identitySecretKey,
+      rootDid: this.rootDid,
+      fromCursor: this.deliveryCursor,
+    });
+    this.deliveryCursor = cursor;
+    const fresh = deliveries.filter((d) => d.resource === this.resource && !d.chains.some((c) => c.some((x) => this.revoked.isRevoked(x.cid)))).at(-1);
+    if (!fresh) return false;
+    const ucan = chainContainer(fresh.chains.flat());
+    if (b4a.equals(ucan, this.membership())) return false;
+    this.membershipOverride = ucan;
+    const bundle: Bundle = await readBundleFolder(this.folder);
+    bundle.envelopes.push({ recipient: this.did, resource: this.resource, ucan, wrappedKey: wrap(fresh.key, publicKeyFromDid(this.did)) });
+    await writeBundleFolder(bundle, this.folder);
+    await this.learnRole();
+    this.runtime.refreshAuth?.();
+    return true;
   }
 
   /**
-   * Stop admitting a device, by publishing a revocation the root has signed.
+   * Stop admitting a device, by revoking every membership the root gave it: a
+   * UCAN `/ucan/revoke` of each delegation, by CID, published on the key
+   * delivery log. A device it vouched for falls with it, its chain passing
+   * through a revoked delegation.
    *
    * Forward-only, and the limits matter more than the call does:
    *
@@ -2006,17 +2230,23 @@ export class Workspace {
       throw new Error('only a device holding the root key can revoke a member');
     }
     if (memberDid === this.did) throw new Error('a device cannot revoke itself');
-    const revocation = createRevocation({
-      subject: memberDid,
-      rootDid: this.rootDid,
-      rootSecretKey: this.rootKeyPair.secretKey,
-    });
-    await publishRevocation(this.keyDeliveryLog, revocation);
+    // Every grant the root sealed for it: each one is in the folder's bundle (sealAndPersist).
+    const { envelopes } = await readBundleFolder(this.folder);
+    const memberships = envelopes.filter((e) => e.recipient === memberDid).map((e) => e.ucan);
+    // And a device a member linked: the delegations it was given, kept with the member's vouch.
+    for (const r of await systemRecords(this.base)) {
+      if (r.t === 'member' && r.did === memberDid && r.membership) memberships.push(b4a.from(r.membership, 'base64'));
+    }
+    if (memberships.length === 0) throw new Error('that device holds no grant in this workspace, so there is nothing to revoke');
+    const revocations = await createRevocations({ revoker: this.root, memberships, rootDid: this.rootDid });
+    for (const revocation of revocations) {
+      await publishRevocation(this.keyDeliveryLog, revocation);
+      // Held immediately rather than waiting to read back what we just wrote: an
+      // admin that revokes and is connected to in the same breath should refuse.
+      this.revoked.add(revocation);
+    }
     // And its writes: every writer key it has stops counting.
-    if (this.base.writable) await removeMember(this.base, memberDid);
-    // Held immediately rather than waiting to read back what we just wrote: an
-    // admin that revokes and is connected to in the same breath should refuse.
-    this.revoked.add(revocation);
+    if (this.base.writable) await removeMember(this.base, await this.asManager(), this.rootDid, memberDid);
   }
 
   /**
@@ -2036,19 +2266,72 @@ export class Workspace {
     record: InviteRecord;
   }> {
     if (this.root === null) throw new Error('only a device holding the root key can invite');
-    const secret = b4a.alloc(INVITE_SECRET_BYTES);
-    sodium.randombytes_buf(secret);
+    // A key made for this invite alone: the link holds its seed, and the
+    // delegation to it is the invite.
+    const seed = b4a.alloc(INVITE_SEED_BYTES);
+    sodium.randombytes_buf(seed);
+    const key = await principalFromSeed(seed);
     const now = Date.now();
+    const expiresAt = now + (opts.expiresInMs ?? INVITE_LIFETIME_MS);
+    const role: Role = opts.role ?? 'editor';
+    const uses = opts.uses ?? DEFAULT_INVITE_USES;
+    const delegation = await delegate({
+      issuer: this.root,
+      audience: key.did(),
+      subject: this.rootDid,
+      cmd: INVITE_COMMAND,
+      // Whoever claims it is given this role and no other.
+      policy: [['==', '.role', role]],
+      expiration: Math.floor(expiresAt / 1000),
+      meta: { role, uses },
+    });
+    const chain = chainContainer([delegation]);
     const record = this.invites.create({
-      id: inviteIdFor(secret),
+      id: delegation.cid,
       now,
-      ...(opts.expiresInMs === undefined ? {} : { expiresAt: now + opts.expiresInMs }),
-      ...(opts.uses === undefined ? {} : { uses: opts.uses }),
+      expiresAt,
+      uses,
       ...(opts.label === undefined ? {} : { label: opts.label }),
-      ...(opts.role === undefined ? {} : { role: opts.role }),
+      role,
+      chain: b4a.toString(chain, 'base64'),
     });
     await this.syncRequestTopic();
-    return { link: `workspace://v1/${this.id}#invite=${encodeInvite(secret)}`, record };
+    return { link: `workspace://v1/${this.id}#invite=${encodeInvite({ seed, chain })}`, record };
+  }
+
+  /**
+   * Answer an invite's claim, on any admin: the invocation is checked as every
+   * invocation is (its chain to the root, its policy against its arguments,
+   * revocation, replay), it must name the device that sent it, and then a use
+   * is spent from this admin's count for the invite.
+   */
+  private async answerClaim(invitation: Uint8Array, claimer: Did): Promise<{ verdict: ClaimVerdict; inviteId: string }> {
+    const checked = await checkInvocation(invitation, {
+      audience: this.rootDid,
+      subject: this.rootDid,
+      cmd: INVITE_COMMAND,
+      replayStore: this.claimsSeen,
+      isRevoked: (cid) => this.revoked.isRevoked(cid),
+      maxTtl: CLAIM_TTL_S * 2,
+    });
+    if (!checked.ok) {
+      const why = checked.error;
+      return { verdict: /revoked/i.test(why) ? 'revoked' : /expir/i.test(why) ? 'expired' : 'unknown', inviteId: '' };
+    }
+    const { invocation } = checked;
+    const leaf = invocation.proofs.at(-1);
+    const args = invocation.args as { did?: unknown; role?: unknown };
+    // A claim made for another device, replayed by this one, is not this one's.
+    if (leaf === undefined || args.did !== claimer) return { verdict: 'unknown', inviteId: '' };
+    const role = args.role === 'viewer' ? 'viewer' : 'editor';
+    const uses = typeof leaf.meta?.uses === 'number' ? leaf.meta.uses : DEFAULT_INVITE_USES;
+    this.invites.adopt({
+      id: leaf.cid,
+      expiresAt: (leaf.expiration ?? Math.floor(Date.now() / 1000) + INVITE_LIFETIME_MS / 1000) * 1000,
+      uses,
+      role,
+    });
+    return { verdict: this.invites.claim(leaf.cid), inviteId: leaf.cid };
   }
 
   /** The invites still worth showing, newest first. Never their secrets. */
@@ -2064,7 +2347,18 @@ export class Workspace {
    */
   async revokeInvite(id: string): Promise<boolean> {
     if (this.root === null) throw new Error('only a device holding the root key can revoke an invite');
+    const chain = this.invites.get(id)?.chain;
     const revoked = this.invites.revoke(id);
+    // And as UCAN takes a delegation back, so every admin refuses it, not
+    // only this one: a `/ucan/revoke` of the invite's delegation, carried in
+    // the key delivery log as every revocation is.
+    if (revoked && chain !== undefined) {
+      const revocations = await createRevocations({ revoker: this.root, memberships: [b4a.from(chain, 'base64')], rootDid: this.rootDid });
+      for (const revocation of revocations) {
+        await publishRevocation(this.keyDeliveryLog, revocation);
+        this.revoked.add(revocation);
+      }
+    }
     // Revoking the last live invite is a reason to stop being on the request
     // topic, exactly as switching requests off is.
     if (revoked) await this.syncRequestTopic();
@@ -2134,8 +2428,10 @@ export class Workspace {
     // then fails partway through delivery is still someone this workspace let
     // in, and an admin looking for them must be able to find them.
     this.members.record(recipientDid, admission);
+    // What it may do: the role asked for, or the invite's, carried as the commands of its delegations.
+    const admitAs = role ?? (admission.via === 'invite' ? this.invites.get(admission.inviteId)?.role : undefined);
     const envelope = await createEnvelope(
-      { did: recipientDid, resource: this.resource, key: this.k0, capability: CAP(this.resource) },
+      { did: recipientDid, resource: this.resource, key: this.k0, role: admitAs ?? 'editor' },
       this.root,
     );
     // Offline carrier: add to the folder bundle.
@@ -2150,8 +2446,7 @@ export class Workspace {
     }
     // Write access: the admin's record in the base, which the member's own
     // signed join is checked against (multi-writer plan § 6).
-    const admitAs = role ?? (admission.via === 'invite' ? this.invites.get(admission.inviteId)?.role : undefined);
-    if (this.base.writable) await admitMember(this.base, recipientDid, admitAs);
+    if (this.base.writable) await admitMember(this.base, await this.asManager(), this.rootDid, recipientDid, admitAs);
     // Link carrier: the grant records a device finds from the link alone.
     // Network-bound, so the invite does not wait for it.
     if (this.publishesGrants()) this.publishGrantsInBackground();
@@ -2368,7 +2663,7 @@ export class Workspace {
    */
   async certificate(): Promise<string> {
     const { envelopes } = await readBundleFolder(this.folder);
-    const mine = envelopes.find((e) => e.recipient === this.did);
+    const mine = [...envelopes].reverse().find((e) => e.recipient === this.did);
     if (!mine) throw new Error('this device has no grant in this workspace');
     return b4a.toString(mine.ucan, 'base64');
   }
@@ -2381,7 +2676,7 @@ export class Workspace {
    */
   async setPerson(person: Did, cert: string, name: string): Promise<void> {
     if (!this.base.writable) return;
-    await bindPerson(this.base, this.did, this.identitySecretKey, person, cert, name);
+    await bindPerson(this.base, await this.asDevice(), this.rootDid, person, cert, name);
   }
 
   /**
@@ -2393,7 +2688,7 @@ export class Workspace {
     if (!this.base.writable) return;
     const bound = people(await systemRecords(this.base)).devices.get(this.base.localWriterKey);
     if (bound === undefined) return;
-    await unbindPerson(this.base, this.did, this.identitySecretKey);
+    await unbindPerson(this.base, await this.asDevice(), this.rootDid);
   }
 
   /** Whose device each writer is, what each person goes by, and who each was when. */
@@ -2422,16 +2717,16 @@ export class Workspace {
     // for would be left reading a workspace it can never write to.
     if (via.has(this.did)) throw new Error(LINKED_DEVICE_CANNOT_GRANT);
     const { envelopes } = await readBundleFolder(this.folder);
-    const mine = envelopes.find((e) => e.recipient === this.did);
+    const mine = [...envelopes].reverse().find((e) => e.recipient === this.did);
     if (!mine) throw new Error('this device has no grant in this workspace');
     const holder = await principalFromSeed(this.identitySecretKey.subarray(0, 32));
     const envelope = await delegateEnvelope(
-      { did, resource: this.resource, key: this.k0, capability: CAP(this.resource) },
+      { did, resource: this.resource, key: this.k0 },
       holder,
       mine.ucan,
     );
     if (removed.has(did)) throw new Error('that device was removed from this workspace');
-    if (!members.has(did)) await vouchForDevice(this.base, did);
+    if (!members.has(did)) await vouchForDevice(this.base, did, envelope.ucan);
     return serialiseEnvelope(envelope);
   }
 
@@ -2594,7 +2889,20 @@ export class Workspace {
     return [...keys];
   }
 
+
+
+  /** Whether a delegation was revoked in this workspace (`/ucan/revoke`), as the gate reads it. */
+  isRevoked(cid: string): boolean {
+    return this.revoked.isRevoked(cid);
+  }
+
+  private offDelivery: (() => void) | null = null;
+  /** Aborted as the workspace closes: work started for it stops. */
+  readonly closing = new AbortController();
+
   async close(): Promise<void> {
+    this.closing.abort();
+    this.offDelivery?.();
     if (this.requestHolder?.on) {
       this.requestHolder.on = false;
       this.requestHolder.inbox?.clear();
@@ -2649,6 +2957,44 @@ export class Workspace {
  * Retries until `deadline`, since a grant can be published moments before a
  * device looks for it.
  */
+function selfSecretKeyOf(identitySeed: Uint8Array): Uint8Array {
+  return keyPairFromSeed(identitySeed).secretKey;
+}
+
+/** How long a device whose grant was revoked looks for a new one on opening. */
+const RENEW_GRANT_MS = 10 * 60_000;
+
+/**
+ * Find a grant newer than a revoked one: published by the admin when it let this
+ * device back in. Checked, kept in the folder beside the old one, and returned.
+ */
+async function renewGrant(args: {
+  runtime: P2PRuntime;
+  rootDid: Did;
+  selfDid: Did;
+  resource: string;
+  secretKey: Uint8Array;
+  folder: string;
+  revoked: RevokedMembers;
+  signal: AbortSignal;
+}): Promise<Uint8Array> {
+  const deadline = Date.now() + RENEW_GRANT_MS;
+  for (;;) {
+    const envelope = await findOwnGrant(args.runtime, args.rootDid, args.selfDid, args.resource, deadline, args.signal);
+    const chains = await readChains(envelope.ucan);
+    if (!chains.some((chain) => chain.some((d) => args.revoked.isRevoked(d.cid)))) {
+      await consumeEnvelope(envelope, args.selfDid, args.secretKey, args.rootDid);
+      const bundle = await readBundleFolder(args.folder);
+      bundle.envelopes.push(envelope);
+      await writeBundleFolder(bundle, args.folder);
+      return envelope.ucan;
+    }
+    // The index still lists the revoked one: the admin has not published a new grant yet.
+    if (Date.now() > deadline) throw new Error(NO_ACCESS);
+    await sleep(5_000, args.signal);
+  }
+}
+
 async function findOwnGrant(
   runtime: P2PRuntime,
   rootDid: Did,

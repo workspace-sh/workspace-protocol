@@ -1,31 +1,43 @@
-// Invite secrets — the bearer token a `workspace://v1/<id>#invite=<code>`
-// link carries, and the z-base-32 it is written in (workspace-p2p-spike
-// docs/permissions/join-by-link.md § Claiming an invite).
+// Invites — what a `workspace://v1/<id>#invite=<code>` link carries, and the
+// z-base-32 it is written in (docs/permissions/join-by-link.md § Claiming an
+// invite; docs/permissions/roles-and-sharing.md § Grants).
 //
-// A bearer invite is possession, not identity: holding the secret is the whole
-// claim. That is what makes an invite link a link rather than a conversation,
-// and it is why everything else about an invite is a limit — single use, an
-// expiry, revocable — rather than a check on who is presenting it.
+// An invite is a UCAN 1.0 delegation to a key made for that one invite: the
+// inviting admin delegates `/workspace/manage/members/invite` to it, its policy fixing
+// the role whoever claims it gets, its `exp` the invite's expiry. The link
+// carries that key's seed and the delegation's chain. Claiming is an invocation
+// signed with the seed, naming the claiming device, and any admin checks it the
+// way every invocation is checked: the chain to the workspace's root, the
+// policy against the arguments, revocation, and replay. Taking an invite back
+// is a `/ucan/revoke` of that delegation. How many times it may be claimed is
+// the one thing UCAN does not express; each admin keeps that count, keyed by
+// the delegation's CID.
 //
-// The admin's device stores `inviteIdFor(secret)` and never the secret, so
-// what it keeps cannot mint a working link. The secret exists in exactly two
-// places: the link, and the moment a joiner presents it.
+// Possession of the seed is still the whole claim, which is what makes an
+// invite a link rather than a conversation; the limits are its blast radius.
 //
 // z-base-32 because a person may read an invite aloud or retype it: Zooko's
 // alphabet drops the characters that are confused by eye (0/O, 1/l/I) and
 // orders the rest so the common ones are easiest to say. `@workspace.sh/core`
-// already validates the shape of a link's fragment against this alphabet; this
-// is the codec behind it.
+// validates the shape of a link's fragment against this alphabet.
 //
 // b4a rather than Buffer: this file runs in the Bare worklet on iOS and
 // Android (#243).
 
 import b4a from 'b4a';
+import { containerDecode } from '@workspace.sh/ucan-boundary';
 
-import { sha256 } from '@workspace.sh/p2p-runtime';
+/** How many bytes an invite key's seed is. */
+export const INVITE_SEED_BYTES = 32;
 
-/** How many bytes of randomness an invite is. */
-export const INVITE_SECRET_BYTES = 32;
+/** The command an invite delegates, and its claim invokes. Covered by `/workspace/manage` and `/workspace`. */
+export const INVITE_COMMAND = '/workspace/manage/members/invite';
+
+/** What a link's `#invite=` fragment holds: the invite key's seed, and the chain delegating to it (a UCAN container). */
+export interface InviteToken {
+  seed: Uint8Array;
+  chain: Uint8Array;
+}
 
 /** z-base-32, Zooko's alphabet: no 0, no l, no v, no 2. */
 const ALPHABET = 'ybndrfg8ejkmcpqxot1uwisza345h769';
@@ -82,41 +94,26 @@ export function decodeZBase32(text: string): Uint8Array {
   return out;
 }
 
-/** An invite secret as it is written in a link's `#invite=` fragment. */
-export function encodeInvite(secret: Uint8Array): string {
-  if (secret.length !== INVITE_SECRET_BYTES) {
-    throw new Error(`an invite secret is ${INVITE_SECRET_BYTES} bytes`);
-  }
-  return encodeZBase32(secret);
+/** An invite as it is written in a link's `#invite=` fragment: the seed, then the chain. */
+export function encodeInvite(token: InviteToken): string {
+  if (token.seed.length !== INVITE_SEED_BYTES) throw new Error(`an invite key's seed is ${INVITE_SEED_BYTES} bytes`);
+  if (token.chain.length === 0) throw new Error('an invite carries the chain delegating to its key');
+  return encodeZBase32(b4a.concat([token.seed, token.chain]));
 }
 
 /**
- * The secret a link's `#invite=` fragment carries.
+ * The seed and chain a link's `#invite=` fragment carries. Decoding checks
+ * shape only; the chain is checked when the invite is claimed.
  *
- * @throws if the text is not z-base-32, or not an invite's length.
+ * @throws if the text is not z-base-32, or too short to hold a seed and a chain.
  */
-export function decodeInvite(text: string): Uint8Array {
-  const secret = decodeZBase32(text);
-  if (secret.length !== INVITE_SECRET_BYTES) {
-    throw new Error(`an invite secret is ${INVITE_SECRET_BYTES} bytes`);
-  }
-  return secret;
-}
-
-/**
- * What an admin's device stores for an invite: SHA-256 of the secret, hex.
- *
- * Stored rather than the secret so that a copy of the store — a backup, a
- * synced data directory — cannot be turned back into a working link.
- *
- * Recognising a claim is a lookup of this id, not a comparison against each
- * stored one, so there is no secret-dependent comparison to time. A timing
- * signal would have to be inverted through SHA-256 before it named a secret
- * that works, which is not a shortcut anyone takes.
- */
-export function inviteIdFor(secret: Uint8Array): string {
-  if (secret.length !== INVITE_SECRET_BYTES) {
-    throw new Error(`an invite secret is ${INVITE_SECRET_BYTES} bytes`);
-  }
-  return b4a.toString(sha256(secret), 'hex');
+export function decodeInvite(text: string): InviteToken {
+  const bytes = decodeZBase32(text);
+  // Exactly as it was written: a character added, dropped or changed is not the same invite.
+  if (encodeZBase32(bytes) !== text) throw new Error('not an invite: it does not spell its bytes exactly');
+  if (bytes.length <= INVITE_SEED_BYTES) throw new Error('an invite holds a key and the chain delegating to it');
+  const chain = bytes.slice(INVITE_SEED_BYTES);
+  // The chain is a UCAN container; anything else was never an invite.
+  containerDecode(chain);
+  return { seed: bytes.slice(0, INVITE_SEED_BYTES), chain };
 }

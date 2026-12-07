@@ -15,10 +15,11 @@ import b4a from 'b4a';
 import sodium from 'sodium-universal';
 import { meet, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
-import { issueShareGrant, principalFromSeed, type Did } from '@workspace.sh/ucan-boundary';
+import { containerDecode, principalFromSeed, readDelegation, revoke, type Did, type IsRevoked } from '@workspace.sh/ucan-boundary';
 import {
   ShareScope,
   encodeShareLink,
+  issueGuestGrant,
   serveShare,
   type Access,
   type ServedShare,
@@ -29,6 +30,15 @@ import {
 export interface SharingOptions {
   /** This device's identity seed: 32 bytes. */
   seed: Uint8Array;
+  /**
+   * The workspace's root DID, and this device's membership from it (a UCAN
+   * container): a guest's grant extends it. Absent, this device is the root of
+   * what it shares, and delegates to each guest directly.
+   */
+  rootDid?: Did;
+  membership?(): Uint8Array | Promise<Uint8Array>;
+  /** Whether a delegation was revoked (`/ucan/revoke`), for the guests' requests. */
+  isRevoked?: IsRevoked;
   /** The relay shares are held open at, e.g. wss://relay.example */
   relay: string;
   /** The folder shares are made from. */
@@ -58,8 +68,15 @@ export interface Share {
   readonly link: ShareLink;
   /** The value that follows `#share=` in the web client's address. */
   readonly fragment: string;
+  /** The guest's DID: whom the link was made for. */
+  readonly guest: Did;
   /** Turn the share off: its guest is told and the link stops working. */
   revoke(): void;
+  /**
+   * The `/ucan/revoke` of each delegation this device made to the guest, as
+   * UCAN containers: carried in the workspace's log, every member refuses the link.
+   */
+  revocations(): Promise<Uint8Array[]>;
   /** Whether it is still on. */
   readonly on: boolean;
 }
@@ -93,6 +110,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   const keyPair = keyPairFromSeed(opts.seed);
   const principal = await principalFromSeed(opts.seed);
   const did = principal.did();
+  const rootDid = opts.rootDid ?? did;
   const live = new Set<{ scope: ShareScope; served: ServedShare | null; stop(): void; done: Promise<void> }>();
   let closed = false;
 
@@ -118,7 +136,15 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     const guestSeed = random(32);
     const guestKey = keyPairFromSeed(guestSeed).publicKey;
     const guest = didFromPublicKey(guestKey) as Did;
-    const grant = await issueShareGrant({ sharer: principal, guest, id, access: spec.access, expiresAt: spec.expiresAt });
+    const grant = await issueGuestGrant({
+      member: principal,
+      ...(opts.membership ? { membership: await opts.membership() } : {}),
+      rootDid,
+      guest,
+      share: id,
+      access: spec.access,
+      expiresAt: spec.expiresAt,
+    });
     const link: ShareLink = {
       relay: opts.relay,
       sharer: keyPair.publicKey,
@@ -187,8 +213,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           id,
           paths: entry.scope.paths,
           access: spec.access,
-          sharer: did,
+          rootDid,
           guest,
+          ...(opts.isRevoked ? { isRevoked: opts.isRevoked } : {}),
           isOn: () => on && !closed,
           ...(opts.save ? { save: opts.save } : {}),
           // Every guest of the file hears of a guest's save, the writer too.
@@ -206,6 +233,13 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       id,
       link,
       fragment: encodeShareLink(link),
+      guest,
+      async revocations() {
+        const mine = (await Promise.all(containerDecode(grant).map(readDelegation))).filter(
+          (d) => d.audience === guest && d.issuer === did,
+        );
+        return Promise.all(mine.map((d) => revoke({ issuer: principal, path: [d] })));
+      },
       get on() {
         return on && !closed && !expired();
       },
