@@ -198,7 +198,8 @@ export type Method =
   | 'wsShare'
   | 'wsShareRevoke'
   | 'wsShareSaved'
-  | 'wsShareChanged';
+  | 'wsShareChanged'
+  | 'wsShareMoved';
 
 export interface BootstrapNode {
   host: string;
@@ -376,6 +377,11 @@ export type Params =
       folder: string;
       identitySeedHex: Hex;
       path: string;
+      /**
+       * More of the folder the link also covers, absolute: the document's
+       * pictures, as a plain Markdown file's `Name.assets/`.
+       */
+      with?: string[];
       access: 'view' | 'edit';
       /** Milliseconds since epoch, or null for no end. */
       expiresAt: number | null;
@@ -389,7 +395,12 @@ export type Params =
    * A file changed on this device (`path` absolute): its guests are told. Only
    * where the child can't watch the folder itself, as on iOS.
    */
-  | { method: 'wsShareChanged'; path: string };
+  | { method: 'wsShareChanged'; path: string }
+  /**
+   * What was at `from` is at `to` now (both absolute): renamed, moved, or made
+   * a TextBundle. Every link covering it follows it, and its guest is told.
+   */
+  | { method: 'wsShareMoved'; from: string; to: string };
 
 // Per-method response result shapes.
 export interface WsInfoResult {

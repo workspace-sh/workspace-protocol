@@ -5,7 +5,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -108,6 +108,16 @@ test('an app shares a file through its child, and saves what each guest wrote as
     assert.equal(await heardByB, 'plan.md');
     assert.equal(await b.fs.readText('plan.md'), 'the sharer’s edit');
 
+    // A link can cover the file's pictures too.
+    mkdirSync(join(folder, 'plan.assets'));
+    writeFileSync(join(folder, 'plan.assets', 'dot.png'), Buffer.from([1, 2, 3]));
+    const pictured = await call({ method: 'wsShare', handle, folder, identitySeedHex: hex(seed), path: join(folder, 'plan.md'), with: [join(folder, 'plan.assets')], access: 'edit', expiresAt: null });
+    assert.equal(pictured.ok, true, pictured.error?.message);
+    const e = await connect(pictured.result.fragment, opts);
+    guests.push(e);
+    assert.deepEqual([...((await e.fs.readBytes('plan.assets/dot.png')) ?? [])], [1, 2, 3]);
+    await assert.rejects(b.fs.readBytes('plan.assets/dot.png'), /not part of this share/, 'a link without them does not');
+
     // Only a file in the workspace's folder.
     const outside = await call({ method: 'wsShare', handle, folder, identitySeedHex: hex(seed), path: join(base, 'other.md'), access: 'view', expiresAt: null });
     assert.equal(outside.ok, false);
@@ -130,6 +140,21 @@ test('an app shares a file through its child, and saves what each guest wrote as
     assert.equal((await call({ method: 'wsClose', handle: handle2 })).ok, true);
     await b.fs.writeText('plan.md', 'b’s third edit');
     assert.equal(savedBy.at(-1), handle);
+
+    // Made a TextBundle (or renamed, or moved), the file's links follow it.
+    const followed = new Promise<[string, string]>((resolve) => b.onMoved((from, to) => resolve([from, to])));
+    mkdirSync(join(folder, 'Plan.textbundle'));
+    writeFileSync(join(folder, 'Plan.textbundle', 'text.md'), 'bundled');
+    rmSync(join(folder, 'plan.md'));
+    assert.equal((await call({ method: 'wsShareMoved', from: join(folder, 'plan.md'), to: join(folder, 'Plan.textbundle') })).ok, true);
+    assert.deepEqual(await followed, ['plan.md', 'Plan.textbundle']);
+    assert.equal(await b.fs.readText('Plan.textbundle/text.md'), 'bundled');
+    assert.equal(await e.fs.readText('Plan.textbundle/text.md'), 'bundled');
+    writeFileSync(join(folder, 'plan.md'), 'a new file of the old name');
+    await assert.rejects(b.fs.readText('plan.md'), /not part of this share/, 'the old name is no longer shared');
+    await b.fs.writeText('Plan.textbundle/text.md', 'b’s edit in the bundle');
+    assert.equal(saved.at(-1)?.path, join(folder, 'Plan.textbundle', 'text.md'));
+
 
     // The last closed, the sharing stops: its guests see the sharer go offline.
     const gone = new Promise<string>((resolve) => b.onClosed(resolve));

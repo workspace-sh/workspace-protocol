@@ -40,6 +40,24 @@ export class ShareScope {
     return this.paths.some((p) => p === '' || path === p || path.startsWith(`${p}/`));
   }
 
+  /**
+   * The scope once what is at `from` has moved to `to` on the sharing device:
+   * a path that is `from`, or under it, follows it there. Null when the share
+   * covers nothing that moved.
+   */
+  moved(from: string, to: string): ShareScope | null {
+    const a = cleanPath(from);
+    const b = cleanPath(to);
+    if (a === '' || a === b) return null;
+    let changed = false;
+    const next = this.paths.map((p) => {
+      if (p === a) return ((changed = true), b);
+      if (p.startsWith(`${a}/`)) return ((changed = true), `${b}${p.slice(a.length)}`);
+      return p;
+    });
+    return changed ? new ShareScope(next) : null;
+  }
+
   /** Whether `path` is one of the paths the share was made with. */
   isShared(path: string): boolean {
     return this.paths.includes(path);

@@ -327,3 +327,33 @@ test('a guest’s save goes through the sharer’s save, with what the edit was 
     blind.close();
   }
 });
+
+test('a link follows its file when it moves: the open guest is told, and opening it again finds it there', async () => {
+  await writeFile(join(folder, 'notes', 'moving.md'), 'plain');
+  const s = await sharing();
+  const share = await s.share({ paths: ['notes/moving.md'], access: 'edit', expiresAt: null });
+  const first = await connect(share.fragment, opts);
+  assert.equal(await first.fs.readText('notes/moving.md'), 'plain');
+
+  const told = new Promise<[string, string]>((resolve) => first.onMoved((from, to) => resolve([from, to])));
+  await mkdir(join(folder, 'notes', 'Moving.textbundle'));
+  await writeFile(join(folder, 'notes', 'Moving.textbundle', 'text.md'), 'bundled');
+  await rm(join(folder, 'notes', 'moving.md'));
+  s.moved('notes/moving.md', 'notes/Moving.textbundle');
+  assert.deepEqual(await told, ['notes/moving.md', 'notes/Moving.textbundle']);
+  assert.equal(await first.fs.readText('notes/Moving.textbundle/text.md'), 'bundled');
+  // Something else moving, or moving within what is shared, tells nobody.
+  s.moved('notes/other.md', 'notes/else.md');
+
+  first.close();
+  await new Promise((r) => setTimeout(r, 300));
+  const again = await connect(share.fragment, opts);
+  try {
+    assert.deepEqual(await again.fs.list('notes'), [{ name: 'Moving.textbundle', directory: true }]);
+    assert.equal(await again.fs.readText('notes/Moving.textbundle/text.md'), 'bundled');
+    await assert.rejects(again.fs.readText('notes/moving.md'), /not part of this share/);
+  } finally {
+    again.close();
+    share.revoke();
+  }
+});

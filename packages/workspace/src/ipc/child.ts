@@ -86,6 +86,8 @@ export interface ChildSharing {
   }>;
   /** A file changed on this device, `path` relative to the folder: its guests are told. */
   changed(path: string): void;
+  /** What was at `from` is at `to` now, relative to the folder: its shares follow it. */
+  moved(from: string, to: string): void;
   close(): Promise<void>;
 }
 
@@ -547,7 +549,11 @@ export class WorkspaceChild {
         const relay = params.relay ?? this.relays[0];
         if (!relay) throw new Error('live share needs a relay, and none is set');
         const folder = params.folder.replace(/\/+$/, '');
-        if (!params.path.startsWith(folder + '/')) throw new Error(`${params.path} is not in ${folder}`);
+        const inFolder = (path: string) => {
+          if (!path.startsWith(folder + '/')) throw new Error(`${path} is not in ${folder}`);
+          return path.slice(folder.length + 1);
+        };
+        const paths = [inFolder(params.path), ...(params.with ?? []).map(inFolder)];
         const key = [folder, params.identitySeedHex, relay].join('\0');
         let held = this.sharings.get(key);
         if (!held) {
@@ -568,7 +574,7 @@ export class WorkspaceChild {
         }
         held.handles = [...held.handles.filter((h) => h !== params.handle), params.handle];
         const share = await (await held.sharing).share({
-          paths: [params.path.slice(folder.length + 1)],
+          paths,
           access: params.access,
           expiresAt: params.expiresAt,
         });
@@ -587,6 +593,15 @@ export class WorkspaceChild {
           if (!params.path.startsWith(held.folder + '/')) continue;
           const path = params.path.slice(held.folder.length + 1);
           held.sharing.then((s) => s.changed(path)).catch(() => {});
+        }
+        return {};
+      }
+      case 'wsShareMoved': {
+        for (const held of this.sharings.values()) {
+          if (!params.from.startsWith(held.folder + '/') || !params.to.startsWith(held.folder + '/')) continue;
+          const from = params.from.slice(held.folder.length + 1);
+          const to = params.to.slice(held.folder.length + 1);
+          held.sharing.then((s) => s.moved(from, to)).catch(() => {});
         }
         return {};
       }

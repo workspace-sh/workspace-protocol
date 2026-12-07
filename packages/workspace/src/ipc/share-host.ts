@@ -34,6 +34,7 @@ export function sharingHost(opts: { socket?: RelaySocketFactory; watch?: boolean
     return {
       share: (spec) => sharing.share(spec),
       changed: (path) => sharing.changed(path),
+      moved: (from, to) => sharing.moved(from, to),
       async close() {
         watcher?.close();
         await sharing.close();
