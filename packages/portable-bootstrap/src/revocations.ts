@@ -85,7 +85,7 @@ export async function createRevocations(args: {
       }
       const from = chain.findIndex((d) => d.issuer === args.revoker.did());
       if (from < 0) throw new Error(`${args.revoker.did()} issued nothing on this chain, so cannot revoke it`);
-      const container = await revoke({ issuer: args.revoker, path: chain.slice(from), meta: { at } });
+      const container = await revoke({ issuer: args.revoker, path: chain.slice(from), context: chain.slice(0, from), meta: { at } });
       out.push({ cid: leaf.cid, subject: leaf.audience, revoker: args.revoker.did(), at, container });
     }
   }

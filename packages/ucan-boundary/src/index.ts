@@ -783,6 +783,11 @@ export interface RevokeOptions {
   readonly path: readonly Delegated[];
   /** Said with it, and signed: a time, a reason. */
   readonly meta?: Record<string, unknown>;
+  /**
+   * The delegations above the path, carried in the container so a reader can
+   * tell what the revoked chain was about when the path holds only powerlines.
+   */
+  readonly context?: readonly Delegated[];
 }
 
 /** Sign a revocation, as a container holding it and its path witness. */
@@ -799,7 +804,7 @@ export async function revoke(opts: RevokeOptions): Promise<Uint8Array> {
     expiration: null,
     ...(opts.meta ? { meta: opts.meta } : {}),
   });
-  return containerEncode([inv.bytes, ...opts.path.map((d) => d.bytes)], 'bytes');
+  return containerEncode([inv.bytes, ...(opts.context ?? []).map((d) => d.bytes), ...opts.path.map((d) => d.bytes)], 'bytes');
 }
 
 export type RevocationCheck =
@@ -858,6 +863,16 @@ export async function checkRevocation(container: Uint8Array | string): Promise<R
       if (subject === null) subject = (d.sub ?? null) as Did | null;
       audience = d.aud as Did;
       expectedIssuer = d.aud;
+    }
+    if (subject === null) {
+      // A path of powerlines: the chain's root, carried as context, says what it was about.
+      const first = delegations.get((path as string[])[0]!)!;
+      let above = [...delegations.values()].find((d) => d.aud === first.iss.toString() && d !== first);
+      while (above && (above.sub ?? null) === null) {
+        const next: Delegation = above;
+        above = [...delegations.values()].find((d) => d.aud === next.iss.toString() && d !== next);
+      }
+      subject = (above?.sub ?? null) as Did | null;
     }
     return { ok: true, revoked: revokedCid, revoker: p.sub as Did, audience: audience!, subject, meta: p.meta ?? {} };
   } catch (error) {

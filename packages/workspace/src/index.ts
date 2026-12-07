@@ -34,7 +34,7 @@ const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
-import { admitMember, askToWrite, roleOf, setRole, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
+import { admitMember, askToWrite, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -49,6 +49,7 @@ import {
   didFromPublicKey,
   keyPairFromSeed,
   publicKeyFromDid,
+  wrap,
   type RecordKeyPair,
   type P2PRuntime,
   type Log,
@@ -84,6 +85,8 @@ import {
   writeBundleFolder,
   readBundleFolder,
   publishDelivery,
+  scanDeliveries,
+  type MemberRole,
   verifyMembership,
   presentMembership,
   workspaceIdForRoot,
@@ -948,7 +951,7 @@ export class Workspace {
    * delegates on from these (a live share's chain is workspace → member → guest).
    */
   membership(): Uint8Array {
-    return this.membershipNow();
+    return this.membershipOverride ?? this.membershipNow();
   }
   /** The invites this device has minted; the same object the gate's door reads. */
   private readonly invites: InviteStore;
@@ -1045,6 +1048,8 @@ export class Workspace {
       this.askToWriteInBackground();
       this.noteReadmissions();
     });
+    // A grant delivered for a new role may arrive after the record that gave it.
+    this.offDelivery = this.keyDeliveryLog.on('append', () => this.askToWriteInBackground());
     // Becoming a writer changes what the apps offer (and what they reconcile).
     this.offWritable = this.base.on('writable', () => {
       // Made a viewer: if it is made an editor again, it asks again.
@@ -1140,7 +1145,9 @@ export class Workspace {
   private askToWriteInBackground(): void {
     if (this.closed || this.askedToWrite || this.askingToWrite || this.base.writable) return;
     this.askingToWrite = true;
-    this.asDevice().then((signer) => askToWrite(this.base, signer, this.rootDid, this.blobLog?.key))
+    this.mayJoin()
+      .then(async (may) => (may || (await this.takeUpDeliveredGrant())) && (await this.asDevice()))
+      .then((signer) => (signer ? askToWrite(this.base, signer, this.rootDid, this.blobLog?.key) : false))
       .then((asked) => {
         if (asked) this.askedToWrite = true;
       })
@@ -1223,6 +1230,15 @@ export class Workspace {
     if (this.root) return { principal: this.root, membership: null };
     if (!this.manages) throw new Error('only an Admin or a Manager of this workspace can do that');
     return this.asDevice();
+  }
+
+  /** Whether this device's delegations cover joining as a writer. */
+  private async mayJoin(): Promise<boolean> {
+    try {
+      return chainFor(await readChains(this.membership()), JOIN) !== undefined;
+    } catch {
+      return false;
+    }
   }
 
   /** Read whether this device's delegations let it manage. */
@@ -1534,20 +1550,6 @@ export class Workspace {
     const keyDeliveryLog = opened.keyDeliveryLog;
     await revoked.follow(keyDeliveryLog, rootDid);
 
-    // Revoked and since let back in: the fresh grant is where join-by-link finds
-    // one, on the DHT, since a connection is what the old one can no longer make.
-    if (root === null && (await readChains(localProof)).some((chain) => chain.some((d) => revoked.isRevoked(d.cid)))) {
-      void renewGrant({ runtime, rootDid, selfDid, resource, secretKey: selfSecretKeyOf(opts.identitySeed), folder: opts.folder, revoked })
-        .then((ucan) => {
-          localProof = ucan;
-          runtime.refreshAuth?.();
-        })
-        .catch((error: unknown) => {
-          // eslint-disable-next-line no-console
-          console.warn(`[workspace] no new grant found after a revocation: ${error instanceof Error ? error.message : String(error)}`);
-        });
-    }
-
     // The topic the manifest names, which consumeBundle checked the root signed.
     const announced = announceInBackground(runtime, manifest.topicId);
 
@@ -1573,6 +1575,20 @@ export class Workspace {
     // Not awaited: joining the request topic waits for the DHT announce
     // (40 s on cellular, as above), and opening a workspace is local.
     ws.resumeAnsweringInvitesInBackground();
+    // Revoked and since let back in: the fresh grant is where join-by-link finds
+    // one, on the DHT, since a connection is what the old one can no longer make.
+    if (root === null && (await readChains(localProof)).some((chain) => chain.some((d) => revoked.isRevoked(d.cid)))) {
+      void renewGrant({ runtime, rootDid, selfDid, resource, secretKey: selfSecretKeyOf(opts.identitySeed), folder: opts.folder, revoked, signal: ws.closing.signal })
+        .then((ucan) => {
+          localProof = ucan;
+          runtime.refreshAuth?.();
+        })
+        .catch((error: unknown) => {
+          // eslint-disable-next-line no-console
+          if (!ws.closing.signal.aborted) console.warn(`[workspace] no new grant found after a revocation: ${error instanceof Error ? error.message : String(error)}`);
+        });
+    }
+
     return ws;
   }
 
@@ -2103,7 +2119,56 @@ export class Workspace {
     const { members, removed, via } = membership(await systemRecords(this.base));
     if (!members.has(memberDid) || removed.has(memberDid)) throw new Error('that device is not a member of this workspace');
     if (via.has(memberDid)) throw new Error('a linked device has the role of the device it was linked from');
+    // The role is also the command its delegations carry: an editor's cover
+    // joining as a writer, a viewer's only reading. A fresh grant says so,
+    // delivered as any grant is, ahead of the record; the member's device takes it up.
+    await this.regrant(memberDid, role === 'viewer' ? 'viewer' : 'editor');
     await setRole(this.base, signer, this.rootDid, memberDid, role);
+  }
+
+  /** Seal `did` a new grant for `role` and deliver it, without admitting it again. */
+  private async regrant(did: Did, role: MemberRole): Promise<void> {
+    const issuer = this.root ?? (await this.devicePrincipal());
+    const envelope = await createEnvelope(
+      { did, resource: this.resource, key: this.k0, role },
+      issuer,
+      ...(this.root ? [] : [this.membership()]),
+    );
+    const bundle: Bundle = await readBundleFolder(this.folder);
+    bundle.envelopes.push(envelope);
+    await writeBundleFolder(bundle, this.folder);
+    if (this.keyDeliveryLog.writable) await publishDelivery(this.keyDeliveryLog, envelope);
+    if (this.publishesGrants()) this.publishGrantsInBackground();
+  }
+
+  /** A grant delivered to this device since it opened, newer than the one it presents. */
+  private membershipOverride: Uint8Array | null = null;
+  private deliveryCursor = 0;
+
+  /**
+   * Take up the newest grant delivered to this device on the key delivery log
+   * (a role changed, or it was let back in): checked, kept in the folder, and
+   * presented from then on. True when one was taken up.
+   */
+  private async takeUpDeliveredGrant(): Promise<boolean> {
+    const { deliveries, cursor } = await scanDeliveries(this.keyDeliveryLog, {
+      selfDid: this.did,
+      selfSecretKey: this.identitySecretKey,
+      rootDid: this.rootDid,
+      fromCursor: this.deliveryCursor,
+    });
+    this.deliveryCursor = cursor;
+    const fresh = deliveries.filter((d) => d.resource === this.resource && !d.chains.some((c) => c.some((x) => this.revoked.isRevoked(x.cid)))).at(-1);
+    if (!fresh) return false;
+    const ucan = chainContainer(fresh.chains.flat());
+    if (b4a.equals(ucan, this.membership())) return false;
+    this.membershipOverride = ucan;
+    const bundle: Bundle = await readBundleFolder(this.folder);
+    bundle.envelopes.push({ recipient: this.did, resource: this.resource, ucan, wrappedKey: wrap(fresh.key, publicKeyFromDid(this.did)) });
+    await writeBundleFolder(bundle, this.folder);
+    await this.learnRole();
+    this.runtime.refreshAuth?.();
+    return true;
   }
 
   /**
@@ -2790,7 +2855,13 @@ export class Workspace {
     return this.revoked.isRevoked(cid);
   }
 
+  private offDelivery: (() => void) | null = null;
+  /** Aborted as the workspace closes: work started for it stops. */
+  readonly closing = new AbortController();
+
   async close(): Promise<void> {
+    this.closing.abort();
+    this.offDelivery?.();
     if (this.requestHolder?.on) {
       this.requestHolder.on = false;
       this.requestHolder.inbox?.clear();
@@ -2864,10 +2935,11 @@ async function renewGrant(args: {
   secretKey: Uint8Array;
   folder: string;
   revoked: RevokedMembers;
+  signal: AbortSignal;
 }): Promise<Uint8Array> {
   const deadline = Date.now() + RENEW_GRANT_MS;
   for (;;) {
-    const envelope = await findOwnGrant(args.runtime, args.rootDid, args.selfDid, args.resource, deadline, undefined);
+    const envelope = await findOwnGrant(args.runtime, args.rootDid, args.selfDid, args.resource, deadline, args.signal);
     const chains = await readChains(envelope.ucan);
     if (!chains.some((chain) => chain.some((d) => args.revoked.isRevoked(d.cid)))) {
       await consumeEnvelope(envelope, args.selfDid, args.secretKey, args.rootDid);
@@ -2878,7 +2950,7 @@ async function renewGrant(args: {
     }
     // The index still lists the revoked one: the admin has not published a new grant yet.
     if (Date.now() > deadline) throw new Error(NO_ACCESS);
-    await sleep(5_000, undefined);
+    await sleep(5_000, args.signal);
   }
 }
 

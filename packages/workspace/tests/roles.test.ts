@@ -4,15 +4,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import b4a from 'b4a';
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-import sodiumModule from 'sodium-universal';
-import { didFromSeed, keyPairFromSeed } from '@workspace.sh/p2p-runtime';
+import { didFromSeed } from '@workspace.sh/p2p-runtime';
+import { chainFor, invocationContainer, invoke, readChains } from '@workspace.sh/ucan-boundary';
 
-import { admitMember, askToWrite, baseDataLog, membership, roleOf, setRole, systemRecords, vouchForDevice, workspaceApply, type Role } from '../src/base.ts';
+import { ROOT_DID, asRoot, linked, member } from './signers.ts';
+
+import { admitMember, askToWrite, baseDataLog, membership, roleOf, setRole, systemRecords, vouchForDevice, workspaceApply, JOIN, type Role } from '../src/base.ts';
 import { fakeBases } from './fake-base.ts';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const sodium = sodiumModule as any;
 
 const K = new Uint8Array(32).fill(9);
 const BOB = new Uint8Array(32).fill(2);
@@ -22,16 +21,17 @@ const carol = didFromSeed(CAROL);
 
 async function admittedAs(role?: Role) {
   let key = '';
-  const admin = await fakeBases('admin').createBase({ encryptionKey: K, apply: workspaceApply(() => key) });
+  const admin = await fakeBases('admin').createBase({ encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
   key = admin.key;
-  const device = await fakeBases('device').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key) });
-  await admitMember(admin, bob, role);
+  const device = await fakeBases('device').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
+  await admitMember(admin, await asRoot(), ROOT_DID, bob, role);
   await device.update();
   return { admin, device, key };
 }
 
-const ask = (base: Parameters<typeof askToWrite>[0], seed: Uint8Array) =>
-  askToWrite(base, didFromSeed(seed), keyPairFromSeed(seed).secretKey, undefined);
+const carolSigner = async () => linked(CAROL, await member(BOB));
+const ask = async (base: Parameters<typeof askToWrite>[0], seed: Uint8Array) =>
+  askToWrite(base, seed === CAROL ? await carolSigner() : await member(seed), ROOT_DID, undefined);
 
 test('a member admitted with no role is an editor, as before roles', async () => {
   const { admin, device } = await admittedAs();
@@ -46,12 +46,13 @@ test('a viewer does not ask to write, and a join it makes anyway is not applied'
   assert.equal(await ask(device, BOB), false, 'its own device knows not to ask');
 
   // A device that asks regardless, as a modified app would.
-  const rogue = await fakeBases('rogue').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key) });
+  const rogue = await fakeBases('rogue').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
   await rogue.update();
-  // Signed by Bob's own key, exactly as a real join is: only the role refuses it.
-  const sig = b4a.alloc(64);
-  sodium.crypto_sign_detached(sig, b4a.from(`workspace-writer\n${key}\n${rogue.localWriterKey}\n`), b4a.from(keyPairFromSeed(BOB).secretKey));
-  const join = { t: 'join', did: bob, sig: b4a.toString(sig, 'hex') };
+  // Invoked by Bob's own key with delegations that cover joining, exactly as a real join is: only the role in the log refuses it.
+  const editor = await member(BOB, 'editor');
+  const proofs = chainFor(await readChains(editor.membership!), JOIN)!;
+  const inv = await invoke({ issuer: editor.principal, subject: ROOT_DID, cmd: JOIN, args: { base: key, writerKey: rogue.localWriterKey }, proofs, expiration: null });
+  const join = { t: 'join', ucan: b4a.toString(invocationContainer(inv), 'base64') };
   await rogue.append(new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify(join))]), { optimistic: true });
   await admin.update();
   assert.equal(rogue.writable, false);
@@ -60,7 +61,7 @@ test('a viewer does not ask to write, and a join it makes anyway is not applied'
 
 test('a viewer made an editor asks to write and writes', async () => {
   const { admin, device } = await admittedAs('viewer');
-  await setRole(admin, bob, 'editor');
+  await setRole(admin, await asRoot(), ROOT_DID, bob, 'editor');
   await device.update();
   assert.equal(await ask(device, BOB), true);
   assert.equal(device.writable, true);
@@ -74,7 +75,7 @@ test('an editor made a viewer stops writing, stays a member, and can be made an 
   await ask(device, BOB);
   assert.equal(device.writable, true);
 
-  await setRole(admin, bob, 'viewer');
+  await setRole(admin, await asRoot(), ROOT_DID, bob, 'viewer');
   await device.update();
   assert.equal(device.writable, false);
   let state = membership(await systemRecords(admin));
@@ -82,7 +83,7 @@ test('an editor made a viewer stops writing, stays a member, and can be made an 
   assert.equal(state.writers.has(bob), false);
   assert.equal(state.writers.size, 0);
 
-  await setRole(admin, bob, 'editor');
+  await setRole(admin, await asRoot(), ROOT_DID, bob, 'editor');
   await device.update();
   assert.equal(await ask(device, BOB), true, 'asks again');
   assert.equal(device.writable, true);
@@ -93,13 +94,13 @@ test('an editor made a viewer stops writing, stays a member, and can be made an 
 test('a device a member vouched for has that member’s role, and follows it', async () => {
   const { admin, device, key } = await admittedAs();
   await ask(device, BOB);
-  const second = await fakeBases('second').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key) });
-  await vouchForDevice(device, carol);
+  const second = await fakeBases('second').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
+  await vouchForDevice(device, carol, (await carolSigner()).membership!);
   await second.update();
   await ask(second, CAROL);
   assert.equal(second.writable, true);
 
-  await setRole(admin, bob, 'viewer');
+  await setRole(admin, await asRoot(), ROOT_DID, bob, 'viewer');
   await second.update();
   const state = membership(await systemRecords(admin));
   assert.equal(roleOf(state, carol), 'viewer');
@@ -111,15 +112,15 @@ test('only the admin sets a role, and only for a member it admitted itself', asy
   const { admin, device, key } = await admittedAs();
   await ask(device, BOB);
   // A writer that is not the admin cannot make anyone a viewer, itself included.
-  await setRole(device, bob, 'viewer');
+  await assert.rejects(setRole(device, await member(BOB), ROOT_DID, bob, 'viewer'));
   await admin.update();
   assert.equal(roleOf(membership(await systemRecords(admin)), bob), 'editor');
 
   // A vouched device has no role of its own to set.
-  const second = await fakeBases('second').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key) });
-  await vouchForDevice(device, carol);
+  const second = await fakeBases('second').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
+  await vouchForDevice(device, carol, (await carolSigner()).membership!);
   await second.update();
-  await setRole(admin, carol, 'viewer');
+  await setRole(admin, await asRoot(), ROOT_DID, carol, 'viewer');
   await admin.update();
   assert.equal(roleOf(membership(await systemRecords(admin)), carol), 'editor');
 });

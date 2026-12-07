@@ -29,6 +29,7 @@ import {
 } from '@workspace.sh/p2p-runtime';
 import {
   chainContainer,
+  chainFor,
   checkChain,
   delegate,
   principalFromSeed,
@@ -235,20 +236,34 @@ export async function delegateEnvelope(
  */
 export async function createEnvelope(
   input: RecipientInput,
-  root: Principal,
+  issuer: Principal,
+  /**
+   * The issuer's own delegations from the root (a container), when the issuer
+   * is an Admin or Manager rather than the root: each command is delegated on
+   * from the issuer's chain that covers it.
+   */
+  issuerMembership?: Uint8Array,
 ): Promise<Envelope> {
   const expiration = input.expiration ?? defaultExpiration();
-  const memberships = await Promise.all(
-    ROLE_COMMANDS[input.role ?? 'editor'].map((cmd) => delegate({ issuer: root, audience: input.did, subject: root.did(), cmd, expiration })),
-  );
-  const ucanBytes = chainContainer(memberships);
-  const recipientPublicKey = publicKeyFromDid(input.did);
-  const wrappedKey = wrap(input.key, recipientPublicKey);
+  const commands = ROLE_COMMANDS[input.role ?? 'editor'];
+  const delegations: Delegated[] = [];
+  if (issuerMembership === undefined) {
+    for (const cmd of commands) delegations.push(await delegate({ issuer, audience: input.did, subject: issuer.did(), cmd, expiration }));
+  } else {
+    const chains = await readChains(issuerMembership);
+    for (const cmd of commands) {
+      const chain = chainFor(chains, cmd);
+      if (!chain) throw new Error(`${issuer.did()} cannot give ${cmd}: its own delegations do not cover it`);
+      const leaf = chain.at(-1)!;
+      const until = leaf.expiration === null ? expiration : Math.min(expiration, leaf.expiration);
+      delegations.push(...chain, await delegate({ issuer, audience: input.did, subject: chain[0]!.subject, cmd, expiration: until }));
+    }
+  }
   return {
     recipient: input.did,
     resource: input.resource,
-    ucan: ucanBytes,
-    wrappedKey,
+    ucan: chainContainer(delegations),
+    wrappedKey: wrap(input.key, publicKeyFromDid(input.did)),
   };
 }
 
@@ -458,7 +473,12 @@ export async function consumeBundle(
   verifyManifest(bundle.manifest, bundle.attestation, opts.alsoFormat);
 
   // Step 2: find envelope.
-  const myEnvelope = [...bundle.envelopes].reverse().find((e) => e.recipient === selfDid);
+  const myEnvelope = (() => {
+    // The newest grant for the workspace itself (one let back in after a revocation holds a fresh one), else the first addressed here.
+    const own = bundle.envelopes.filter((e) => e.recipient === selfDid);
+    const whole = `workspace://v1/${bundle.manifest.workspaceId}`;
+    return own.filter((e) => e.resource === whole).at(-1) ?? own[0];
+  })();
   if (!myEnvelope) {
     return {
       workspaceId: bundle.manifest.workspaceId,
