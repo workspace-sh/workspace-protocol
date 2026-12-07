@@ -60,7 +60,18 @@ import {
   type PeerRoute,
   type ConnectionAuth,
 } from '@workspace.sh/p2p-runtime';
-import { principalFromSeed, readChain, replayStore, type Principal, type CapabilityDescriptor } from '@workspace.sh/ucan-boundary';
+import {
+  chainContainer,
+  checkInvocation,
+  delegate,
+  invocationContainer,
+  invoke,
+  principalFromSeed,
+  readChain,
+  replayStore,
+  type CapabilityDescriptor,
+  type Principal,
+} from '@workspace.sh/ucan-boundary';
 import {
   createBundle,
   consumeBundle,
@@ -90,8 +101,9 @@ import {
   createRevocations,
   publishRevocation,
   encodeInvite,
-  inviteIdFor,
-  INVITE_SECRET_BYTES,
+  INVITE_COMMAND,
+  INVITE_SEED_BYTES,
+  type InviteToken,
   type Bundle,
   type Envelope,
   type SerialisedEnvelope,
@@ -101,7 +113,7 @@ import {
   type Welcome,
 } from '@workspace.sh/portable-bootstrap';
 import { RevokedMembers } from './revoked.ts';
-import { InviteStore, type ClaimVerdict, type InviteRecord } from './invites.ts';
+import { DEFAULT_INVITE_USES, INVITE_LIFETIME_MS, InviteStore, type ClaimVerdict, type InviteRecord } from './invites.ts';
 import { MemberStore, type Admission, type MemberRecord } from './members.ts';
 import {
   Ask,
@@ -265,7 +277,7 @@ export interface WorkspaceAskOptions {
    * decided already. Everything after admission is identical, which is why
    * this is an option here rather than a method of its own.
    */
-  invite?: Uint8Array;
+  invite?: InviteToken;
   /**
    * The folder already holds this workspace: a copy this device can no longer
    * get into, such as one whose access was revoked. Ask into it, keeping its
@@ -490,6 +502,31 @@ export interface WorkspaceStatus {
    * was, and anything shown should say so rather than "looking for peers".
    */
   accessRevokedAt?: number;
+}
+
+/** How long an invite's claim stays good, in seconds: long enough to cross a relay, short enough not to keep. */
+const CLAIM_TTL_S = 120;
+
+/**
+ * An invite's claim, as the joining device makes it: a `/workspace/members/invite`
+ * invocation signed with the invite's key, naming this device and the role the
+ * invite gives, with the link's chain as its proofs. Made fresh for each admin
+ * asked, so none sees it twice.
+ */
+async function claimInvitation(invite: InviteToken, selfDid: Did, rootDid: Did): Promise<Uint8Array> {
+  const key = await principalFromSeed(invite.seed);
+  const chain = await readChain(invite.chain);
+  const leaf = chain.at(-1)!;
+  const role = leaf.meta?.role === 'viewer' ? 'viewer' : 'editor';
+  const invocation = await invoke({
+    issuer: key,
+    subject: rootDid,
+    cmd: INVITE_COMMAND,
+    args: { did: selfDid, role },
+    proofs: chain,
+    ttl: CLAIM_TTL_S,
+  });
+  return invocationContainer(invocation);
 }
 
 /**
@@ -903,6 +940,8 @@ export class Workspace {
   private readonly revoked: RevokedMembers;
   /** The invites this device has minted; the same object the gate's door reads. */
   private readonly invites: InviteStore;
+  /** Invite claims already answered, kept until they expire: a copied one is refused. */
+  private readonly claimsSeen = replayStore();
   /** How each member this device admitted got in; the same object `sealAndPersist` writes. */
   private readonly members: MemberStore;
   /** Whether this device is currently announcing itself on the request topic. */
@@ -967,10 +1006,7 @@ export class Workspace {
             sodium.randombytes_buf(nonce);
             return nonce;
           },
-          claimInvite: (secret) => {
-            const inviteId = inviteIdFor(secret);
-            return { verdict: this.invites.claim(inviteId), inviteId };
-          },
+          claimInvite: (invitation, claimer) => this.answerClaim(invitation, claimer),
         grantFor: async (recipientDid, admission) => {
             const envelope = await this.sealAndPersist(recipientDid, admission);
             return { ucan: envelope.ucan, wrappedKey: envelope.wrappedKey };
@@ -1744,10 +1780,11 @@ export class Workspace {
                 // An invite answers itself, so there is no code and no wait
                 // for a person: a grant, or a refusal that says which no it
                 // is.
+                const invite = opts.invite;
                 new Claim({
                   channel,
                   name: opts.name,
-                  secret: opts.invite,
+                  invitation: () => claimInvitation(invite, selfDid, rootDid),
                   callbacks: {
                     onGrant: (grant) => {
                       if (grantEnvelope !== null) return;
@@ -2053,19 +2090,72 @@ export class Workspace {
     record: InviteRecord;
   }> {
     if (this.root === null) throw new Error('only a device holding the root key can invite');
-    const secret = b4a.alloc(INVITE_SECRET_BYTES);
-    sodium.randombytes_buf(secret);
+    // A key made for this invite alone: the link holds its seed, and the
+    // delegation to it is the invite.
+    const seed = b4a.alloc(INVITE_SEED_BYTES);
+    sodium.randombytes_buf(seed);
+    const key = await principalFromSeed(seed);
     const now = Date.now();
+    const expiresAt = now + (opts.expiresInMs ?? INVITE_LIFETIME_MS);
+    const role: Role = opts.role ?? 'editor';
+    const uses = opts.uses ?? DEFAULT_INVITE_USES;
+    const delegation = await delegate({
+      issuer: this.root,
+      audience: key.did(),
+      subject: this.rootDid,
+      cmd: INVITE_COMMAND,
+      // Whoever claims it is given this role and no other.
+      policy: [['==', '.role', role]],
+      expiration: Math.floor(expiresAt / 1000),
+      meta: { role, uses },
+    });
+    const chain = chainContainer([delegation]);
     const record = this.invites.create({
-      id: inviteIdFor(secret),
+      id: delegation.cid,
       now,
-      ...(opts.expiresInMs === undefined ? {} : { expiresAt: now + opts.expiresInMs }),
-      ...(opts.uses === undefined ? {} : { uses: opts.uses }),
+      expiresAt,
+      uses,
       ...(opts.label === undefined ? {} : { label: opts.label }),
-      ...(opts.role === undefined ? {} : { role: opts.role }),
+      role,
+      chain: b4a.toString(chain, 'base64'),
     });
     await this.syncRequestTopic();
-    return { link: `workspace://v1/${this.id}#invite=${encodeInvite(secret)}`, record };
+    return { link: `workspace://v1/${this.id}#invite=${encodeInvite({ seed, chain })}`, record };
+  }
+
+  /**
+   * Answer an invite's claim, on any admin: the invocation is checked as every
+   * invocation is (its chain to the root, its policy against its arguments,
+   * revocation, replay), it must name the device that sent it, and then a use
+   * is spent from this admin's count for the invite.
+   */
+  private async answerClaim(invitation: Uint8Array, claimer: Did): Promise<{ verdict: ClaimVerdict; inviteId: string }> {
+    const checked = await checkInvocation(invitation, {
+      audience: this.rootDid,
+      subject: this.rootDid,
+      cmd: INVITE_COMMAND,
+      replayStore: this.claimsSeen,
+      isRevoked: (cid) => this.revoked.isRevoked(cid),
+      maxTtl: CLAIM_TTL_S * 2,
+    });
+    if (!checked.ok) {
+      const why = checked.error;
+      return { verdict: /revoked/i.test(why) ? 'revoked' : /expir/i.test(why) ? 'expired' : 'unknown', inviteId: '' };
+    }
+    const { invocation } = checked;
+    const leaf = invocation.proofs.at(-1);
+    const args = invocation.args as { did?: unknown; role?: unknown };
+    // A claim made for another device, replayed by this one, is not this one's.
+    if (leaf === undefined || args.did !== claimer) return { verdict: 'unknown', inviteId: '' };
+    const role = args.role === 'viewer' ? 'viewer' : 'editor';
+    const uses = typeof leaf.meta?.uses === 'number' ? leaf.meta.uses : DEFAULT_INVITE_USES;
+    this.invites.adopt({
+      id: leaf.cid,
+      expiresAt: (leaf.expiration ?? Math.floor(Date.now() / 1000) + INVITE_LIFETIME_MS / 1000) * 1000,
+      uses,
+      role,
+    });
+    return { verdict: this.invites.claim(leaf.cid), inviteId: leaf.cid };
   }
 
   /** The invites still worth showing, newest first. Never their secrets. */
@@ -2081,7 +2171,18 @@ export class Workspace {
    */
   async revokeInvite(id: string): Promise<boolean> {
     if (this.root === null) throw new Error('only a device holding the root key can revoke an invite');
+    const chain = this.invites.get(id)?.chain;
     const revoked = this.invites.revoke(id);
+    // And as UCAN takes a delegation back, so every admin refuses it, not
+    // only this one: a `/ucan/revoke` of the invite's delegation, carried in
+    // the key delivery log as every revocation is.
+    if (revoked && chain !== undefined) {
+      const revocations = await createRevocations({ revoker: this.root, memberships: [b4a.from(chain, 'base64')], rootDid: this.rootDid });
+      for (const revocation of revocations) {
+        await publishRevocation(this.keyDeliveryLog, revocation);
+        this.revoked.add(revocation);
+      }
+    }
     // Revoking the last live invite is a reason to stop being on the request
     // topic, exactly as switching requests off is.
     if (revoked) await this.syncRequestTopic();

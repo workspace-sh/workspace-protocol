@@ -24,7 +24,6 @@ import {
   requestTopicForRoot,
   type ClaimMessage,
 } from '../src/requests.ts';
-import { INVITE_SECRET_BYTES } from '../src/invites.ts';
 
 const ROOT = didFromSeed(new Uint8Array(32).fill(1));
 const JOINER = didFromSeed(new Uint8Array(32).fill(2));
@@ -180,20 +179,20 @@ test('the request topic is its own, derived from the root key', () => {
 // Claiming an invite
 // ---------------------------------------------------------------------------
 
-test('a claim carries the secret and a name, and round-trips', () => {
-  const secret = randomBytes(INVITE_SECRET_BYTES);
-  const decoded = decodeRequestMessage(encodeRequestMessage({ kind: 'claim', name: 'a phone', secret }));
+test('a claim carries the invitation and a name, and round-trips', () => {
+  const invitation = randomBytes(700);
+  const decoded = decodeRequestMessage(encodeRequestMessage({ kind: 'claim', name: 'a phone', invitation }));
   assert.equal(decoded.kind, 'claim');
   assert.equal((decoded as ClaimMessage).name, 'a phone');
-  assert.deepEqual([...(decoded as ClaimMessage).secret], [...secret]);
+  assert.deepEqual([...(decoded as ClaimMessage).invitation], [...invitation]);
 });
 
 test('a claim that is the wrong shape is refused rather than half-read', () => {
-  const secret = randomBytes(INVITE_SECRET_BYTES);
-  assert.throws(() => encodeRequestMessage({ kind: 'claim', name: 'x'.repeat(MAX_REQUEST_NAME + 1), secret }), /at most/);
-  assert.throws(() => encodeRequestMessage({ kind: 'claim', name: 'a phone', secret: randomBytes(31) }), /32 bytes/);
+  const invitation = randomBytes(700);
+  assert.throws(() => encodeRequestMessage({ kind: 'claim', name: 'x'.repeat(MAX_REQUEST_NAME + 1), invitation }), /at most/);
+  assert.throws(() => encodeRequestMessage({ kind: 'claim', name: 'a phone', invitation: new Uint8Array(0) }), /one invitation/);
 
-  const bytes = encodeRequestMessage({ kind: 'claim', name: 'a phone', secret });
+  const bytes = encodeRequestMessage({ kind: 'claim', name: 'a phone', invitation });
   assert.throws(() => decodeRequestMessage(bytes.slice(0, 10)), /truncated/);
   const extra = new Uint8Array(bytes.length + 1);
   extra.set(bytes);
@@ -201,20 +200,20 @@ test('a claim that is the wrong shape is refused rather than half-read', () => {
 });
 
 test('an empty name is carried as given — a claim is answered, not judged', () => {
-  const secret = randomBytes(INVITE_SECRET_BYTES);
-  const decoded = decodeRequestMessage(encodeRequestMessage({ kind: 'claim', name: '', secret }));
+  const invitation = randomBytes(700);
+  const decoded = decodeRequestMessage(encodeRequestMessage({ kind: 'claim', name: '', invitation }));
   assert.equal((decoded as ClaimMessage).name, '');
 });
 
 test('the kind tags on the wire never move', () => {
   // The index in KINDS is the tag a peer reads. Appending is safe; reordering
   // renames every message an older build sends, silently, in the field.
-  const secret = randomBytes(INVITE_SECRET_BYTES);
+  const invitation = randomBytes(700);
   const nonce32 = randomBytes(32);
   const tagOf = (m: Parameters<typeof encodeRequestMessage>[0]) => encodeRequestMessage(m)[1];
   assert.equal(tagOf({ kind: 'ask', name: 'a', commitment: commitmentFor(nonce32) }), 0);
   assert.equal(tagOf({ kind: 'nonce', nonce: nonce32 }), 1);
   assert.equal(tagOf({ kind: 'reveal', nonce: nonce32 }), 2);
   assert.equal(tagOf({ kind: 'grant', ucan: new Uint8Array([1]), wrappedKey: new Uint8Array([2]) }), 3);
-  assert.equal(tagOf({ kind: 'claim', name: 'a', secret }), 4);
+  assert.equal(tagOf({ kind: 'claim', name: 'a', invitation }), 4);
 });
