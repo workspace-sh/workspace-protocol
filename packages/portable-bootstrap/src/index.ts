@@ -213,7 +213,8 @@ export async function delegateEnvelope(
       throw new Error(`cannot delegate a grant issued to ${leaf.audience} as ${holder.did()}`);
     }
     const expiration = leaf.expiration === null ? wanted : Math.min(wanted, leaf.expiration);
-    passed.push(...chain, await delegate({ issuer: holder, audience: input.did, subject: chain[0]!.subject, cmd: leaf.cmd, expiration }));
+    // A powerline (no subject): a person's other device holds what the person holds, in each workspace its chain reaches.
+    passed.push(...chain, await delegate({ issuer: holder, audience: input.did, subject: null, cmd: leaf.cmd, expiration }));
   }
   return {
     recipient: input.did,

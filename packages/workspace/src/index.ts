@@ -34,7 +34,7 @@ const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
-import { admitMember, askToWrite, roleOf, setRole, type Role, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
+import { admitMember, askToWrite, roleOf, setRole, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -67,6 +67,7 @@ import {
   invocationContainer,
   invoke,
   principalFromSeed,
+  chainFor,
   readChain,
   readChains,
   replayStore,
@@ -649,12 +650,12 @@ async function migrateFromFormat2(opts: WorkspaceOpenOptions, bundle: Bundle): P
     const readable = old.contiguousLength ?? old.length;
     if (!runtime.createBase) throw new Error('this runtime has no multi-writer bases');
     let baseKey = '';
-    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey) });
+    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey, consumed.rootDid) });
     baseKey = base.key;
     const data = baseDataLog(base);
     for (let i = 0; i < readable; i++) await data.append(await old.get(i));
     for (const envelope of bundle.envelopes) {
-      if (envelope.recipient !== selfDid) await admitMember(base, envelope.recipient);
+      if (envelope.recipient !== selfDid) await admitMember(base, { principal: root, membership: null }, consumed.rootDid, envelope.recipient);
     }
     await base.update();
     // The new log goes into the folder before the manifest names it, so a
@@ -802,7 +803,7 @@ async function openWorkspaceLogs(
 }> {
   const logs = manifest.logs!;
   if (!runtime.openBase) throw new Error('this runtime has no multi-writer bases');
-  const base = await runtime.openBase(logs.data, { encryptionKey: k0, apply: workspaceApply(() => logs.data) });
+  const base = await runtime.openBase(logs.data, { encryptionKey: k0, apply: workspaceApply(() => logs.data, manifest.rootDid) });
   // Apply what this device already holds (from its store, or hydrated from the
   // folder) before anything reads the view.
   await base.update();
@@ -1139,7 +1140,7 @@ export class Workspace {
   private askToWriteInBackground(): void {
     if (this.closed || this.askedToWrite || this.askingToWrite || this.base.writable) return;
     this.askingToWrite = true;
-    askToWrite(this.base, this.did, this.identitySecretKey, this.blobLog?.key)
+    this.asDevice().then((signer) => askToWrite(this.base, signer, this.rootDid, this.blobLog?.key))
       .then((asked) => {
         if (asked) this.askedToWrite = true;
       })
@@ -1196,9 +1197,42 @@ export class Workspace {
     };
   }
 
-  /** True if this handle can invite members (i.e. holds the root key). */
+  /**
+   * True if this device manages the workspace: it holds the root key, or an
+   * Admin's or Manager's delegation (`/workspace`, `/workspace/manage`).
+   */
   get isAdmin(): boolean {
-    return this.root !== null;
+    return this.root !== null || this.manages;
+  }
+
+  /** Whether this device's delegations let it manage members and settings: read once its membership is known. */
+  private manages = false;
+  private devicePrincipalHeld: Promise<Principal> | null = null;
+
+  private devicePrincipal(): Promise<Principal> {
+    return (this.devicePrincipalHeld ??= principalFromSeed(this.identitySecretKey.subarray(0, 32)));
+  }
+
+  /** This device signing as itself, with its delegations from the root: a writer's join, whose device it is. */
+  private async asDevice(): Promise<Signer> {
+    return { principal: await this.devicePrincipal(), membership: this.membership() };
+  }
+
+  /** Whoever signs what a manager records: the root key on its own authority, else this device's delegations. */
+  private async asManager(): Promise<Signer> {
+    if (this.root) return { principal: this.root, membership: null };
+    if (!this.manages) throw new Error('only an Admin or a Manager of this workspace can do that');
+    return this.asDevice();
+  }
+
+  /** Read whether this device's delegations let it manage. */
+  private async learnRole(): Promise<void> {
+    try {
+      const chains = await readChains(this.membership());
+      this.manages = chainFor(chains, MEMBERS_ADD) !== undefined;
+    } catch {
+      this.manages = false;
+    }
   }
 
   /**
@@ -1318,7 +1352,7 @@ export class Workspace {
     // is the base's key (multi-writer plan § 6, finding 2).
     if (!runtime.createBase) throw new Error('this runtime has no multi-writer bases');
     let baseKey = '';
-    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey) });
+    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey, rootDid) });
     baseKey = base.key;
     const keyDeliveryLog = await runtime.createLog();
     const rawBlobLog = await runtime.createLog();
@@ -2054,22 +2088,22 @@ export class Workspace {
    * never the public ones they list themselves. Admin only.
    */
   async setRelaysAllowed(allow: boolean, only?: RelayDescription[]): Promise<void> {
-    if (this.root === null) throw new Error('only a device holding the root key can change whether this workspace uses relays');
+    const signer = await this.asManager();
     if (!this.base.writable) throw new Error(NOT_YET_A_WRITER);
     if (only !== undefined && (only.length === 0 || only.length > MAX_WORKSPACE_RELAYS)) {
       throw new Error(`a workspace names between 1 and ${MAX_WORKSPACE_RELAYS} relays`);
     }
-    await setRelaysAllowed(this.base, allow, only);
+    await setRelaysAllowed(this.base, signer, this.rootDid, allow, only);
   }
 
   async setMemberRole(memberDid: Did, role: Role): Promise<void> {
-    if (this.root === null) throw new Error('only a device holding the root key can change a member\'s role');
+    const signer = await this.asManager();
     if (memberDid === this.did) throw new Error('a device cannot change its own role');
     if (!this.base.writable) throw new Error(NOT_YET_A_WRITER);
     const { members, removed, via } = membership(await systemRecords(this.base));
     if (!members.has(memberDid) || removed.has(memberDid)) throw new Error('that device is not a member of this workspace');
     if (via.has(memberDid)) throw new Error('a linked device has the role of the device it was linked from');
-    await setRole(this.base, memberDid, role);
+    await setRole(this.base, signer, this.rootDid, memberDid, role);
   }
 
   /**
@@ -2106,7 +2140,7 @@ export class Workspace {
       this.revoked.add(revocation);
     }
     // And its writes: every writer key it has stops counting.
-    if (this.base.writable) await removeMember(this.base, memberDid);
+    if (this.base.writable) await removeMember(this.base, await this.asManager(), this.rootDid, memberDid);
   }
 
   /**
@@ -2306,7 +2340,7 @@ export class Workspace {
     }
     // Write access: the admin's record in the base, which the member's own
     // signed join is checked against (multi-writer plan § 6).
-    if (this.base.writable) await admitMember(this.base, recipientDid, admitAs);
+    if (this.base.writable) await admitMember(this.base, await this.asManager(), this.rootDid, recipientDid, admitAs);
     // Link carrier: the grant records a device finds from the link alone.
     // Network-bound, so the invite does not wait for it.
     if (this.publishesGrants()) this.publishGrantsInBackground();
@@ -2536,7 +2570,7 @@ export class Workspace {
    */
   async setPerson(person: Did, cert: string, name: string): Promise<void> {
     if (!this.base.writable) return;
-    await bindPerson(this.base, this.did, this.identitySecretKey, person, cert, name);
+    await bindPerson(this.base, await this.asDevice(), this.rootDid, person, cert, name);
   }
 
   /**
@@ -2548,7 +2582,7 @@ export class Workspace {
     if (!this.base.writable) return;
     const bound = people(await systemRecords(this.base)).devices.get(this.base.localWriterKey);
     if (bound === undefined) return;
-    await unbindPerson(this.base, this.did, this.identitySecretKey);
+    await unbindPerson(this.base, await this.asDevice(), this.rootDid);
   }
 
   /** Whose device each writer is, what each person goes by, and who each was when. */
@@ -2586,7 +2620,7 @@ export class Workspace {
       mine.ucan,
     );
     if (removed.has(did)) throw new Error('that device was removed from this workspace');
-    if (!members.has(did)) await vouchForDevice(this.base, did);
+    if (!members.has(did)) await vouchForDevice(this.base, did, envelope.ucan);
     return serialiseEnvelope(envelope);
   }
 
