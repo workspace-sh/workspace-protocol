@@ -306,21 +306,28 @@ from encryption-layer access.
   (on the connection's shared Protomux, alongside replication) and calls
   the `verify` hook before replicating. Reject or timeout drops the
   connection.
-- `verifyMembership` (`@workspace.sh/portable-bootstrap`) is the decision.
-  It admits a peer only when all of these hold:
-  - the presented UCAN's audience is the connection's authenticated key;
-  - every link in the chain carries a valid signature from the key its
-    issuer DID encodes, is delegated by the link above it, carries the
-    claimed capability, and is inside its expiry and not-before window;
-  - the chain ends at the workspace's root DID;
-  - the granted capability is a `workspace/` capability on this
-    workspace's own resource URI.
+- What a peer presents is a UCAN invocation of `/workspace/files/read/connect`
+  ([Invocation 1.0](https://github.com/ucan-wg/invocation)), signed by its own
+  key, naming the peer it connects to as executor, expiring within a minute,
+  with its membership delegations as proofs, in a
+  [UCAN container](https://github.com/ucan-wg/container)
+  (`presentMembership`). Each side makes a fresh one per connection
+  (`ConnectionAuth.present`).
+- `verifyMembership` (`@workspace.sh/portable-bootstrap`) is the decision,
+  on `iso-ucan`'s `Invocation.from` through `checkInvocation`. It admits a
+  peer only when all of these hold:
+  - every token is signed by the key its issuer DID encodes, each delegation
+    is issued by the audience of the one above it, the chain starts at the
+    workspace's root, and every command on it covers connecting;
+  - the invocation names this peer as executor, has not expired and lives no
+    longer than a minute, and has not been seen before (a replay store);
+  - no delegation on the chain is revoked (`isRevoked`, by CID, from the
+    revocations read off the key delivery log, below);
+  - its issuer is the key the Noise handshake authenticated.
 
-  It also takes an `isRevoked` check, which a workspace answers from the
-  revocation blocks it has read off the key delivery log (below). A
-  sniffed UCAN replayed on another peer's connection fails the audience
-  bind; a delegation that names the root as issuer but was signed by
-  another key fails the signature check.
+  An invocation copied off another connection names another issuer and
+  another executor; one replayed on the same connection is in the replay
+  store.
 
 The remaining piece is **topic rotation** (point 2) — rotating the
 discovery topic alongside `K0_org` on departure so a revoked peer can't
@@ -328,33 +335,27 @@ even rediscover the swarm. Tracked with the broader rotation work.
 
 ### Revocation notice block on the key delivery log
 
-When a peer is revoked, the root appends a signed **revocation block**
-to the key delivery log:
+When a peer is revoked, the root revokes every membership it gave that
+peer: a [UCAN Revocation](https://github.com/ucan-wg/revocation)
+(1.0.0-rc.1) of each delegation, by CID, appended to the key delivery log:
 
 ```json
 {
-  "kind": "workspace/revocation@1",
-  "subject": "did:key:zMarco…",
-  "at": 1717200000,
-  "signature": "<hex-ed25519-signature>"
+  "kind": "workspace/revocation@2",
+  "revocation": "<base64 UCAN container: the /ucan/revoke invocation, its path witness, and the chain above it>"
 }
 ```
 
-The kind is versioned to match the `workspace/key-delivery@1` records
-beside it, so one log carries both and a scanner takes only what it
-recognises. A peer on an older build meets a revocation block, does not
-know the kind, and skips it — it goes on admitting the device until the
-delegation expires, rather than failing.
-
-**What is signed** is `"workspace revocation\0" ‖ root key ‖ subject
-key ‖ at`. The root key is in it so a revocation cannot be lifted out of
-one workspace and replayed into another holding the same device; `at`
-is in it so the date cannot be edited afterwards.
-
-**The root signs, and there is no `issuer` field.** v1 has one authority
-— the root — so naming an issuer would imply a delegated revoke
-capability that does not exist. The field returns when sub-delegation
-does, along with the question of whose chains an admin may cut.
+- **Who may revoke.** Any issuer in the revoked delegation's chain: the root
+  for a membership it gave, a member for a device it linked. The path witness
+  runs from a delegation the revoker issued down to the revoked one, and the
+  invocation's `meta.at` says when, signed.
+- **What it cuts.** Every chain through the revoked delegation: a member's
+  linked devices fall with it. A revocation is never withdrawn; letting
+  someone back in is a new delegation, which the device finds where
+  join-by-link finds one.
+- **Which workspace.** The chain's root, carried in the container, must be
+  this workspace's: a revocation cannot be lifted into another.
 
 #### This is enforced, not advisory
 

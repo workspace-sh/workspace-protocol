@@ -5,8 +5,8 @@ without a server. Sharing is meant to work the way people know from Dropbox and
 Google Drive: share a workspace, a folder or a file with a person, at a role,
 and change or take it back at any time.
 
-**Status (18 Nov 2026):** specified here, not built, except the whole-workspace
-roles noted under [What is built](#what-is-built). This document supersedes the
+**Status (7 Dec 2026):** specified here; the whole-workspace roles and live
+shares are built, as [What is built](#what-is-built) says. This document supersedes the
 role names in [`workspace-format.md`](../format/workspace-format.md) § Permission
 semantics (`read` / `edit` / `admin`) and settles open question 3 of
 [`join-by-link.md`](./join-by-link.md) (a folder key hierarchy).
@@ -333,15 +333,20 @@ that nothing waits on another document or device:
 
 ## What is built
 
-As of 18 Nov 2026, in the workspace repository (`packages/workspace`):
+As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
+`packages/portable-bootstrap`:
 
-- One role on the whole workspace: the admin (today's Owner), `editor`
-  (Collaborator) and `viewer` (Viewer), as Autobase records checked in
-  `apply`.
-- One content key (`K0`) and one grant (`/workspace/read` on
-  `workspace://v1/<id>`) per member.
-- Taking access back refuses the person's device from its next connection and
-  their writes from then on.
+- The roles on the whole workspace as UCAN delegations: Admin, Manager,
+  Collaborator (`editor`) and Viewer, each the commands in [Grants](#grants).
+  An Admin's or Manager's delegation admits, removes, changes roles and sets
+  relays as the root does, by invocations checked in `apply`; a role change
+  re-grants the member.
+- Live shares of a file or folder to a guest, as a chain workspace → member →
+  guest, recorded in the log.
+- One content key (`K0`) for the whole workspace.
+- Taking access back revokes the person's delegations (`/ucan/revoke`):
+  their devices are refused from their next connection, and their writes
+  from then on.
 
 ## Order of work
 

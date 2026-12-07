@@ -1,6 +1,35 @@
 # ADR 0001 — UCAN library: ucanto, not iso-ucan
 
-**Status:** Superseded (14 Sep 2026) by UCAN 1.0 through iso-ucan — see below · **Date:** 2026-06 · **Tracks:** [#19](https://github.com/workspace-sh/workspace-protocol/issues/19)
+**Status:** Superseded (14 Sep 2026) by UCAN 1.0 through iso-ucan, which is now used in full (7 Dec 2026, #141) — see below · **Date:** 2026-06 · **Tracks:** [#19](https://github.com/workspace-sh/workspace-protocol/issues/19)
+
+## UCAN 1.0 in full (decided 7 Dec 2026, #141)
+
+Every mechanism in the protocol that decides who may do what is now the
+UCAN 1.0 mechanism for it, through `iso-ucan` 3.0.0 behind
+`@workspace.sh/ucan-boundary`, with no compatibility for older workspaces
+(they are recreated).
+
+| What | Spec | Where |
+|---|---|---|
+| A grant: a role on the workspace, a share to a guest | [Delegation](https://github.com/ucan-wg/delegation): subject the workspace root, command the role, policy on arguments | `delegate`; roles in [`roles-and-sharing.md`](../permissions/roles-and-sharing.md) § Grants |
+| Connecting, joining as a writer, admitting, a role, settings, a share, a request a guest makes | [Invocation](https://github.com/ucan-wg/invocation), checked with `Invocation.from` (signatures, alignment, command coverage, policy against `args`, time, revocation, replay, `maxTtl`) | `invoke`, `checkInvocation`; the gate (`membership.ts`), the base's `apply` (`base.ts`), live share |
+| Taking a grant back | [Revocation](https://github.com/ucan-wg/revocation) 1.0.0-rc.1: `/ucan/revoke` by CID with a path witness | `revoke`, `checkRevocation`; `revocations.ts` |
+| How tokens travel | [Container](https://github.com/ucan-wg/container): `{"ctn-v1": [...]}`, raw or base64url | `containerEncode`, `containerDecode` |
+| A person's other device | A powerline delegation (`sub: null`) | `delegateEnvelope` |
+
+- **No IPFS.** A CID is the SHA-256 fingerprint of a signed token, recomputed
+  by whoever reads it; tokens travel only in Hypercore logs and over
+  authenticated connections.
+- **`apply` reads no clock.** Records in the base are checked with times off
+  and revocations off: times are checked where a token is made and at the
+  gate, revocations at the gate. Each invocation counts once, by CID.
+- **The mobile worklet.** Nonces and fresh keys come from sodium (no `crypto`
+  global in Bare); multiformats' SHA-256 resolves through the worklet's
+  `crypto` shim, also sodium. Proved by packing and running the boundary in
+  the iOS Simulator.
+- **Cost.** On a 2017 dual-core Intel m3, presenting a connect invocation
+  took about 4 ms and checking it about 5 ms; it is 729 bytes, made once per
+  connection.
 
 ## Superseded: UCAN 1.0 through iso-ucan
 
