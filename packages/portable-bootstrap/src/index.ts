@@ -28,14 +28,13 @@ import {
   type AttestationPayload,
 } from '@workspace.sh/p2p-runtime';
 import {
-  issueDelegation,
-  validateDelegation,
-  toBytes as ucanToBytes,
-  fromBytes as ucanFromBytes,
+  chainContainer,
+  checkChain,
+  delegate,
   principalFromSeed,
+  readChain,
   type Principal,
-  type DelegationToken,
-  type RootForResource,
+  type Delegated,
   type CapabilityDescriptor,
 } from '@workspace.sh/ucan-boundary';
 
@@ -78,7 +77,7 @@ export interface Manifest {
 }
 
 /** The `.workspace/` format version this code writes and opens. */
-export const FORMAT_VERSION = 3;
+export const FORMAT_VERSION = 4;
 
 const DID_KEY_PREFIX = 'did:key:';
 
@@ -115,7 +114,10 @@ export interface Envelope {
   recipient: Did;
   /** Resource URI the contained capability and key apply to. */
   resource: string;
-  /** UCAN delegation chain, serialised. */
+  /**
+   * The recipient's membership: UCAN delegations from the workspace root to
+   * the recipient, in a UCAN container (https://github.com/ucan-wg/container).
+   */
   ucan: Uint8Array;
   /** Symmetric key wrapped to the recipient's ed25519 public key. */
   wrappedKey: Uint8Array;
@@ -142,7 +144,11 @@ export interface RecipientInput {
   resource: string;
   /** Symmetric key being delivered (typically 32 bytes for K0_org / K_n). */
   key: Uint8Array;
-  /** The capability (typically `workspace/read` or similar). */
+  /**
+   * What it grants: its `can` is the command, `workspace` for a membership
+   * (`/workspace`). The workspace is the delegation's subject, the root's DID;
+   * `with` is not written into it.
+   */
   capability: CapabilityDescriptor;
   /** Optional explicit expiration (whole-second epoch). Defaults to one year. */
   expiration?: number;
@@ -168,6 +174,11 @@ const ONE_YEAR_SECONDS = 60 * 60 * 24 * 365;
  * call time, not from a workspace's `createdAt` (which may be long ago for a
  * re-issued envelope delivering keys to a newly-joined peer).
  */
+/** A capability's command: `workspace` is `/workspace`. */
+function commandOf(capability: CapabilityDescriptor): string {
+  return `/${capability.can}`;
+}
+
 function defaultExpiration(): number {
   return Math.floor(Date.now() / 1000) + ONE_YEAR_SECONDS;
 }
@@ -186,23 +197,24 @@ export async function delegateEnvelope(
   holder: Principal,
   held: Uint8Array,
 ): Promise<Envelope> {
-  const parent = await ucanFromBytes(held);
-  if (parent.meta.audience !== holder.did()) {
-    throw new Error(`cannot delegate a grant issued to ${parent.meta.audience} as ${holder.did()}`);
+  const parent = await readChain(held);
+  const leaf = parent.at(-1)!;
+  if (leaf.audience !== holder.did()) {
+    throw new Error(`cannot delegate a grant issued to ${leaf.audience} as ${holder.did()}`);
   }
   const wanted = input.expiration ?? defaultExpiration();
-  const expiration = parent.meta.expiration === undefined ? wanted : Math.min(wanted, parent.meta.expiration);
-  const ucan = await issueDelegation({
+  const expiration = leaf.expiration === null ? wanted : Math.min(wanted, leaf.expiration);
+  const link = await delegate({
     issuer: holder,
     audience: input.did,
-    capabilities: [input.capability],
+    subject: parent[0]!.subject,
+    cmd: commandOf(input.capability),
     expiration,
-    proofs: [parent],
   });
   return {
     recipient: input.did,
     resource: input.resource,
-    ucan: await ucanToBytes(ucan),
+    ucan: chainContainer([...parent, link]),
     wrappedKey: wrap(input.key, publicKeyFromDid(input.did)),
   };
 }
@@ -221,13 +233,14 @@ export async function createEnvelope(
   root: Principal,
 ): Promise<Envelope> {
   const expiration = input.expiration ?? defaultExpiration();
-  const ucan = await issueDelegation({
+  const membership = await delegate({
     issuer: root,
     audience: input.did,
-    capabilities: [input.capability],
+    subject: root.did(),
+    cmd: commandOf(input.capability),
     expiration,
   });
-  const ucanBytes = await ucanToBytes(ucan);
+  const ucanBytes = chainContainer([membership]);
   const recipientPublicKey = publicKeyFromDid(input.did);
   const wrappedKey = wrap(input.key, recipientPublicKey);
   return {
@@ -293,10 +306,10 @@ export interface ConsumedEnvelope {
   resource: string;
   /** The unwrapped symmetric key. */
   key: Uint8Array;
-  /** The validated UCAN delegation token (audience verified against self). */
-  ucan: DelegationToken;
-  /** The capability the UCAN grants. */
-  capability: CapabilityDescriptor;
+  /** The membership, checked: delegations from the root to this peer, root first. */
+  chain: Delegated[];
+  /** The command it grants, e.g. `/workspace`. */
+  cmd: string;
 }
 
 export interface ConsumedBundle {
@@ -390,15 +403,17 @@ export async function consumeEnvelope(
       `selfSecretKey must be 64 bytes (sodium format), got ${selfSecretKey.length}`,
     );
   }
-  const ucan = await ucanFromBytes(envelope.ucan);
-  if (ucan.meta.audience !== selfDid) {
+  const chain = await readChain(envelope.ucan);
+  const leaf = chain.at(-1)!;
+  if (leaf.audience !== selfDid) {
     throw new Error(
-      `envelope UCAN audience mismatch: expected ${selfDid}, got ${ucan.meta.audience}`,
+      `envelope UCAN audience mismatch: expected ${selfDid}, got ${leaf.audience}`,
     );
   }
-  const rootForResource: RootForResource = () => rootDid;
-  const validation = await validateDelegation(ucan, {
-    rootForResource,
+  const validation = await checkChain(chain, {
+    holder: selfDid,
+    subject: rootDid,
+    cmd: leaf.cmd,
     ...(opts.now !== undefined ? { now: opts.now } : {}),
   });
   if (!validation.ok) {
@@ -408,8 +423,8 @@ export async function consumeEnvelope(
   return {
     resource: envelope.resource,
     key,
-    ucan,
-    capability: validation.capability,
+    chain,
+    cmd: leaf.cmd,
   };
 }
 
@@ -561,7 +576,7 @@ function base64ToBytes(b64: string): Uint8Array {
 // Convenience re-exports so callers don't need to import basic types from
 // @workspace.sh/ucan-boundary directly when starting a bundle workflow.
 export { principalFromSeed };
-export type { CapabilityDescriptor, DelegationToken, Principal } from '@workspace.sh/ucan-boundary';
+export type { CapabilityDescriptor, Delegated, Principal } from '@workspace.sh/ucan-boundary';
 
 // Filesystem pack/unpack — write a bundle to a `.workspace/` folder layout
 // per docs/format/workspace-format.md and read it back.
@@ -633,9 +648,8 @@ export type { Welcome } from './welcome.ts';
 
 // Topic-layer auth (#10) — the connect-time membership gate. Decides whether
 // to accept a swarm connection from a peer presenting a UCAN membership proof.
-export { verifyMembership, createMembershipProof } from './membership.ts';
+export { CONNECT, CONNECT_TTL, presentMembership, verifyMembership } from './membership.ts';
 export type {
-  MembershipProof,
   VerifyMembershipInput,
   MembershipVerdict,
 } from './membership.ts';

@@ -1031,7 +1031,12 @@ export class NodeRuntime implements P2PRuntime {
     }
     // A device that is asking presents no proof: sending an empty one would be
     // refused at the gate, and the connection dropped before it could ask.
-    if (!asking) message.send(auth.localProof);
+    if (!asking) {
+      // A fresh invocation for this peer: it names it, and lives only long enough to be checked.
+      Promise.resolve(auth.present(conn.remotePublicKey as Uint8Array))
+        .then((proof) => message.send(proof))
+        .catch(() => closeChannel());
+    }
   }
 
   /**

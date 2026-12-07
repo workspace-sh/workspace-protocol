@@ -266,8 +266,17 @@ export interface SignedRecord {
  * `verifyMembership`, which you wrap into `verify`.
  */
 export interface ConnectionAuth {
-  /** This peer's membership proof bytes, presented to the remote on connect. */
+  /**
+   * This peer's membership, as it holds it (a chain of delegations to its own
+   * DID, in a UCAN container). Empty until it has one: nothing is presented then.
+   */
   localProof: Uint8Array;
+  /**
+   * What to present to one remote peer: a fresh `/workspace/connect`
+   * invocation naming that peer, with `localProof`'s chain as its proofs. It
+   * expires in moments and is never accepted twice.
+   */
+  present(remotePublicKey: Uint8Array): Uint8Array | Promise<Uint8Array>;
   /**
    * Decide whether to accept a connection. `remotePublicKey` is the remote
    * peer's Noise static key (32-byte ed25519), authenticated by the handshake
