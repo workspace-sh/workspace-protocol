@@ -227,3 +227,20 @@ test('a held chain: read back in order from a container, and checked for its hol
   assert.equal((await checkChain(chain, { holder: guest.did(), subject: root.did(), cmd: '/workspace/connect', isRevoked: (cid) => cid === mine.cid })).ok, false);
   await assert.rejects(() => readChain(chainContainer([passed])));
 });
+
+test('a membership of several commands: one chain each, and the one that grants a command found', async () => {
+  const { root, member, guest } = await people();
+  const { chainContainer, readChains, chainFor } = await import('../src/index.ts');
+  const read = await delegate({ issuer: root, audience: member.did(), subject: root.did(), cmd: '/workspace/read' });
+  const edit = await delegate({ issuer: root, audience: member.did(), subject: root.did(), cmd: '/workspace/edit' });
+  const passedRead = await delegate({ issuer: member, audience: guest.did(), subject: root.did(), cmd: '/workspace/read' });
+  const passedEdit = await delegate({ issuer: member, audience: guest.did(), subject: root.did(), cmd: '/workspace/edit' });
+  const chains = await readChains(chainContainer([read, edit, passedRead, passedEdit]));
+  assert.equal(chains.length, 2);
+  assert.deepEqual(chainFor(chains, '/workspace/read/connect')!.map((d) => d.cid), [read.cid, passedRead.cid]);
+  assert.deepEqual(chainFor(chains, '/workspace/edit/join')!.map((d) => d.cid), [edit.cid, passedEdit.cid]);
+  assert.equal(chainFor(chains, '/workspace/members/add'), undefined);
+  // An admin's one delegation covers everything.
+  const admin = await readChains(chainContainer([await delegate({ issuer: root, audience: member.did(), subject: root.did(), cmd: '/workspace' })]));
+  assert.ok(chainFor(admin, '/workspace/members/add'));
+});

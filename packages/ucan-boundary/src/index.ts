@@ -1022,3 +1022,38 @@ export async function checkChain(chain: readonly Delegated[], opts: CheckChainOp
     return { ok: false, error: (error as Error).message };
   }
 }
+
+/**
+ * Every chain in a container, each root first: one per delegation that ends at
+ * the holder (the audience that delegates nothing on), walked up through the
+ * delegation above it: the one to its issuer, about the same subject, whose
+ * command covers its own. A member holds one chain per command its role carries.
+ */
+export async function readChains(container: Uint8Array | string): Promise<Delegated[][]> {
+  const all = await Promise.all(containerDecode(container).map(readDelegation));
+  if (all.length === 0) throw new Error('an empty membership');
+  const issuers = new Set<string>(all.map((d) => parseDid(d.issuer).did));
+  const leaves = all.filter((d) => !issuers.has(d.audience) || parseDid(d.issuer).did === d.audience);
+  const covers = (parent: string, child: string) => parent === '/' || child === parent || child.startsWith(`${parent}/`);
+  const chains: Delegated[][] = [];
+  for (const leaf of leaves) {
+    const chain = [leaf];
+    for (;;) {
+      const head = chain[0]!;
+      if (head.subject !== null && parseDid(head.issuer).did === head.subject) break;
+      const parent = all.find(
+        (d) => d !== head && d.audience === parseDid(head.issuer).did && (d.subject === head.subject || head.subject === null) && covers(d.cmd, head.cmd),
+      );
+      if (!parent || chain.includes(parent)) throw new Error(`no delegation above ${head.cid} makes a chain to a root`);
+      chain.unshift(parent);
+    }
+    chains.push(chain);
+  }
+  return chains;
+}
+
+/** The chain among `chains` that grants `cmd`: its leaf's command covers it. */
+export function chainFor(chains: readonly (readonly Delegated[])[], cmd: string): readonly Delegated[] | undefined {
+  const covers = (parent: string) => parent === '/' || cmd === parent || cmd.startsWith(`${parent}/`);
+  return chains.find((c) => c.every((d) => covers(d.cmd)));
+}

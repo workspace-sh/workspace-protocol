@@ -24,10 +24,11 @@
 // docs/security/threat-model.md.
 
 import {
+  chainFor,
   checkInvocation,
   invocationContainer,
   invoke,
-  readChain,
+  readChains,
   type IsRevoked,
   type Principal,
   type ReplayStore,
@@ -35,7 +36,7 @@ import {
 import { didFromPublicKey, type Did } from '@workspace.sh/p2p-runtime';
 
 /** The command a peer invokes to be let in to a workspace's swarm. */
-export const CONNECT = '/workspace/connect';
+export const CONNECT = '/workspace/read/connect';
 
 /** How long a connect invocation lives, in seconds: long enough to cross a slow link, too short to be worth stealing. */
 export const CONNECT_TTL = 60;
@@ -56,14 +57,15 @@ export async function presentMembership(input: {
   /** Whole seconds since epoch. */
   now?: number;
 }): Promise<Uint8Array> {
-  const proofs = await readChain(input.membership);
+  const proofs = input.self.did() === input.rootDid ? [] : chainFor(await readChains(input.membership), CONNECT);
+  if (proofs === undefined) throw new Error('this membership does not let its holder connect');
   const now = input.now ?? Math.floor(Date.now() / 1000);
   const inv = await invoke({
     issuer: input.self,
     audience: didFromPublicKey(input.remotePublicKey),
     subject: input.rootDid,
     cmd: CONNECT,
-    proofs: input.self.did() === input.rootDid ? [] : proofs,
+    proofs,
     expiration: now + CONNECT_TTL,
     now,
   });

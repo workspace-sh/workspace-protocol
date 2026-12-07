@@ -32,7 +32,7 @@ import {
   checkChain,
   delegate,
   principalFromSeed,
-  readChain,
+  readChains,
   type Principal,
   type Delegated,
   type CapabilityDescriptor,
@@ -144,12 +144,8 @@ export interface RecipientInput {
   resource: string;
   /** Symmetric key being delivered (typically 32 bytes for K0_org / K_n). */
   key: Uint8Array;
-  /**
-   * What it grants: its `can` is the command, `workspace` for a membership
-   * (`/workspace`). The workspace is the delegation's subject, the root's DID;
-   * `with` is not written into it.
-   */
-  capability: CapabilityDescriptor;
+  /** What the recipient may do: one delegation per command the role carries (ROLE_COMMANDS). An editor when not given. */
+  role?: MemberRole;
   /** Optional explicit expiration (whole-second epoch). Defaults to one year. */
   expiration?: number;
 }
@@ -174,10 +170,19 @@ const ONE_YEAR_SECONDS = 60 * 60 * 24 * 365;
  * call time, not from a workspace's `createdAt` (which may be long ago for a
  * re-issued envelope delivering keys to a newly-joined peer).
  */
-/** A capability's command: `workspace` is `/workspace`. */
-function commandOf(capability: CapabilityDescriptor): string {
-  return `/${capability.can}`;
-}
+/**
+ * A member's role, and the commands it carries (docs/permissions/roles-and-sharing.md
+ * § Grants). Each command is one delegation from the workspace root; a command
+ * covers those beneath it.
+ */
+export type MemberRole = 'admin' | 'manager' | 'editor' | 'viewer';
+
+export const ROLE_COMMANDS: Record<MemberRole, readonly string[]> = {
+  admin: ['/workspace'],
+  manager: ['/workspace/read', '/workspace/members', '/workspace/settings'],
+  editor: ['/workspace/read', '/workspace/edit', '/workspace/share'],
+  viewer: ['/workspace/read'],
+};
 
 function defaultExpiration(): number {
   return Math.floor(Date.now() / 1000) + ONE_YEAR_SECONDS;
@@ -197,24 +202,22 @@ export async function delegateEnvelope(
   holder: Principal,
   held: Uint8Array,
 ): Promise<Envelope> {
-  const parent = await readChain(held);
-  const leaf = parent.at(-1)!;
-  if (leaf.audience !== holder.did()) {
-    throw new Error(`cannot delegate a grant issued to ${leaf.audience} as ${holder.did()}`);
-  }
+  const chains = await readChains(held);
   const wanted = input.expiration ?? defaultExpiration();
-  const expiration = leaf.expiration === null ? wanted : Math.min(wanted, leaf.expiration);
-  const link = await delegate({
-    issuer: holder,
-    audience: input.did,
-    subject: parent[0]!.subject,
-    cmd: commandOf(input.capability),
-    expiration,
-  });
+  // Each command this holder holds is passed on by one link; never more than it holds, never outliving it.
+  const passed: Delegated[] = [];
+  for (const chain of chains) {
+    const leaf = chain.at(-1)!;
+    if (leaf.audience !== holder.did()) {
+      throw new Error(`cannot delegate a grant issued to ${leaf.audience} as ${holder.did()}`);
+    }
+    const expiration = leaf.expiration === null ? wanted : Math.min(wanted, leaf.expiration);
+    passed.push(...chain, await delegate({ issuer: holder, audience: input.did, subject: chain[0]!.subject, cmd: leaf.cmd, expiration }));
+  }
   return {
     recipient: input.did,
     resource: input.resource,
-    ucan: chainContainer([...parent, link]),
+    ucan: chainContainer(passed),
     wrappedKey: wrap(input.key, publicKeyFromDid(input.did)),
   };
 }
@@ -233,14 +236,10 @@ export async function createEnvelope(
   root: Principal,
 ): Promise<Envelope> {
   const expiration = input.expiration ?? defaultExpiration();
-  const membership = await delegate({
-    issuer: root,
-    audience: input.did,
-    subject: root.did(),
-    cmd: commandOf(input.capability),
-    expiration,
-  });
-  const ucanBytes = chainContainer([membership]);
+  const memberships = await Promise.all(
+    ROLE_COMMANDS[input.role ?? 'editor'].map((cmd) => delegate({ issuer: root, audience: input.did, subject: root.did(), cmd, expiration })),
+  );
+  const ucanBytes = chainContainer(memberships);
   const recipientPublicKey = publicKeyFromDid(input.did);
   const wrappedKey = wrap(input.key, recipientPublicKey);
   return {
@@ -306,10 +305,10 @@ export interface ConsumedEnvelope {
   resource: string;
   /** The unwrapped symmetric key. */
   key: Uint8Array;
-  /** The membership, checked: delegations from the root to this peer, root first. */
-  chain: Delegated[];
-  /** The command it grants, e.g. `/workspace`. */
-  cmd: string;
+  /** The membership, checked: one chain from the root to this peer per command, each root first. */
+  chains: Delegated[][];
+  /** The commands it grants, e.g. `/workspace/read`. */
+  commands: string[];
 }
 
 export interface ConsumedBundle {
@@ -403,28 +402,28 @@ export async function consumeEnvelope(
       `selfSecretKey must be 64 bytes (sodium format), got ${selfSecretKey.length}`,
     );
   }
-  const chain = await readChain(envelope.ucan);
-  const leaf = chain.at(-1)!;
-  if (leaf.audience !== selfDid) {
-    throw new Error(
-      `envelope UCAN audience mismatch: expected ${selfDid}, got ${leaf.audience}`,
-    );
-  }
-  const validation = await checkChain(chain, {
-    holder: selfDid,
-    subject: rootDid,
-    cmd: leaf.cmd,
-    ...(opts.now !== undefined ? { now: opts.now } : {}),
-  });
-  if (!validation.ok) {
-    throw new Error(`envelope UCAN validation failed: ${validation.error}`);
+  const chains = await readChains(envelope.ucan);
+  for (const chain of chains) {
+    const leaf = chain.at(-1)!;
+    if (leaf.audience !== selfDid) {
+      throw new Error(`envelope UCAN audience mismatch: expected ${selfDid}, got ${leaf.audience}`);
+    }
+    const validation = await checkChain(chain, {
+      holder: selfDid,
+      subject: rootDid,
+      cmd: leaf.cmd,
+      ...(opts.now !== undefined ? { now: opts.now } : {}),
+    });
+    if (!validation.ok) {
+      throw new Error(`envelope UCAN validation failed: ${validation.error}`);
+    }
   }
   const key = unwrap(envelope.wrappedKey, selfSecretKey);
   return {
     resource: envelope.resource,
     key,
-    chain,
-    cmd: leaf.cmd,
+    chains,
+    commands: chains.map((c) => c.at(-1)!.cmd),
   };
 }
 
