@@ -8,6 +8,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { containerEncode } from '@workspace.sh/ucan-boundary';
 import { randomBytes } from 'node:crypto';
 
 import {
@@ -57,11 +58,13 @@ test('characters outside the alphabet are refused, including the confusable ones
 
 test('an invite carries its key and its chain, in both directions', () => {
   const seed = randomBytes(INVITE_SEED_BYTES);
-  const chain = randomBytes(300);
+  const chain = containerEncode([randomBytes(300)], 'bytes');
   const text = encodeInvite({ seed, chain });
   const back = decodeInvite(text);
   assert.deepEqual([...back.seed], [...seed]);
   assert.deepEqual([...back.chain], [...chain]);
+  // A chain that is not a UCAN container was never an invite.
+  assert.throws(() => decodeInvite(encodeInvite({ seed, chain: randomBytes(300) })));
 
   assert.throws(() => encodeInvite({ seed: randomBytes(31), chain }), /32 bytes/);
   assert.throws(() => encodeInvite({ seed, chain: new Uint8Array(0) }), /chain/);
