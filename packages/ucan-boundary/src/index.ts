@@ -34,7 +34,7 @@ import { Resolver } from 'iso-signatures/verifiers/resolver.js';
 import { parse as parseDid } from 'iso-did';
 import { Delegation } from 'iso-ucan/delegation';
 import { decode as decodeEnvelope } from 'iso-ucan/envelope';
-import { Invocation } from 'iso-ucan/invocation';
+import { assertProofs, Invocation } from 'iso-ucan/invocation';
 import { validate as policyAllows } from 'iso-ucan/policy';
 import { KVReplayStore } from 'iso-ucan/replay';
 import type { CID } from 'multiformats/cid';
@@ -931,6 +931,74 @@ export async function checkRevocation(container: Uint8Array | string): Promise<R
       expectedIssuer = d.aud;
     }
     return { ok: true, revoked: revokedCid, revoker: p.sub as Did };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Held chains
+// ---------------------------------------------------------------------------
+//
+// What a member holds is a chain of delegations from the workspace's root to
+// its own DID, carried as a container. It is checked as it arrives (an invite,
+// a key delivery, a bundle) with the library's own proof checks, against the
+// invocation its holder could make with it.
+
+/** A chain of delegations, as a container. */
+export function chainContainer(chain: readonly Delegated[]): Uint8Array {
+  return containerEncode(chain.map((d) => d.bytes), 'bytes');
+}
+
+/**
+ * The delegations in a container, ordered root first: the one whose issuer is
+ * its subject, then each whose issuer is the audience before it. Throws unless
+ * they make one unbroken chain.
+ */
+export async function readChain(container: Uint8Array | string): Promise<Delegated[]> {
+  const all = await Promise.all(containerDecode(container).map(readDelegation));
+  if (all.length === 0) throw new Error('an empty chain');
+  const roots = all.filter((d) => d.subject !== null && parseDid(d.issuer).did === d.subject);
+  if (roots.length !== 1) throw new Error(`a chain has one root, this has ${roots.length}`);
+  const chain = [roots[0]!];
+  const rest = all.filter((d) => d !== roots[0]);
+  while (rest.length > 0) {
+    const at = rest.findIndex((d) => parseDid(d.issuer).did === chain.at(-1)!.audience);
+    if (at < 0) throw new Error('the delegations do not make one chain');
+    chain.push(rest.splice(at, 1)[0]!);
+  }
+  return chain;
+}
+
+export interface CheckChainOptions {
+  /** Who holds it: the last delegation's audience. */
+  readonly holder: Did;
+  /** The root it must start at. */
+  readonly subject: Did;
+  /** The command it must grant its holder. */
+  readonly cmd: string;
+  /** Arguments every policy on the way must admit. */
+  readonly args?: Record<string, unknown>;
+  /** Whole seconds since epoch; 0 checks no times. Defaults to the clock. */
+  readonly now?: number;
+  readonly isRevoked?: IsRevoked;
+}
+
+/** Whether a held chain, root first, lets its holder invoke `cmd` on `subject`: each link signed, valid and unrevoked, and aligned. */
+export async function checkChain(chain: readonly Delegated[], opts: CheckChainOptions): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const now = opts.now ?? Math.floor(Date.now() / 1000);
+    const proofs = chain.map(delegationOf);
+    for (const d of proofs) {
+      await d.validate({
+        verifierResolver,
+        now,
+        ...(opts.isRevoked ? { isRevoked: async (cid: CID) => !!(await opts.isRevoked!(cid.toString())) } : {}),
+      } as unknown as Parameters<Delegation['validate']>[0]);
+    }
+    if (proofs[0] && proofs[0].sub !== opts.subject) return { ok: false, error: `the chain is about ${proofs[0].sub ?? 'any subject'}, not ${opts.subject}` };
+    assertProofs({ iss: opts.holder, sub: opts.subject, cmd: opts.cmd, args: opts.args ?? {}, prf: proofs.map((d) => d.cid) } as unknown as Parameters<typeof assertProofs>[0], proofs);
+    return { ok: true };
   } catch (error) {
     return { ok: false, error: (error as Error).message };
   }

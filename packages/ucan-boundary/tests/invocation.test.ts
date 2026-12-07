@@ -210,3 +210,17 @@ test('containers: bytes and text round-trip, sorted and without duplicates', asy
   assert.deepEqual(cids, [a.cid, b.cid].sort());
   assert.throws(() => containerDecode(new Uint8Array([0x4d, 1, 2])));
 });
+
+test('a held chain: read back in order from a container, and checked for its holder', async () => {
+  const { root, member, guest } = await people();
+  const mine = await membership(root, member);
+  const passed = await delegate({ issuer: member, audience: guest.did(), subject: root.did(), cmd: '/workspace' });
+  const { chainContainer, readChain, checkChain } = await import('../src/index.ts');
+  const chain = await readChain(chainContainer([passed, mine]));
+  assert.deepEqual(chain.map((d) => d.cid), [mine.cid, passed.cid]);
+  assert.deepEqual(await checkChain(chain, { holder: guest.did(), subject: root.did(), cmd: '/workspace/connect' }), { ok: true });
+  assert.equal((await checkChain(chain, { holder: member.did(), subject: root.did(), cmd: '/workspace/connect' })).ok, false);
+  assert.equal((await checkChain(chain, { holder: guest.did(), subject: guest.did(), cmd: '/workspace/connect' })).ok, false);
+  assert.equal((await checkChain(chain, { holder: guest.did(), subject: root.did(), cmd: '/workspace/connect', isRevoked: (cid) => cid === mine.cid })).ok, false);
+  await assert.rejects(() => readChain(chainContainer([passed])));
+});
