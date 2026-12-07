@@ -58,6 +58,18 @@ test('a scope covers its paths and what is under them, and leads to them', () =>
   assert.equal(new ShareScope(['']).covers('anything/at/all'), true);
 });
 
+test('a scope follows what it covers when that moves, and nothing else', () => {
+  const scope = new ShareScope(['notes', 'docs/plan.md']);
+  assert.deepEqual(scope.moved('docs/plan.md', 'docs/Plan.textbundle')?.paths, ['notes', 'docs/Plan.textbundle']);
+  assert.deepEqual(scope.moved('notes', 'archive/notes')?.paths, ['archive/notes', 'docs/plan.md']);
+  // Something inside a covered folder moving within it changes nothing.
+  assert.equal(scope.moved('notes/a.md', 'notes/b.md'), null);
+  assert.equal(scope.moved('docs/other.md', 'docs/plan.md'), null);
+  assert.equal(scope.moved('notesX', 'elsewhere'), null);
+  assert.equal(new ShareScope(['']).moved('a', 'b'), null);
+  assert.throws(() => scope.moved('notes', '../out'));
+});
+
 test("the browser's ed25519 scalar multiplication matches libsodium's", async () => {
   const sodium = (await import('sodium-universal')).default;
   const { scalarmultEd25519Noclamp } = await import('../src/share/sodium-browser.ts');

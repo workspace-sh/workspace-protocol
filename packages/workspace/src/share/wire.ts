@@ -7,6 +7,7 @@
 //   guest  → sharer   { t: 'req', n, op, ...args }   + bytes for a write
 //   sharer → guest    { t: 'res', n, error?, result? } + bytes for a read
 //   sharer → guest    { t: 'changed', path }
+//   sharer → guest    { t: 'moved', from, to }      what was shared moved there
 //   sharer → guest    { t: 'closed', reason }        then the connection ends
 //
 // The relay limits a frame to 1 MiB, so reads and writes move in pieces of

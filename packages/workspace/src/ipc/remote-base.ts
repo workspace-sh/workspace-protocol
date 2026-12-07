@@ -544,6 +544,7 @@ export class RemoteWorkspace {
     folder: string;
     identitySeedHex: Hex;
     path: string;
+    with?: string[];
     access: 'view' | 'edit';
     expiresAt: number | null;
     relay?: string;
@@ -562,6 +563,14 @@ export class RemoteWorkspace {
    */
   async shareChanged(path: string): Promise<void> {
     await this.rpc({ method: 'wsShareChanged', path });
+  }
+
+  /**
+   * What was at `from` is at `to` now (both absolute): renamed, moved, or made
+   * a TextBundle on this device. Every link covering it follows it there.
+   */
+  async shareMoved(from: string, to: string): Promise<void> {
+    await this.rpc({ method: 'wsShareMoved', from, to });
   }
 
   /**

@@ -80,6 +80,7 @@ and optional bytes:
 | guest | `req` | `list`, `size`, `stamp`, `read` (a range), `write` (a piece of the edit, or with `part: "base"` a piece of what it was made to), `mkdir`, `rename`, `remove` |
 | sharer | `res` | the answer, with bytes for a read |
 | sharer | `changed` | a covered file changed |
+| sharer | `moved` | what was shared at `from` is at `to` now, and the share covers it there |
 | sharer | `closed` | `expired` or `revoked`, then the connection ends |
 
 The relay limits a frame to 1 MiB, so reads and writes move in pieces of
@@ -110,6 +111,20 @@ or another guest, is then kept as a conflict copy, as it is between a
 member's devices. Without a `save`, as from the command line, the file is
 written to the folder. Every guest of the file is then told of the change,
 the writer too.
+
+## When the shared file moves
+
+A share follows its file. When the sharing application renames or moves it,
+or turns a plain Markdown file into a TextBundle, it tells the sharing
+(`moved(from, to)`, or `wsShareMoved` from an app's child). Every share
+covering the old path covers the new one from then on: the guest that is
+connected hears `moved` and follows it, and a link opened again later finds
+the file where it is now. The old name is no longer shared, even if a new
+file takes it.
+
+An app can share more than the file itself (`with` on `wsShare`): a plain
+Markdown file's link also covers its pictures in `Name.assets/`, so they
+show in the browser and a guest can add more.
 
 ## What a guest key cannot reach
 

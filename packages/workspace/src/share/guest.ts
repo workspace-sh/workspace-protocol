@@ -47,6 +47,11 @@ export interface SharedFiles {
   root: string;
   access: Access;
   onChanged(listener: (path: string) => void): () => void;
+  /**
+   * What was shared at `from` is at `to` now (renamed, moved, or made a
+   * TextBundle on the sharer's device): the share covers it there instead.
+   */
+  onMoved(listener: (from: string, to: string) => void): () => void;
   onClosed(listener: (reason: ClosedReason) => void): () => void;
   /** Leave the share. */
   close(): void;
@@ -104,6 +109,7 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   const keyPair = keyPairFromSeed(link.guestSeed);
 
   const changedListeners = new Set<(path: string) => void>();
+  const movedListeners = new Set<(from: string, to: string) => void>();
   const closedListeners = new Set<(reason: ClosedReason) => void>();
   let closedWith: ClosedReason | null = null;
   let leaving = false;
@@ -161,6 +167,10 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
           }
           if (header.t === 'changed' && typeof header.path === 'string') {
             for (const listener of changedListeners) listener(header.path);
+            return;
+          }
+          if (header.t === 'moved' && typeof header.from === 'string' && typeof header.to === 'string') {
+            for (const listener of movedListeners) listener(header.from, header.to);
             return;
           }
           if (header.t === 'res' && typeof header.n === 'number') {
@@ -348,6 +358,10 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     onChanged(listener) {
       changedListeners.add(listener);
       return () => changedListeners.delete(listener);
+    },
+    onMoved(listener) {
+      movedListeners.add(listener);
+      return () => movedListeners.delete(listener);
     },
     onClosed(listener) {
       closedListeners.add(listener);

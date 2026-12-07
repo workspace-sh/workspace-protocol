@@ -67,6 +67,12 @@ export interface ServeShareOptions {
 export interface ServedShare {
   /** A file changed: tell the guest, when the share covers it. */
   changed(path: string): void;
+  /**
+   * What is at `from` moved to `to` on this device (renamed, moved, or made
+   * a TextBundle): a share covering it covers it where it is now, and its
+   * guest is told, to follow it.
+   */
+  moved(from: string, to: string): void;
   /** End the connection, telling the guest why. */
   end(reason: ClosedReason): void;
   /** Resolves when the connection has ended, with the reason the guest was given, if any. */
@@ -77,7 +83,7 @@ class Refusal extends Error {}
 
 export function serveShare(opts: ServeShareOptions): ServedShare {
   const now = opts.now ?? Date.now;
-  const scope = new ShareScope(opts.paths);
+  let scope = new ShareScope(opts.paths);
   const conn = opts.connection;
   const mux = Protomux.from(conn);
   let access: Access | null = null;
@@ -95,7 +101,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
   const channel = mux.createChannel({ protocol: SHARE_PROTOCOL, onclose: () => done() });
   if (channel === null) {
     conn.destroy();
-    return { changed() {}, end() {}, ended: Promise.resolve(null) };
+    return { changed() {}, moved() {}, end() {}, ended: Promise.resolve(null) };
   }
   const message = channel.addMessage({ encoding: c.raw, onmessage: (bytes: Uint8Array) => void receive(bytes) });
   const send = (header: Header, data?: Uint8Array | null) => {
@@ -285,6 +291,18 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         return;
       }
       if (scope.covers(clean)) send({ t: 'changed', path: clean });
+    },
+    moved(from: string, to: string) {
+      if (finished) return;
+      let next: ShareScope | null;
+      try {
+        next = scope.moved(from, to);
+      } catch {
+        return;
+      }
+      if (next === null) return;
+      scope = next;
+      if (access !== null) send({ t: 'moved', from: cleanPath(from), to: cleanPath(to) });
     },
     end,
     ended,

@@ -69,6 +69,12 @@ export interface Sharing {
   share(opts: NewShare): Promise<Share>;
   /** A file in the folder changed; every share covering it tells its guest. */
   changed(path: string): void;
+  /**
+   * What was at `from` is at `to` now (renamed, moved, or made a TextBundle):
+   * every share covering it covers it there from now on, and its guest is
+   * told, to follow it. Paths are relative to the folder.
+   */
+  moved(from: string, to: string): void;
   /** Stop sharing everything: guests see the sharer go offline. */
   close(): Promise<void>;
 }
@@ -87,12 +93,22 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   const keyPair = keyPairFromSeed(opts.seed);
   const principal = await principalFromSeed(opts.seed);
   const did = principal.did();
-  const live = new Set<{ served: ServedShare | null; stop(): void; done: Promise<void> }>();
+  const live = new Set<{ scope: ShareScope; served: ServedShare | null; stop(): void; done: Promise<void> }>();
   let closed = false;
 
   /** A file in the folder changed: every share covering it tells its guest. */
   function changed(path: string): void {
     for (const entry of live) entry.served?.changed(path);
+  }
+
+  function moved(from: string, to: string): void {
+    for (const entry of live) {
+      const next = entry.scope.moved(from, to);
+      if (next === null) continue;
+      // The next connection serves it where it is; the one open now follows it.
+      entry.scope = next;
+      entry.served?.moved(from, to);
+    }
   }
 
   async function share(spec: NewShare): Promise<Share> {
@@ -130,6 +146,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       return waiting;
     };
     const entry = {
+      scope,
       served: null as ServedShare | null,
       stop() {
         on = false;
@@ -168,7 +185,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           connection: conn,
           fs: opts.fs,
           id,
-          paths: scope.paths,
+          paths: entry.scope.paths,
           access: spec.access,
           sharer: did,
           guest,
@@ -206,6 +223,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     did,
     share,
     changed,
+    moved,
     async close() {
       closed = true;
       const ending = [...live].map((entry) => {
