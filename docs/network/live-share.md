@@ -95,9 +95,10 @@ On every request:
 
 - the share is still on, and the grant has not expired, whatever the guest's
   clock says;
-- the path is one the share covers or is under one. It is relative, with no
-  `..`, no backslash and no `.workspace` part. A folder above what is shared
-  lists only the names that lead to it;
+- the path is one the share covers or is under one, or one the shared
+  document shows (see "Everything the document shows" below). It is
+  relative, with no `..`, no backslash and no `.workspace` part. A folder
+  above what is shared lists only the names that lead to it;
 - a write comes from an edit grant, and does not remove or move what was
   shared itself;
 - the folder adapter follows no symbolic links, because a link inside a
@@ -122,9 +123,32 @@ connected hears `moved` and follows it, and a link opened again later finds
 the file where it is now. The old name is no longer shared, even if a new
 file takes it.
 
-An app can share more than the file itself (`with` on `wsShare`): a plain
-Markdown file's link also covers its pictures in `Name.assets/`, so they
-show in the browser and a guest can add more.
+## Everything the document shows
+
+A link to a document gives its guest everything the document needs to be
+seen, for as long as the link lasts. Nobody chooses this when making it:
+
+- a plain Markdown file's pictures folder, `Name.assets/` beside it, which
+  an edit link can add pictures to. A TextBundle holds its own `assets/`;
+- every picture, piece of media and embedded table the document names:
+  Markdown images (inline, by reference, or `![[name]]`), HTML `img`,
+  `video`, `audio` and `source`, and links to a `.table` with `embed` in
+  the address. These are read only through the link.
+
+The sharing device works this out from the document as it is when each
+request comes, so a picture added later is covered from then on, and one
+the document no longer names is not. Each name is resolved against the
+document's folder and checked like any guest path: one that leaves the
+shared folder or reaches into `.workspace` is never covered, and web
+addresses are not files of the share. What is written as code is not read
+as a picture.
+
+A guest's edit cannot add a name for anything the share does not cover
+already, or an edit link would reach whatever its guest wrote down: such a
+write is refused, as is moving another file over the document. A picture
+the guest adds goes in the pictures folder, which the link covers.
+
+An app can still name more paths for a link (`with` on `wsShare`).
 
 ## What a guest key cannot reach
 
@@ -145,6 +169,10 @@ meeting key is not one any member's device waits under.
 ## Not yet
 
 - A single-file `.table` is served as the file it is, not in its folder form.
+- A shared folder covers what is in it; what its documents name outside it
+  is not followed.
+- An embedded table is covered, but not the other `.table` files its
+  relations name beside it.
 - One person per link, by design: the relay pairs two connections per
   meeting. Several people on one file each get a link of their own, and all
   of them are served at once.

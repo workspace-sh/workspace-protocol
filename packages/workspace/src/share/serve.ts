@@ -10,6 +10,13 @@
 // Every request is checked again here, whatever the link says: the share is
 // still on, the grant has not expired, the path is one the share covers, and
 // a write comes from an edit grant.
+//
+// A share of a document covers everything the document needs to be seen
+// (resources.ts): its pictures folder, which an edit link can add to, and
+// every picture, piece of media and embedded table it names, read only. That
+// is worked out from the document as it is when each request comes, so it
+// holds for as long as the link does. A guest's edit cannot add a name for
+// anything else, or the link would reach whatever its guest wrote down.
 
 import b4a from 'b4a';
 import Protomux from 'protomux';
@@ -19,6 +26,7 @@ import { replayStore as newReplayStore, type Did, type IsRevoked, type ReplaySto
 import { checkGuestRequest } from './grant.ts';
 
 import { ShareScope, SharePathError, cleanPath, isPrivateName } from './paths.ts';
+import { MAX_DOCUMENT_BYTES, assetsFolderOf, isMarkdownFile, isTextBundle, referencedPaths } from './resources.ts';
 import { CHUNK, MAX_WRITE_BYTES, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
 
 /** What the sharing device's files must offer a share. Paths are relative to the shared folder. */
@@ -87,6 +95,9 @@ export interface ServedShare {
 
 class Refusal extends Error {}
 
+/** Whether `path` is one of `roots`, or under one. */
+const within = (path: string, roots: readonly string[]) => roots.some((p) => path === p || path.startsWith(`${p}/`));
+
 export function serveShare(opts: ServeShareOptions): ServedShare {
   const now = opts.now ?? Date.now;
   let scope = new ShareScope(opts.paths);
@@ -113,6 +124,52 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
   const send = (header: Header, data?: Uint8Array | null) => {
     if (!finished) message.send(frame(header, data));
   };
+
+  // What each of the share's documents names, as of the version stamped.
+  const named = new Map<string, { stamp: string; paths: string[] }>();
+  // Everything the share's documents need, as last worked out.
+  let needed: string[] = [];
+
+  /** The pictures folder of each plain Markdown file the share was made with. */
+  const assetsFolders = () => scope.paths.filter(isMarkdownFile).map(assetsFolderOf);
+
+  /** Whether `path` is the text of a document the share was made with: the file, or a TextBundle's `text.*`. */
+  const isDocumentText = (path: string) =>
+    scope.paths.some((p) => (isMarkdownFile(p) && path === p) || (isTextBundle(p) && path.startsWith(`${p}/`) && /^text\.[^/]+$/i.test(path.slice(p.length + 1))));
+
+  /** The text a document the share was made with is kept in, or null for a folder or another kind of file. */
+  async function textOf(p: string): Promise<string | null> {
+    if (isMarkdownFile(p)) return p;
+    if (!isTextBundle(p)) return null;
+    for (const name of ['text.md', 'text.markdown']) if ((await opts.fs.size(`${p}/${name}`)) !== null) return `${p}/${name}`;
+    const text = (await opts.fs.list(p))?.find((e) => !e.directory && /^text\./i.test(e.name));
+    return text ? `${p}/${text.name}` : null;
+  }
+
+  /** What the document text at `path` names now, read again only when it has changed. */
+  async function namedBy(path: string): Promise<string[]> {
+    const stamp = await opts.fs.stamp(path);
+    if (stamp === null) return [];
+    const kept = named.get(path);
+    if (kept && kept.stamp === stamp) return kept.paths;
+    const size = await opts.fs.size(path);
+    const bytes = size === null || size > MAX_DOCUMENT_BYTES ? null : await opts.fs.readRange(path, 0, size);
+    const paths = bytes ? referencedPaths(path, b4a.toString(bytes, 'utf8')) : [];
+    named.set(path, { stamp, paths });
+    return paths;
+  }
+
+  /** Everything the share's documents need to be seen, beyond what it was made with. */
+  async function resources(): Promise<string[]> {
+    const found = new Set(assetsFolders());
+    for (const p of scope.paths) {
+      const text = await textOf(p).catch(() => null);
+      if (text === null) continue;
+      for (const path of await namedBy(text).catch(() => [])) found.add(path);
+    }
+    needed = [...found];
+    return needed;
+  }
 
   function done(): void {
     if (finished) return;
@@ -184,6 +241,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       if (delay < 2 ** 31) expiryTimer = setTimeout(() => end('expired'), delay);
     }
     send({ t: 'ready', access, expiresAt, paths: scope.paths });
+    void resources().catch(() => undefined);
   }
 
   async function receive(bytes: Uint8Array): Promise<void> {
@@ -221,25 +279,41 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
   }
 
   const pathArg = (value: unknown): string => cleanPath(value as string);
-  const shared = (value: unknown): string => {
+  /** A path the guest may read: what the share was made with, or anything its documents need. */
+  const shared = async (value: unknown): Promise<string> => {
     const path = pathArg(value);
-    if (!scope.covers(path)) throw new Refusal(`not part of this share: ${path}`);
-    return path;
+    if (scope.covers(path) || within(path, assetsFolders()) || within(path, await resources())) return path;
+    throw new Refusal(`not part of this share: ${path}`);
   };
+  /** A path an edit link may change: what the share was made with, and its documents' pictures folders. */
   const writable = (value: unknown): string => {
     if (access !== 'edit') throw new Refusal('this link can only view');
-    return shared(value);
+    const path = pathArg(value);
+    if (!scope.covers(path) && !within(path, assetsFolders())) throw new Refusal(`not part of this share: ${path}`);
+    return path;
   };
+  /** Whether `path` is what the share was made with, or a pictures folder it covers: neither is moved or removed by a guest. */
+  const kept = (path: string) => scope.isShared(path) || assetsFolders().includes(path);
+
+  /** Refuse a guest's new text for a document when it names something the share does not cover and the document did not name before. */
+  async function checkNames(path: string, bytes: Uint8Array): Promise<void> {
+    if (!isDocumentText(path) || bytes.length > MAX_DOCUMENT_BYTES) return;
+    const before = new Set(await resources());
+    const covered = (p: string) => scope.covers(p) || within(p, assetsFolders()) || before.has(p);
+    const added = referencedPaths(path, b4a.toString(bytes, 'utf8')).filter((p) => !covered(p));
+    if (added.length > 0) throw new Refusal(`a link cannot add what this share does not cover: ${added[0]}`);
+  }
 
   async function answer(req: Header, data: Uint8Array): Promise<{ result?: unknown; data?: Uint8Array | null }> {
     switch (req.op) {
       case 'list': {
         const path = pathArg(req.path);
-        if (scope.covers(path)) {
+        const reach = [...assetsFolders(), ...(scope.covers(path) ? [] : await resources())];
+        if (scope.covers(path) || within(path, reach)) {
           const entries = await opts.fs.list(path);
           return { result: entries === null ? null : entries.filter((e) => !isPrivateName(e.name)) };
         }
-        const leads = scope.leadsTo(path);
+        const leads = new ShareScope([...scope.paths, ...reach]).leadsTo(path);
         if (leads.length === 0) throw new Refusal(`not part of this share: ${path}`);
         const entries: { name: string; directory: boolean }[] = [];
         for (const { name, beyond } of leads) {
@@ -251,11 +325,11 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         return { result: entries };
       }
       case 'size':
-        return { result: await opts.fs.size(shared(req.path)) };
+        return { result: await opts.fs.size(await shared(req.path)) };
       case 'stamp':
-        return { result: await opts.fs.stamp(shared(req.path)) };
+        return { result: await opts.fs.stamp(await shared(req.path)) };
       case 'read': {
-        const path = shared(req.path);
+        const path = await shared(req.path);
         const start = Number(req.start);
         const want = Math.min(Number(req.bytes), CHUNK);
         if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(want) || want < 0) throw new Refusal('a bad range');
@@ -286,6 +360,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         const basedOn = stagedBase.get(path);
         stagedBase.delete(path);
         const bytes = b4a.concat(parts) as Uint8Array;
+        await checkNames(path, bytes);
         if (opts.save) await opts.save(path, bytes, basedOn ? (b4a.concat(basedOn) as Uint8Array) : null);
         else await opts.fs.writeBytes(path, bytes);
         opts.written?.(path);
@@ -297,13 +372,14 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       case 'rename': {
         const from = writable(req.from);
         const to = writable(req.to);
-        if (scope.isShared(from)) throw new Refusal('what was shared cannot be moved');
+        if (kept(from)) throw new Refusal('what was shared cannot be moved');
+        if (kept(to) || isDocumentText(to)) throw new Refusal('what was shared cannot be replaced');
         await opts.fs.rename(from, to);
         return {};
       }
       case 'remove': {
         const path = writable(req.path);
-        if (scope.isShared(path)) throw new Refusal('what was shared cannot be removed');
+        if (kept(path)) throw new Refusal('what was shared cannot be removed');
         await opts.fs.remove(path);
         return {};
       }
@@ -321,7 +397,8 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       } catch {
         return;
       }
-      if (scope.covers(clean)) send({ t: 'changed', path: clean });
+      if (isDocumentText(clean)) void resources().catch(() => undefined);
+      if (scope.covers(clean) || within(clean, assetsFolders()) || within(clean, needed)) send({ t: 'changed', path: clean });
     },
     moved(from: string, to: string) {
       if (finished) return;
