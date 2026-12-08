@@ -133,6 +133,14 @@ test('an app shares a file through its child, and saves what each guest wrote as
     writeFileSync(join(folder, 'plan.md'), '![](shot.png)\n<img src="pics/far.png">\n![](later.png)');
     assert.deepEqual([...((await c.fs.readBytes('later.png')) ?? [])], [7], 'a picture added later is covered too');
 
+    // A name that is a folder shares nothing in it.
+    mkdirSync(join(folder, 'private'));
+    writeFileSync(join(folder, 'private', 'inner.png'), Buffer.from([9]));
+    writeFileSync(join(folder, 'plan.md'), '![](shot.png)\n![](later.png)\n![](private)\n<object data="pics"></object>');
+    await assert.rejects(c.fs.readBytes('private/inner.png'), /not part of this share/);
+    await assert.rejects(c.fs.list('private'), /not part of this share/);
+    await assert.rejects(c.fs.readBytes('pics/far.png'), /not part of this share/, 'nor a folder named by an object');
+
     // An edit link adds pictures to the document's folder for them, and cannot name anything else into the share.
     await b.fs.writeBytes('plan.assets/new.png', new Uint8Array([8]));
     assert.deepEqual([...readFileSync(join(folder, 'plan.assets', 'new.png'))], [8]);

@@ -98,6 +98,16 @@ class Refusal extends Error {}
 /** Whether `path` is one of `roots`, or under one. */
 const within = (path: string, roots: readonly string[]) => roots.some((p) => path === p || path.startsWith(`${p}/`));
 
+/** A `.table`: one file, kept as a folder. */
+const isTable = (path: string) => /\.table$/i.test(path);
+
+/**
+ * Whether a name a document gives covers `path`: that file, or what is in an
+ * embedded `.table`. A name that is some other folder covers nothing in it,
+ * or a picture pointing at a folder would share all of it.
+ */
+const shows = (path: string, names: readonly string[]) => names.some((p) => path === p || (isTable(p) && path.startsWith(`${p}/`)));
+
 export function serveShare(opts: ServeShareOptions): ServedShare {
   const now = opts.now ?? Date.now;
   let scope = new ShareScope(opts.paths);
@@ -127,7 +137,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
 
   // What each of the share's documents names, as of the version stamped.
   const named = new Map<string, { stamp: string; paths: string[] }>();
-  // Everything the share's documents need, as last worked out.
+  // What the share's documents name, as last worked out.
   let needed: string[] = [];
 
   /** The pictures folder of each plain Markdown file the share was made with. */
@@ -159,9 +169,9 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     return paths;
   }
 
-  /** Everything the share's documents need to be seen, beyond what it was made with. */
+  /** What the share's documents name now: the pictures, media and tables they show. */
   async function resources(): Promise<string[]> {
-    const found = new Set(assetsFolders());
+    const found = new Set<string>();
     for (const p of scope.paths) {
       const text = await textOf(p).catch(() => null);
       if (text === null) continue;
@@ -282,7 +292,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
   /** A path the guest may read: what the share was made with, or anything its documents need. */
   const shared = async (value: unknown): Promise<string> => {
     const path = pathArg(value);
-    if (scope.covers(path) || within(path, assetsFolders()) || within(path, await resources())) return path;
+    if (scope.covers(path) || within(path, assetsFolders()) || shows(path, await resources())) return path;
     throw new Refusal(`not part of this share: ${path}`);
   };
   /** A path an edit link may change: what the share was made with, and its documents' pictures folders. */
@@ -308,12 +318,12 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     switch (req.op) {
       case 'list': {
         const path = pathArg(req.path);
-        const reach = [...assetsFolders(), ...(scope.covers(path) ? [] : await resources())];
-        if (scope.covers(path) || within(path, reach)) {
+        const names = scope.covers(path) ? [] : await resources();
+        if (scope.covers(path) || within(path, assetsFolders()) || within(path, names.filter(isTable))) {
           const entries = await opts.fs.list(path);
           return { result: entries === null ? null : entries.filter((e) => !isPrivateName(e.name)) };
         }
-        const leads = new ShareScope([...scope.paths, ...reach]).leadsTo(path);
+        const leads = new ShareScope([...scope.paths, ...assetsFolders(), ...names]).leadsTo(path);
         if (leads.length === 0) throw new Refusal(`not part of this share: ${path}`);
         const entries: { name: string; directory: boolean }[] = [];
         for (const { name, beyond } of leads) {
@@ -398,7 +408,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         return;
       }
       if (isDocumentText(clean)) void resources().catch(() => undefined);
-      if (scope.covers(clean) || within(clean, assetsFolders()) || within(clean, needed)) send({ t: 'changed', path: clean });
+      if (scope.covers(clean) || within(clean, assetsFolders()) || shows(clean, needed)) send({ t: 'changed', path: clean });
     },
     moved(from: string, to: string) {
       if (finished) return;

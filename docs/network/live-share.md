@@ -133,7 +133,9 @@ seen, for as long as the link lasts. Nobody chooses this when making it:
 - every picture, piece of media and embedded table the document names:
   Markdown images (inline, by reference, or `![[name]]`), HTML `img`,
   `video`, `audio` and `source`, and links to a `.table` with `embed` in
-  the address. These are read only through the link.
+  the address. These are read only through the link. A name covers that
+  file, or what is in an embedded `.table`; a name that is some other folder
+  covers nothing in it.
 
 The sharing device works this out from the document as it is when each
 request comes, so a picture added later is covered from then on, and one
