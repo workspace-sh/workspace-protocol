@@ -132,6 +132,7 @@ import {
   type RequestEnded,
 } from './requests.ts';
 import type { JoinStage } from './types.ts';
+import type { WsSyncResult } from './ipc/protocol.ts';
 // Re-exported: `askToJoin` and the request inbox are part of this module's
 // public surface, and a consumer (the IPC layer, an app) should not need to
 // reach into `./requests.ts` directly to name their types.
@@ -445,21 +446,10 @@ type ChangeListener = () => void;
 /** Where this workspace's swarm announce stands. */
 export type AnnounceState = 'pending' | 'announced' | 'failed' | 'local-only';
 
-/** What a person would want to know about a workspace's connection. */
-/** What one `syncOnce` did. */
-export interface WorkspaceSyncResult {
-  /** Peers connected at the end; 0 means nothing was synced. */
-  peers: number;
-  /** Data-log entries that arrived from peers during the sync. */
-  received: number;
-  /** The data log's length on this device afterwards. */
-  length: number;
-  /** Whether every log reached the longest length a peer had, in time. */
-  caughtUp: boolean;
-  /** Whether a connected peer holds every block this device has written since it opened the workspace. */
-  confirmed: boolean;
-}
+/** What one `syncOnce` did. Defined with the IPC surface, so the apps' hosts need not load the engine for it. */
+export type WorkspaceSyncResult = WsSyncResult;
 
+/** What a person would want to know about a workspace's connection. */
 export interface WorkspaceStatus {
   /**
    * Peers this device has admitted for this workspace.

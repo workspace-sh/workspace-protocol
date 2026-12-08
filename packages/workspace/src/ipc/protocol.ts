@@ -557,7 +557,19 @@ export interface WsListResult {
   files: { path: string; bytesHex: Hex }[];
 }
 
-export type { WorkspaceSyncResult as WsSyncResult } from '../index.ts';
+/** What one `wsSync` did (`Workspace.syncOnce`). */
+export interface WsSyncResult {
+  /** Peers connected at the end; 0 means nothing was synced. */
+  peers: number;
+  /** Data-log entries that arrived from peers during the sync. */
+  received: number;
+  /** The data log's length on this device afterwards. */
+  length: number;
+  /** Whether every log reached the longest length a peer had, in time. */
+  caughtUp: boolean;
+  /** Whether a connected peer holds every block this device has written since it opened the workspace. */
+  confirmed: boolean;
+}
 
 export interface WsFlushResult {
   /** Transport-form files written, or null on a runtime without a corestore. */
