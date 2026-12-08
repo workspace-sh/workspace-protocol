@@ -58,6 +58,8 @@ export interface SharedFiles {
   reconnectNow(): void;
   /** Hear when the connection drops and is being tried again (`false`), and when it is back (`true`). Returns a stop. */
   onConnected(listener: (connected: boolean) => void): () => void;
+  /** Hear how many of the workspace's devices are online now (told by the one serving this page). Returns a stop. */
+  onOnline(listener: (n: number) => void): () => void;
   /** Leave the share. */
   close(): void;
 }
@@ -117,6 +119,8 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   const movedListeners = new Set<(from: string, to: string) => void>();
   const closedListeners = new Set<(reason: ClosedReason) => void>();
   const connectedListeners = new Set<(connected: boolean) => void>();
+  const onlineListeners = new Set<(n: number) => void>();
+  let online: number | null = null;
   let closedWith: ClosedReason | null = null;
   let leaving = false;
   let counter = 0;
@@ -180,6 +184,11 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
           }
           if (header.t === 'closed') {
             told = (['offline', 'expired', 'revoked'] as const).find((r) => r === header.reason) ?? 'revoked';
+            return;
+          }
+          if (header.t === 'online' && typeof header.n === 'number') {
+            online = header.n;
+            for (const listener of onlineListeners) listener(header.n);
             return;
           }
           if (header.t === 'changed' && typeof header.path === 'string') {
@@ -426,6 +435,11 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     onConnected(listener) {
       connectedListeners.add(listener);
       return () => connectedListeners.delete(listener);
+    },
+    onOnline(listener) {
+      onlineListeners.add(listener);
+      if (online !== null) listener(online);
+      return () => onlineListeners.delete(listener);
     },
     onChanged(listener) {
       changedListeners.add(listener);

@@ -53,6 +53,8 @@ export interface SharingOptions {
   save?(path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void>;
   /** How long one wait at the relay lasts before it is opened again. */
   waitMs?: number;
+  /** How many of the workspace's devices are online now, this one included: told to each guest. */
+  online?(): number;
   socket?: RelaySocketFactory;
   now?: () => number;
 }
@@ -249,6 +251,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           ...(opts.save ? { save: opts.save } : {}),
           // Every guest of the file hears of a guest's save, the writer too.
           written: changed,
+          ...(opts.online ? { online: opts.online } : {}),
         });
         entry.served = served;
         await served.ended;
@@ -345,6 +348,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           isOn: () => on && !closed,
           ...(opts.save ? { save: opts.save } : {}),
           written: changed,
+          ...(opts.online ? { online: opts.online } : {}),
         });
         entry.served = served;
         await served.ended;

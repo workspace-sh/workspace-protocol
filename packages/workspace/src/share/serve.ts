@@ -75,6 +75,12 @@ export interface ServeShareOptions {
   written?(path: string): void;
   /** How long the guest has to present its grant. */
   helloTimeoutMs?: number;
+  /**
+   * How many of the workspace's devices are online now, this one included:
+   * told to the guest when it's ready and whenever it changes, so the person
+   * knows their edits will land. Just a number, never who.
+   */
+  online?(): number;
   now?: () => number;
 }
 
@@ -181,11 +187,15 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     return needed;
   }
 
+  let toldOnline = -1;
+  let onlineTimer: ReturnType<typeof setInterval> | null = null;
+
   function done(): void {
     if (finished) return;
     finished = true;
     if (helloTimer) clearTimeout(helloTimer);
     if (expiryTimer) clearTimeout(expiryTimer);
+    if (onlineTimer) clearInterval(onlineTimer);
     staged.clear();
     stagedBase.clear();
     try {
@@ -251,6 +261,15 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       if (delay < 2 ** 31) expiryTimer = setTimeout(() => end('expired'), delay);
     }
     send({ t: 'ready', access, expiresAt, paths: scope.paths });
+    const tellOnline = () => {
+      if (finished || !opts.online) return;
+      const n = opts.online();
+      if (n === toldOnline) return;
+      toldOnline = n;
+      send({ t: 'online', n });
+    };
+    tellOnline();
+    if (opts.online) onlineTimer = setInterval(tellOnline, 5_000);
     void resources().catch(() => undefined);
   }
 
