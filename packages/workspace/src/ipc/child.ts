@@ -19,6 +19,7 @@ import { Workspace, type RelaySocketFactory } from '../index.ts';
 import type { SerialisedEnvelope } from '@workspace.sh/portable-bootstrap';
 import type { AskStage, JoinStage } from '../types.ts';
 import type { Did } from '@workspace.sh/p2p-runtime';
+import { stat } from 'fs/promises';
 import type {
   AskCodeEvent,
   AskProgressEvent,
@@ -566,6 +567,8 @@ export class WorkspaceChild {
           return path.slice(folder.length + 1);
         };
         const paths = [inFolder(params.path), ...(params.with ?? []).map(inFolder)];
+        // A whole workspace is never shared by link (ShareScope refuses it too, for any caller).
+        if (paths.some((p) => p.replace(/\/+$/, '') === '')) throw new Error('a whole workspace is not shared by link');
         const key = [folder, params.identitySeedHex, relay].join('\0');
         let held = this.sharings.get(key);
         if (!held) {
@@ -600,7 +603,7 @@ export class WorkspaceChild {
         await ws
           .recordShare({
             id: share.id,
-            scope: { kind: 'file', path: paths[0]! },
+            scope: { kind: await shareKind(params.path), path: paths[0]! },
             access: params.access,
             expiresAt: params.expiresAt,
             guest: share.guest,
@@ -755,4 +758,19 @@ function bytesToHex(b: Uint8Array): Hex {
     s += b[i]!.toString(16).padStart(2, '0');
   }
   return s;
+}
+
+/**
+ * Whether a shared path is a file or a folder, as the share's record says. A
+ * document stored as a folder on disk (a TextBundle, a TextPack, a `.table`) is
+ * one file; any other folder is a folder. A path that can't be read is taken as
+ * a file, as a link to one is the narrower share.
+ */
+async function shareKind(absPath: string): Promise<'file' | 'folder'> {
+  try {
+    if (!(await stat(absPath)).isDirectory()) return 'file';
+  } catch {
+    return 'file';
+  }
+  return /\.(textbundle|textpack|table)$/i.test(absPath.replace(/\/+$/, '')) ? 'file' : 'folder';
 }

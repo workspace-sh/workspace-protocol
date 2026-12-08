@@ -55,7 +55,8 @@ test('a scope covers its paths and what is under them, and leads to them', () =>
   ]);
   assert.deepEqual(scope.leadsTo('docs'), [{ name: 'plan.md', beyond: false }]);
   assert.deepEqual(scope.leadsTo('elsewhere'), []);
-  assert.equal(new ShareScope(['']).covers('anything/at/all'), true);
+  assert.throws(() => new ShareScope(['']), /whole workspace/, 'a whole workspace is never shared by link');
+  assert.throws(() => new ShareScope(['notes', '/']), /whole workspace/);
 });
 
 test('a scope follows what it covers when that moves, and nothing else', () => {
@@ -66,7 +67,6 @@ test('a scope follows what it covers when that moves, and nothing else', () => {
   assert.equal(scope.moved('notes/a.md', 'notes/b.md'), null);
   assert.equal(scope.moved('docs/other.md', 'docs/plan.md'), null);
   assert.equal(scope.moved('notesX', 'elsewhere'), null);
-  assert.equal(new ShareScope(['']).moved('a', 'b'), null);
   assert.throws(() => scope.moved('notes', '../out'));
 });
 

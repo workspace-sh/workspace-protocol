@@ -118,6 +118,30 @@ test('an app shares a file through its child, and saves what each guest wrote as
     assert.deepEqual([...((await e.fs.readBytes('plan.assets/dot.png')) ?? [])], [1, 2, 3]);
     await assert.rejects(b.fs.readBytes('plan.assets/dot.png'), /not part of this share/, 'a link without them does not');
 
+    // A folder is recorded as a folder, a document stored as one as a file, and the whole workspace is refused.
+    mkdirSync(join(folder, 'notes'), { recursive: true });
+    writeFileSync(join(folder, 'notes', 'a.md'), 'a');
+    mkdirSync(join(folder, 'Draft.textbundle'), { recursive: true });
+    writeFileSync(join(folder, 'Draft.textbundle', 'text.md'), 'p');
+    const kinds: string[] = [];
+    const record = Workspace.prototype.recordShare;
+    Workspace.prototype.recordShare = function (this: Workspace, share) {
+      kinds.push(`${share.scope.path}:${share.scope.kind}`);
+      return record.call(this, share);
+    };
+    try {
+      for (const p of ['notes', 'Draft.textbundle', 'plan.md']) {
+        const r = await call({ method: 'wsShare', handle, folder, identitySeedHex: hex(seed), path: join(folder, p), access: 'view', expiresAt: null });
+        assert.equal(r.ok, true, r.error?.message);
+      }
+    } finally {
+      Workspace.prototype.recordShare = record;
+    }
+    assert.deepEqual(kinds, ['notes:folder', 'Draft.textbundle:file', 'plan.md:file']);
+    const whole = await call({ method: 'wsShare', handle, folder, identitySeedHex: hex(seed), path: folder + '/', access: 'view', expiresAt: null });
+    assert.equal(whole.ok, false);
+    assert.match(whole.error!.message, /whole workspace/);
+
     // Only a file in the workspace's folder.
     const outside = await call({ method: 'wsShare', handle, folder, identitySeedHex: hex(seed), path: join(base, 'other.md'), access: 'view', expiresAt: null });
     assert.equal(outside.ok, false);
