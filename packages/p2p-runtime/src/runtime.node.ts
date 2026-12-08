@@ -787,6 +787,9 @@ export class NodeRuntime implements P2PRuntime {
   private relayUrls: string[] | null = null;
   private releaseRelay: (() => void) | null = null;
   private stopWatchingAdmitted: (() => void) | null = null;
+  /** How to tell an admitted connection why it is being dropped. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly tellRefused = new WeakMap<any, (why: Uint8Array) => void>();
 
   constructor(opts: CreateRuntimeOptions = {}) {
     this.wantSwarm = opts.swarm !== false;
@@ -800,7 +803,7 @@ export class NodeRuntime implements P2PRuntime {
     this.bootstrap = opts.bootstrap;
     this.scope = opts.scope;
     this.auth = opts.auth;
-    this.stopWatchingAdmitted = opts.auth?.watchAdmitted?.((key) => this.dropPeer(key)) ?? null;
+    this.stopWatchingAdmitted = opts.auth?.watchAdmitted?.((key, why) => this.dropPeer(key, why)) ?? null;
     this.relayOptions = opts.relay;
     if (opts.identitySeed && opts.identitySeed.length !== 32) {
       throw new Error(`identitySeed must be 32 bytes, got ${opts.identitySeed.length}`);
@@ -993,6 +996,7 @@ export class NodeRuntime implements P2PRuntime {
             if (ok) {
               verified = true;
               noteAdmitted(this.shared, conn);
+              this.tellRefused.set(conn, (why) => refusedMessage.send(why));
               this.admit(conn);
               this.replicate(conn);
               const welcome = auth.welcome?.() ?? null;
@@ -1003,6 +1007,8 @@ export class NodeRuntime implements P2PRuntime {
               // Refused by THIS workspace. The connection belongs to the
               // device, not to a workspace, and another one may be
               // replicating over it, so only the channel closes (#525).
+              // Told why first: the messages go ahead of the close.
+              for (const why of auth.refusal?.(conn.remotePublicKey as Uint8Array) ?? []) refusedMessage.send(why);
               closeChannel();
             }
           })
@@ -1019,6 +1025,19 @@ export class NodeRuntime implements P2PRuntime {
         if (bytes.length > MAX_WELCOME_BYTES) return;
         if (verified) deliverWelcome(bytes);
         else if (heldWelcome === null) heldWelcome = bytes;
+      },
+    });
+
+    // Why this device was refused or dropped, sent by the peer that did it.
+    const refusedMessage = channel.addMessage({
+      encoding: c.raw,
+      onmessage: (bytes: Uint8Array) => {
+        if (bytes.length > MAX_WELCOME_BYTES) return;
+        try {
+          auth.onRefused?.(conn.remotePublicKey as Uint8Array, bytes);
+        } catch {
+          /* the receiver's to judge; it changes nothing here */
+        }
       },
     });
 
@@ -1216,11 +1235,22 @@ export class NodeRuntime implements P2PRuntime {
    * leave the logs flowing. Another workspace the same device belongs to
    * meets it again on its next round, and this one's gate refuses it then.
    */
-  private dropPeer(remotePublicKey: Uint8Array): void {
+  private dropPeer(remotePublicKey: Uint8Array, why: Uint8Array[]): void {
     const key = hex(remotePublicKey);
     for (const conn of [...this.peers]) {
       const remote = (conn as { remotePublicKey?: Uint8Array }).remotePublicKey;
       if (remote === undefined || hex(remote) !== key) continue;
+      // Told why first, as far as a connection about to end can be. If it
+      // does not arrive, the device's next connection is refused at the gate,
+      // which tells it on a channel that stays open long enough.
+      const tell = this.tellRefused.get(conn);
+      for (const bytes of why) {
+        try {
+          tell?.(bytes);
+        } catch {
+          /* already gone */
+        }
+      }
       try {
         conn.destroy();
       } catch {

@@ -297,7 +297,21 @@ export interface ConnectionAuth {
    * receiving writes, until it next reconnects. Called once when the runtime
    * starts; returns what stops it. Absent never drops anyone.
    */
-  watchAdmitted?(drop: (remotePublicKey: Uint8Array) => void): () => void;
+  watchAdmitted?(drop: (remotePublicKey: Uint8Array, why: Uint8Array[]) => void): () => void;
+  /**
+   * Why a connection was refused, for the peer that was: sent to it before
+   * its channel closes, one message each. The workspace sends the signed
+   * revocations its chain runs through, so a revoked device learns it was
+   * revoked even though it is cut off before that block replicates to it.
+   * Called after `verify` returns false. Absent, or empty, sends nothing.
+   */
+  refusal?(remotePublicKey: Uint8Array): Uint8Array[];
+  /**
+   * Receives what a peer sent as its reason for refusing or dropping this
+   * device. Unverified as it arrives: the receiver checks it before believing
+   * it. Absent ignores reasons.
+   */
+  onRefused?(remotePublicKey: Uint8Array, why: Uint8Array): void;
   /**
    * Receives what a connection sent as its welcome, only once that
    * connection's proof has verified. Absent ignores welcomes.
