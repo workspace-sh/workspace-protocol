@@ -15,7 +15,7 @@ Two devices sometimes cannot connect, and joins wait.
 - Support both serverless and VPS hosting for a Lighthouse. Cloudflare is the preferred serverless host.
 - Use Holepunch's published options and modules without forking them.
 - A relay is a third machine both devices can reach, so the tethered case is covered whatever its cause.
-- Capped public relays come later, if funded.
+- Capped public relays may come later.
 
 ### Decided, 15 Nov 2026
 
