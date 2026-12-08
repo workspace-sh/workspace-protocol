@@ -379,8 +379,8 @@ These are not decided, and aren't built.
   `createdAt` and `formatVersion`. A manifest pointing at other logs or another
   topic is refused, so a member cannot hand someone a folder whose manifest
   points at logs the member wrote.
-- **Format 2, no migration.** Workspace is pre-alpha; folders made before are
-  refused with a message to recreate them.
+- **One format, no migration.** Workspace is pre-alpha: every app follows
+  `develop`, and a folder is never refused for its format number.
 
 The spec records the result in `workspace-format.md` § manifest.json and
 § attestation.json (#56).

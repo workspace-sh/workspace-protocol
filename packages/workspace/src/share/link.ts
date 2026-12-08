@@ -76,7 +76,7 @@ export function decodeShareLink(text: string): ShareLink {
   } catch {
     throw new ShareLinkError('this is not a share link');
   }
-  if (body.v !== 1) throw new ShareLinkError('this share link is from a newer version');
+  if (body.v !== 1) throw new ShareLinkError('this is not a share link');
   const relay = body.r;
   if (typeof relay !== 'string' || !/^wss?:\/\//.test(relay)) throw new ShareLinkError("the link's relay is not readable");
   const sharer = fromB64url(body.s, 'sharer');
