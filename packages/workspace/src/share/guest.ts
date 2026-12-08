@@ -54,6 +54,10 @@ export interface SharedFiles {
    */
   onMoved(listener: (from: string, to: string) => void): () => void;
   onClosed(listener: (reason: ClosedReason) => void): () => void;
+  /** Try to come back now, if the connection is down: the page has just come back to the front, say. */
+  reconnectNow(): void;
+  /** Hear when the connection drops and is being tried again (`false`), and when it is back (`true`). Returns a stop. */
+  onConnected(listener: (connected: boolean) => void): () => void;
   /** Leave the share. */
   close(): void;
 }
@@ -112,6 +116,7 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   const changedListeners = new Set<(path: string) => void>();
   const movedListeners = new Set<(from: string, to: string) => void>();
   const closedListeners = new Set<(reason: ClosedReason) => void>();
+  const connectedListeners = new Set<(connected: boolean) => void>();
   let closedWith: ClosedReason | null = null;
   let leaving = false;
   let counter = 0;
@@ -214,17 +219,55 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     for (const listener of closedListeners) listener(reason);
   }
 
+  // Waiting between tries to come back; `reconnectNow` cuts it short.
+  let wake: (() => void) | null = null;
+  const pause = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(done, ms);
+      function done() {
+        clearTimeout(timer);
+        wake = null;
+        resolve();
+      }
+      wake = done;
+    });
+
+  /**
+   * The connection dropped. A page left in the background, a phone that
+   * slept or a moment without signal all end a connection, and none of them
+   * ends the share: it is tried again for as long as the page is open, sooner
+   * at first, then every half a minute, until the sharer says the link is
+   * over (turned off, expired, revoked) or it expires here. Requests made
+   * meanwhile wait for it rather than fail. Once back, everything this page
+   * read is told as changed, since anything could have changed while it was
+   * away.
+   */
   async function dropped(told: ClosedReason | null): Promise<void> {
     if (closedWith || leaving) return;
     if (told) return finish(told);
-    const again = open(opts.reconnectMs ?? 20_000);
-    current = again;
-    again.catch(() => {});
-    try {
-      await again;
-    } catch (error) {
-      const reason = error instanceof ShareUnavailable ? error.reason : 'offline';
-      finish(reason === 'unreadable' || reason === 'in-use' ? 'offline' : reason);
+    let settle!: (session: Session) => void;
+    const back = new Promise<Session>((resolve) => (settle = resolve));
+    current = back;
+    for (const listener of connectedListeners) listener(false);
+    let delay = 1_000;
+    for (;;) {
+      if (closedWith || leaving) return;
+      if (link.expiresAt !== null && now() >= link.expiresAt) return finish('expired');
+      try {
+        const session = await open(opts.reconnectMs ?? 20_000);
+        if (closedWith || leaving) return void session.conn.destroy();
+        current = Promise.resolve(session);
+        settle(session);
+        for (const listener of connectedListeners) listener(true);
+        for (const path of [...seen.keys()]) for (const listener of changedListeners) listener(path);
+        return;
+      } catch (error) {
+        const reason = error instanceof ShareUnavailable ? error.reason : 'offline';
+        // Only the sharer's own word ends it; not being reachable just now does not.
+        if (reason !== 'offline' && reason !== 'unreadable' && reason !== 'in-use') return finish(reason);
+      }
+      await pause(delay);
+      delay = Math.min(delay * 2, 30_000);
     }
   }
 
@@ -365,6 +408,13 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     root: '',
     get access() {
       return access;
+    },
+    reconnectNow() {
+      wake?.();
+    },
+    onConnected(listener) {
+      connectedListeners.add(listener);
+      return () => connectedListeners.delete(listener);
     },
     onChanged(listener) {
       changedListeners.add(listener);
