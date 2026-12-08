@@ -1,5 +1,10 @@
 // Abstract transport layer for the JSON-RPC IPC channel.
 //
+// Named `transport-contract`, not `transport`: a consumer resolving with
+// platform suffixes (the macOS app's `moduleSuffixes: ['.macos', …]`, Metro's
+// platform extensions) turned `./transport.ts` imported from
+// `transport.macos.ts` back into `transport.macos.ts` itself (#519).
+//
 // SpawnedRuntime is protocol-only: it doesn't care whether the child process
 // was spawned via child_process.spawn (Node/test path) or NSTask
 // (macOS TurboModule path). Each platform provides a Transport that handles

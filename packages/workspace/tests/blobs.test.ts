@@ -29,6 +29,7 @@ import {
   writeBlob,
   Workspace,
 } from '../src/index.ts';
+import { fakeBases } from './fake-base.ts';
 
 // Same shared-backing fake as workspace.test.ts: createLog on peer A and
 // openLog(sameKey) on peer B see the same blocks.
@@ -69,11 +70,17 @@ function makeRuntimeFactory() {
   const factory = async (opts: CreateRuntimeOptions): Promise<P2PRuntime> => {
     const did: Did = opts.identitySeed ? didFromSeed(opts.identitySeed) : ('did:key:zFake' as Did);
     return {
+      ...fakeBases(did),
       async ready() {},
       did() {
         return did;
       },
-      async createLog() {
+      async createLog(name?: string) {
+        if (name !== undefined) {
+          const key = `named-${did}-${name}`;
+          if (!store.has(key)) store.set(key, { blocks: [], listeners: new Set() });
+          return viewOf(key, true);
+        }
         const key = `log${counter++}`.padEnd(8, '0');
         store.set(key, { blocks: [], listeners: new Set() });
         return viewOf(key, true);

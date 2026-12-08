@@ -76,7 +76,9 @@ declare module 'protomux' {
   class Protomux {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     static from(stream: any): Protomux;
-    createChannel(opts: { protocol: string }): Channel | null;
+    createChannel(opts: { protocol: string; onclose?: () => void }): Channel | null;
+    /** Call `notify` when the remote opens `protocol`, so a channel is made only then. */
+    pair(opts: { protocol: string; id?: Uint8Array | null }, notify: () => void): void;
   }
   export default Protomux;
 }
@@ -117,3 +119,6 @@ declare module 'hypercore/lib/messages.js' {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   export const wire: { data: any; [k: string]: any };
 }
+
+declare module 'autobase';
+declare module 'protomux-wakeup';

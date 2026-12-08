@@ -18,73 +18,229 @@
 //      and would reject every request RemoteWorkspace sends (#243). The
 //      script also needs --preset mobile (ios-arm64 alone excludes the
 //      simulator) and --imports, for the builtins node_modules reaches for.
-//      Pass the resulting bytes as `bundle`; the caller owns asset loading,
-//      which differs between Expo, bare React Native, and a test harness.
+//      The caller owns asset loading (`loadBundle`), which differs between
+//      Expo, bare React Native, and a test harness.
 //   3. `storage` is REQUIRED, as on macOS — see docs/format/workspace-format.md
 //      invariant 4: corestore storage must never default into a folder that
 //      might be cloud-synced.
 
+import { deviceRelaysParam } from '../relays.ts';
 import { BareTransport, type BareWorklet } from '@workspace.sh/p2p-runtime/ipc/ios';
 import { RemoteWorkspace } from './remote-base.ts';
-import type { BootstrapNode } from './protocol.ts';
+import type { AskStage, BootstrapNode, JoinStage, WireGrant } from './protocol.ts';
 
 /** Bytes of a `bare-pack` bundle, or a path/source string the host resolves. */
 export type WorkletBundle = ArrayBuffer | Uint8Array | string;
 
-export interface RemoteWorkspaceMobileCreateOptions {
+/**
+ * How to start the worklet, when one is needed. Called only when no worklet is
+ * running: every open workspace shares one (see below), so a host builds a
+ * `new Worklet()` here rather than per call.
+ */
+export interface WorkletSource {
+  /** Returns a `new Worklet()` from `react-native-bare-kit`. */
+  createWorklet: () => BareWorklet;
+  /** The packed bundle, loaded only when the worklet starts. */
+  loadBundle: () => Promise<WorkletBundle>;
+}
+
+export interface RemoteWorkspaceMobileCreateOptions extends WorkletSource {
   folder: string;
   name?: string;
+  /** Fixes the workspace's root identity. Omit for a random one, as every real caller should (#317). */
   rootSeed?: Uint8Array;
+  /** The creator's device identity. Not the same thing as `rootSeed`. */
+  identitySeed?: Uint8Array;
   storage: string;
   /** Private DHT bootstrap nodes. Omit for the public DHT (production). */
   bootstrap?: BootstrapNode[];
-  /** A `new Worklet()` from `react-native-bare-kit`. */
-  worklet: BareWorklet;
-  bundle: WorkletBundle;
 }
 
-export interface RemoteWorkspaceMobileOpenOptions {
+export interface RemoteWorkspaceMobileOpenOptions extends WorkletSource {
+  folder: string;
+  identitySeed: Uint8Array;
+  /** The workspace's root seed, on the device that created it: the handle is then an admin. */
+  rootSeed?: Uint8Array;
+  storage: string;
+  bootstrap?: BootstrapNode[];
+}
+
+export interface RemoteWorkspaceMobileJoinOptions extends WorkletSource {
+  /** `workspace://v1/<id>`, as any member shares it. */
+  link: string;
+  /** Where to make the workspace folder. */
   folder: string;
   identitySeed: Uint8Array;
   storage: string;
   bootstrap?: BootstrapNode[];
-  worklet: BareWorklet;
-  bundle: WorkletBundle;
+  /** This device's grant, when a linked device already made one: the DHT is not asked. */
+  grant?: WireGrant;
+  /** How long to look for this device's grant and for a member to let it in. */
+  timeoutMs?: number;
+  /** How long to wait for a member once the grant is found; `null` waits until `signal` aborts. */
+  waitForMemberMs?: number | null;
+  /** Told each stage as the join reaches it (#499). */
+  onProgress?: (stage: JoinStage) => void;
+  /** Aborting stops the join with `JOIN_CANCELLED` (#499). */
+  signal?: AbortSignal;
+}
+
+export interface RemoteWorkspaceMobileAskOptions extends WorkletSource {
+  /** `workspace://v1/<id>`: the plain link, no invite needed. */
+  link: string;
+  /** Where to make the workspace folder. */
+  folder: string;
+  identitySeed: Uint8Array;
+  /** What to call this device in the request. The asker's own words. */
+  name: string;
+  /** A bearer invite from the link's `#invite=` fragment, in the link's own spelling. See remote.macos.ts. */
+  invite?: string;
+  /** Ask into a copy of this workspace already in `folder`, keeping its documents. See WorkspaceAskOptions. */
+  again?: boolean;
+  storage: string;
+  bootstrap?: BootstrapNode[];
+  /** How long to wait for an admin to accept. Default: ten minutes. */
+  timeoutMs?: number;
+  onStage?: (stage: AskStage) => void;
+  /** The six digits, the moment they exist. */
+  onCode?: (code: string) => void;
+  /** Aborting stops the ask with `JOIN_CANCELLED`. */
+  signal?: AbortSignal;
+}
+
+// ---------------------------------------------------------------------------
+// One worklet, many workspaces
+// ---------------------------------------------------------------------------
+//
+// As on macOS (#530): the worklet holds every open workspace, keyed by handle,
+// over one swarm and one device keypair. A worklet per workspace would put two
+// swarms with the same device key on the network, and each gate would refuse
+// and destroy the other's connection (#525). The worklet outlives any single
+// workspace and goes with the app.
+
+let shared: BareTransport | null = null;
+let starting: Promise<BareTransport> | null = null;
+
+async function sharedTransport(source: WorkletSource): Promise<BareTransport> {
+  // A worklet that has ended is not reusable; start a new one rather than
+  // failing every later call until the app restarts.
+  if (shared !== null && !shared.closed) return shared;
+  // Concurrent opens must not start two worklets.
+  if (starting !== null) return starting;
+
+  starting = (async () => {
+    try {
+      const transport = new BareTransport({ worklet: source.createWorklet() });
+      await transport.start(await source.loadBundle());
+      shared = transport;
+      return transport;
+    } finally {
+      starting = null;
+    }
+  })();
+  return starting;
+}
+
+/** End the shared worklet, for tests and for a deliberate teardown. Not called on workspace close. */
+export async function closeSharedTransport(): Promise<void> {
+  const transport = shared;
+  shared = null;
+  starting = null;
+  if (transport !== null && !transport.closed) await transport.close();
 }
 
 function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += bytes[i]!.toString(16).padStart(2, '0');
+  return s;
 }
 
-export async function createWorkspace(
-  opts: RemoteWorkspaceMobileCreateOptions,
-): Promise<RemoteWorkspace> {
-  const transport = new BareTransport({ worklet: opts.worklet });
-  await transport.start(opts.bundle);
-  return RemoteWorkspace.fromTransport(transport, {
-    method: 'wsCreate',
-    folder: opts.folder,
-    name: opts.name,
-    storage: opts.storage,
-    rootSeedHex: opts.rootSeed ? bytesToHex(opts.rootSeed) : undefined,
-    bootstrap: opts.bootstrap,
-  });
+export async function createWorkspace(opts: RemoteWorkspaceMobileCreateOptions): Promise<RemoteWorkspace> {
+  const transport = await sharedTransport(opts);
+  return RemoteWorkspace.fromTransport(
+    transport,
+    {
+      method: 'wsCreate',
+      ...deviceRelaysParam(),
+      folder: opts.folder,
+      name: opts.name,
+      storage: opts.storage,
+      rootSeedHex: opts.rootSeed ? bytesToHex(opts.rootSeed) : undefined,
+      identitySeedHex: opts.identitySeed ? bytesToHex(opts.identitySeed) : undefined,
+      bootstrap: opts.bootstrap,
+    },
+    // Shared: closing this workspace must not end the worklet.
+    false,
+  );
 }
 
-export async function openWorkspace(
-  opts: RemoteWorkspaceMobileOpenOptions,
-): Promise<RemoteWorkspace> {
-  const transport = new BareTransport({ worklet: opts.worklet });
-  await transport.start(opts.bundle);
-  return RemoteWorkspace.fromTransport(transport, {
-    method: 'wsOpen',
-    folder: opts.folder,
-    storage: opts.storage,
-    identitySeedHex: bytesToHex(opts.identitySeed),
-    bootstrap: opts.bootstrap,
-  });
+export async function openWorkspace(opts: RemoteWorkspaceMobileOpenOptions): Promise<RemoteWorkspace> {
+  const transport = await sharedTransport(opts);
+  return RemoteWorkspace.fromTransport(
+    transport,
+    {
+      method: 'wsOpen',
+      ...deviceRelaysParam(),
+      folder: opts.folder,
+      storage: opts.storage,
+      identitySeedHex: bytesToHex(opts.identitySeed),
+      rootSeedHex: opts.rootSeed ? bytesToHex(opts.rootSeed) : undefined,
+      bootstrap: opts.bootstrap,
+    },
+    false,
+  );
+}
+
+/** Join a workspace from its link, in the shared worklet. See `Workspace.join`. */
+export async function joinWorkspace(opts: RemoteWorkspaceMobileJoinOptions): Promise<RemoteWorkspace> {
+  const transport = await sharedTransport(opts);
+  return RemoteWorkspace.join(
+    transport,
+    {
+      method: 'wsJoin',
+      ...deviceRelaysParam(),
+      link: opts.link,
+      folder: opts.folder,
+      storage: opts.storage,
+      identitySeedHex: bytesToHex(opts.identitySeed),
+      bootstrap: opts.bootstrap,
+      ...(opts.grant ? { grant: opts.grant } : {}),
+      timeoutMs: opts.timeoutMs,
+      ...(opts.waitForMemberMs !== undefined ? { waitForMemberMs: opts.waitForMemberMs } : {}),
+    },
+    {
+      ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    },
+    false,
+  );
+}
+
+/** Ask to join a workspace this device has only the link for, in the shared worklet. See `Workspace.askToJoin`. */
+export async function askToJoinWorkspace(opts: RemoteWorkspaceMobileAskOptions): Promise<RemoteWorkspace> {
+  const transport = await sharedTransport(opts);
+  return RemoteWorkspace.askToJoin(
+    transport,
+    {
+      method: 'wsAskToJoin',
+      ...deviceRelaysParam(),
+      link: opts.link,
+      folder: opts.folder,
+      name: opts.name,
+      storage: opts.storage,
+      identitySeedHex: bytesToHex(opts.identitySeed),
+      bootstrap: opts.bootstrap,
+      timeoutMs: opts.timeoutMs,
+      ...(opts.invite === undefined ? {} : { invite: opts.invite }),
+      ...(opts.again === true ? { again: true } : {}),
+    },
+    {
+      ...(opts.onStage ? { onStage: opts.onStage } : {}),
+      ...(opts.onCode ? { onCode: opts.onCode } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    },
+    false,
+  );
 }
 
 export { RemoteWorkspace } from './remote-base.ts';

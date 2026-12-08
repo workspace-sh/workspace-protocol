@@ -52,6 +52,9 @@ export function encryptedLog(log: Log, key: Uint8Array): Log {
     get length(): number {
       return log.length;
     },
+    get unshared(): number | undefined {
+      return log.unshared;
+    },
     get contiguousLength(): number | undefined {
       return log.contiguousLength;
     },
@@ -67,5 +70,8 @@ export function encryptedLog(log: Log, key: Uint8Array): Log {
     close(): Promise<void> {
       return log.close();
     },
+    // Lengths and downloads are the same sealed or not: passed straight through.
+    ...(log.keepDownloaded ? { keepDownloaded: (cb: () => void) => log.keepDownloaded!(cb) } : {}),
+    ...(log.catchUp ? { catchUp: () => log.catchUp!() } : {}),
   };
 }

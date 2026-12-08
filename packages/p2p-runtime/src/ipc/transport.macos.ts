@@ -9,7 +9,7 @@
 
 import { NativeEventEmitter } from 'react-native';
 import NativeP2PRuntime from './NativeP2PRuntime.ts';
-import type { Transport } from './transport.ts';
+import type { Transport } from './transport-contract.ts';
 
 export class MacOSTransport implements Transport {
   private emitter: NativeEventEmitter;

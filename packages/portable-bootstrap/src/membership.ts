@@ -5,18 +5,18 @@
 // peer rejects swarm connections from anyone who cannot present a current,
 // valid UCAN proving workspace membership.
 //
-// The security hinges on binding the presented UCAN to the actual connection.
-// Hyperswarm's Noise handshake cryptographically authenticates each peer's
-// static public key — so the accepting side KNOWS the remote peer controls
-// `remotePublicKey`. We derive the peer's DID from that key and require the
-// presented UCAN's audience to equal it. A UCAN sniffed off someone else's
-// connection is useless: its audience won't match the replayer's authenticated
-// key. No separate challenge-response needed — the handshake is the challenge.
+// The peer presents a UCAN invocation of `/workspace/files/read/connect`
+// (https://github.com/ucan-wg/invocation), proven by its membership chain.
+// Hyperswarm's Noise handshake authenticates each peer's static key, so the
+// accepting side knows who is on the other end: the invocation must be signed
+// by that key, name the accepting peer as its executor, expire within a
+// minute, and never be seen twice. One sniffed off another connection names
+// another issuer and another executor.
 //
 // This module is pure and transport-agnostic: it decides accept/reject given
 // an authenticated key + a presented proof. The runtime wires it into the
 // connection handler (sending/receiving proofs over the wire, calling
-// verifyMembership, replicating only on a positive verdict). Keeping the
+// presentMembership and verifyMembership, replicating only on a positive verdict). Keeping the
 // decision logic here — independent of Hyperswarm — makes it fully testable
 // without a network.
 //
@@ -24,53 +24,84 @@
 // docs/security/threat-model.md.
 
 import {
-  fromBytes as ucanFromBytes,
-  validateDelegation,
-  type RootForResource,
-  type CapabilityDescriptor,
+  chainFor,
+  checkInvocation,
+  invocationContainer,
+  invoke,
+  readChains,
+  type IsRevoked,
+  type Principal,
+  type ReplayStore,
 } from '@workspace.sh/ucan-boundary';
 import { didFromPublicKey, type Did } from '@workspace.sh/p2p-runtime';
 
-/**
- * What a connecting peer presents to prove membership. Today: the UCAN
- * delegation (audience == the peer's DID) that the peer holds from their
- * bundle envelope or a key delivery. Wrapped in a struct so the proof can
- * grow later (e.g. a signed connection nonce) without changing call sites.
- */
-export interface MembershipProof {
-  /** Serialised UCAN delegation bytes (as produced by `toBytes`). */
-  ucan: Uint8Array;
-}
+/** The command a peer invokes to be let in to a workspace's swarm. */
+export const CONNECT = '/workspace/files/read/connect';
 
-/** Build a membership proof from a peer's UCAN delegation bytes. */
-export function createMembershipProof(ucanBytes: Uint8Array): MembershipProof {
-  return { ucan: ucanBytes };
+/** How long a connect invocation lives, in seconds: long enough to cross a slow link, too short to be worth stealing. */
+export const CONNECT_TTL = 60;
+
+/**
+ * What a connecting peer presents: a `/workspace/files/read/connect` invocation, signed
+ * by its own key, naming the peer it is connecting to, with the chain that
+ * makes it a member as its proofs, in one UCAN container.
+ */
+export async function presentMembership(input: {
+  /** This peer. */
+  self: Principal;
+  /** Its membership: the chain from the workspace root to its own DID, as a container. */
+  membership: Uint8Array;
+  rootDid: Did;
+  /** The remote peer's Noise key, authenticated by the handshake: the invocation names it. */
+  remotePublicKey: Uint8Array;
+  /** Whole seconds since epoch. */
+  now?: number;
+}): Promise<Uint8Array> {
+  const proofs = input.self.did() === input.rootDid ? [] : chainFor(await readChains(input.membership), CONNECT);
+  if (proofs === undefined) throw new Error('this membership does not let its holder connect');
+  const now = input.now ?? Math.floor(Date.now() / 1000);
+  const inv = await invoke({
+    issuer: input.self,
+    audience: didFromPublicKey(input.remotePublicKey),
+    subject: input.rootDid,
+    cmd: CONNECT,
+    proofs,
+    expiration: now + CONNECT_TTL,
+    now,
+  });
+  return invocationContainer(inv);
 }
 
 export interface VerifyMembershipInput {
-  /** The proof the connecting peer presented. */
-  proof: MembershipProof;
+  /** What the connecting peer presented: a connect invocation in a container. */
+  proof: Uint8Array;
   /**
    * The remote peer's Noise static public key (32-byte ed25519), as
    * authenticated by the Hyperswarm handshake. This is the trust anchor —
-   * the handshake proves the peer controls the matching secret key.
+   * the handshake proves the peer controls the matching secret key, and the
+   * invocation must be signed by that key.
    */
   remotePublicKey: Uint8Array;
-  /** The workspace root DID — the canIssue authority the chain must reach. */
+  /** The workspace root DID: the subject the chain must start at. */
   rootDid: Did;
+  /** This peer: the executor the invocation must name. */
+  self: Did;
+  /** Remembers the invocations already accepted, so a copied one is refused. */
+  replayStore: ReplayStore;
   /**
-   * This workspace's resource URI (`workspace://v1/<id>`). The proof admits a
-   * peer only if the capability it grants names this resource.
+   * Whether a delegation, by CID, has been revoked (a `/ucan/revoke` on the
+   * key delivery log). Any chain through a revoked delegation is refused.
+   *
+   * REQUIRED, and deliberately not defaulted. A caller with no revocations to
+   * check passes `() => false`, which is a statement; leaving it out would be
+   * an omission, and the two are indistinguishable once the compiler stops
+   * asking. An optional field on this path fails open: a call site that forgot
+   * it would admit revoked members and type-check perfectly
+   * (workspace-sh/workspace#548, and #536 for the same shape elsewhere).
    */
-  resource: string;
+  isRevoked: IsRevoked;
   /** Override "now" in whole seconds — for tests. */
   now?: number;
-  /**
-   * Optional revocation check. Returns true if the given DID has been
-   * revoked (e.g. it appears in a revocation block on the key delivery log).
-   * A revoked peer is rejected even with an otherwise-valid UCAN.
-   */
-  isRevoked?: (did: Did) => boolean;
 }
 
 export interface MembershipVerdict {
@@ -78,8 +109,10 @@ export interface MembershipVerdict {
   ok: boolean;
   /** The verified member DID (derived from the authenticated key). Set iff ok. */
   did?: Did;
-  /** The capability the membership UCAN grants. Set iff ok. */
-  capability?: CapabilityDescriptor;
+  /** Every DID the membership passed through: the root, each holder, the member. Set iff ok. */
+  holders?: Did[];
+  /** The CID of every delegation the membership rests on, root first. Set iff ok. */
+  proofs?: string[];
   /** Human-readable rejection reason. Set iff !ok. */
   reason?: string;
 }
@@ -87,68 +120,36 @@ export interface MembershipVerdict {
 /**
  * Decide whether to accept a connection from a peer presenting `proof`.
  *
- * Steps, in order (cheapest / most decisive first):
  *   1. Derive the peer's DID from the authenticated Noise key.
- *   2. Require the proof's UCAN audience to equal that DID — this is the
- *      binding that defeats replay of a sniffed UCAN.
- *   3. Reject if the DID is revoked.
- *   4. Validate the delegation chain terminates at the workspace root and is
- *      unexpired (UCAN expiry is whole-seconds — handled by the boundary).
- *   5. Require the granted capability to be a workspace capability on THIS
- *      workspace's resource.
+ *   2. Check the invocation as UCAN Invocation 1.0 asks: signatures, the
+ *      chain from this workspace's root, command coverage, times, revocation
+ *      and replay, naming this peer as its executor (ucan-boundary's
+ *      checkInvocation, on iso-ucan's Invocation.from).
+ *   3. Require it to be signed by the peer on the other end of this
+ *      connection: an invocation copied off another connection names its
+ *      own issuer, which this one did not authenticate.
  *
- * Never throws on a bad proof — returns `{ ok: false, reason }`. A malformed
- * proof is a rejection, not an exception, so the caller's connection handler
- * stays simple.
+ * Never throws on a bad proof — returns `{ ok: false, reason }`.
  */
-export async function verifyMembership(
-  input: VerifyMembershipInput,
-): Promise<MembershipVerdict> {
+export async function verifyMembership(input: VerifyMembershipInput): Promise<MembershipVerdict> {
   let peerDid: Did;
   try {
     peerDid = didFromPublicKey(input.remotePublicKey);
   } catch (err) {
     return { ok: false, reason: `bad remote key: ${(err as Error).message}` };
   }
-
-  let ucan;
-  try {
-    ucan = await ucanFromBytes(input.proof.ucan);
-  } catch (err) {
-    return { ok: false, reason: `undecodable proof: ${(err as Error).message}` };
-  }
-
-  if (ucan.meta.audience !== peerDid) {
-    // The presented credential was issued to a different DID than the one
-    // this connection authenticated. Classic replay attempt — reject.
-    return {
-      ok: false,
-      reason: `proof audience ${ucan.meta.audience} does not match connection identity ${peerDid}`,
-    };
-  }
-
-  if (input.isRevoked?.(peerDid)) {
-    return { ok: false, reason: `peer ${peerDid} is revoked` };
-  }
-
-  const rootForResource: RootForResource = () => input.rootDid;
-  const validation = await validateDelegation(ucan, {
-    rootForResource,
+  const checked = await checkInvocation(input.proof, {
+    audience: input.self,
+    subject: input.rootDid,
+    cmd: CONNECT,
+    maxTtl: CONNECT_TTL,
+    replayStore: input.replayStore,
+    isRevoked: input.isRevoked,
     ...(input.now !== undefined ? { now: input.now } : {}),
   });
-  if (!validation.ok) {
-    return { ok: false, reason: `UCAN validation failed: ${validation.error}` };
+  if (!checked.ok) return { ok: false, reason: `UCAN invocation refused: ${checked.error}` };
+  if (checked.invocation.issuer !== peerDid) {
+    return { ok: false, reason: `the invocation was signed by ${checked.invocation.issuer}, not by this connection's ${peerDid}` };
   }
-
-  // A valid chain to the root proves the root granted something. It admits to
-  // this workspace only when what it grants is this workspace.
-  const { can, with: granted } = validation.capability;
-  if (granted !== input.resource || !can.startsWith('workspace/')) {
-    return {
-      ok: false,
-      reason: `proof grants ${can} on ${granted}, not a workspace capability on ${input.resource}`,
-    };
-  }
-
-  return { ok: true, did: peerDid, capability: validation.capability };
+  return { ok: true, did: peerDid, holders: checked.holders, proofs: checked.proofs };
 }

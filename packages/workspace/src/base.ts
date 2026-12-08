@@ -1,0 +1,757 @@
+// The workspace's multi-writer base: who may write, decided in `apply`, and
+// the base dressed as the `Log` the rest of this package already reads.
+//
+// workspace-sh/workspace docs/internal/multi-writer-plan.md § 3 and § 6. In short:
+//
+//   - Every record that decides who may do what carries a UCAN invocation
+//     (https://github.com/ucan-wg/invocation) in a container, checked in
+//     `apply` against the workspace root on every device alike: admitting
+//     (`/workspace/manage/members/add`), removing, changing a role, the relay
+//     rule, a writer's `join` (`/workspace/files/edit/join`), a device saying
+//     whose it is, a live share. Authority is the invocation's chain to the
+//     root, never which log a block came from: an Admin's delegation works as
+//     the root's own. Each invocation is applied once, by CID.
+//   - An admitted member, once it holds K0_org, appends an optimistic `join`.
+//     The admin need not be online again after admitting someone.
+//   - A member that writes may vouch for another device (`device`): the block
+//     carries the device's delegations, issued by that member. The device
+//     becomes a member through it, joins the same way, and goes when the
+//     member that vouched for it is removed.
+//   - A writer may say whose device it is (`person`): its invocation, and the
+//     person's delegation to the device from the person's own workspace.
+//     Nothing is taken on the writer's word.
+//   - `apply` reads no clock: times are checked where a token is made and at
+//     the gate, and revocations at the gate.
+//   - Everything `apply` reads is in `nodes` or the views: Autobase undoes and
+//     reapplies it when new blocks reorder old ones.
+//
+// Blocks are tagged with one byte: DATA for a document entry (what `write`
+// takes), SYSTEM for the JSON records above. The base is encrypted with
+// K0_org as a whole, so nothing here seals anything.
+
+import b4a from 'b4a';
+import type { RelayDescription } from './relays.ts';
+
+import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
+import {
+  chainFor,
+  checkChain,
+  checkInvocation,
+  invocationContainer,
+  invoke,
+  readChains,
+  type Principal,
+} from '@workspace.sh/ucan-boundary';
+
+const DATA = 0;
+const SYSTEM = 1;
+
+// A data block as the view keeps it: AUTHORED, the 32-byte key of the writer
+// whose log it came from, then the entry. The key is Autobase's (`node.from`),
+// not anything the entry says, so no writer can pass as another. An entry
+// starts with `{`, so a view built before this reads as it was: unattributed.
+const AUTHORED = 0xa1;
+const KEY_BYTES = 32;
+
+/** The longest name a device may give itself, in characters. */
+export const DEVICE_NAME_MAX = 64;
+
+/**
+ * What a member may do. An editor reads and writes; a viewer only reads.
+ * A member admitted with no role is an editor, as every member was before
+ * roles. A device a member vouched for has that member's role.
+ */
+export type Role = 'editor' | 'viewer';
+
+const isRole = (v: unknown): v is Role => v === 'editor' || v === 'viewer';
+
+/** A record in the system view, and the system blocks that make them. */
+export type SystemRecord =
+  /** `via` is the member that vouched for this device; absent when the admin admitted it. */
+  /** `membership`: for a vouched device, the delegations its member gave it (a container, base64), so they can be revoked. */
+  | { t: 'member'; did: Did; via?: Did; role?: Role; cid?: string; membership?: string }
+  | { t: 'remove'; did: Did; cid?: string }
+  /** The admin sets what a member it admitted may do; the latest one counts. */
+  | { t: 'role'; did: Did; role: Role; cid?: string }
+  | { t: 'writer'; did: Did; key: LogKey; blobs?: LogKey }
+  /**
+   * What the device writing to `key` calls itself; the latest one counts.
+   * `at` is how long the data view was when it was applied: the entries from
+   * there on were written under this name, which is what History shows.
+   */
+  | { t: 'name'; key: LogKey; name: string; at: number }
+  /**
+   * The device writing to `key` is `did`, one of `person`'s, who goes by
+   * `name`; the latest one counts. A null `person` ends the binding: the
+   * device was unlinked, and what it writes from `at` on is its own.
+   */
+  | { t: 'person'; key: LogKey; did: Did; person: Did | null; name: string; at: number }
+  /**
+   * Whether members' devices may meet through relays for this workspace, and
+   * if `only` is given, through those relays alone (an organisation's own,
+   * say), never the ones a device lists itself; the
+   * admin's, the latest one counts. Absent, they may.
+   */
+  | { t: 'relays'; allow: boolean; only?: RelayDescription[]; cid?: string }
+  /**
+   * A live share (workspace#1088): what a member shared, with whom, and how,
+   * the latest one for an `id` counts. `madeBy` is the invocation's issuer.
+   */
+  | { t: 'share'; id: string; scope: { kind: 'file' | 'folder'; path: string }; access: 'view' | 'edit'; expiresAt: number | null; guest: Did; updatedAt: number; madeBy: Did; cid: string }
+  | {
+      t: 'unshare';
+      id: string;
+      updatedAt: number;
+      madeBy: Did;
+      cid: string;
+      /** The `/ucan/revoke` of each of the guest's delegations, as UCAN containers in base64: what stops its link on every member. */
+      revocations: string[];
+    };
+
+/** A record carrying the invocation that authorises it: a UCAN container, base64. */
+interface Authorised {
+  ucan: string;
+}
+
+const enc = (o: unknown): Uint8Array => b4a.from(JSON.stringify(o));
+
+function tagged(tag: number, body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(body.length + 1);
+  out[0] = tag;
+  out.set(body, 1);
+  return out;
+}
+
+function authored(from: LogKey, body: Uint8Array): Uint8Array {
+  const key = b4a.from(from, 'hex');
+  if (key.length !== KEY_BYTES) return body;
+  const out = new Uint8Array(1 + KEY_BYTES + body.length);
+  out[0] = AUTHORED;
+  out.set(key, 1);
+  out.set(body, 1 + KEY_BYTES);
+  return out;
+}
+
+/** A data view block: its entry, and the writer key it came from when the view recorded one. */
+export function unwrapData(stored: Uint8Array): { bytes: Uint8Array; by?: LogKey } {
+  if (stored.length <= KEY_BYTES || stored[0] !== AUTHORED) return { bytes: stored };
+  return {
+    bytes: stored.subarray(1 + KEY_BYTES),
+    by: b4a.toString(stored.subarray(1, 1 + KEY_BYTES), 'hex'),
+  };
+}
+
+/** A device name as kept: one line, trimmed, at most DEVICE_NAME_MAX characters; empty for none. */
+export function cleanDeviceName(name: unknown): string {
+  if (typeof name !== 'string') return '';
+  return [...name.replace(/\s+/g, ' ').trim()].slice(0, DEVICE_NAME_MAX).join('');
+}
+
+/**
+ * Who may sign a record: the root, on its own authority, or a member with its
+ * delegations from the root (an Admin's `/workspace`, a Manager's
+ * `/workspace/manage`, a Collaborator's `/workspace/files`).
+ */
+export interface Signer {
+  principal: Principal;
+  /** Its delegations from the root, in a container; null for the root itself. */
+  membership: Uint8Array | null;
+}
+
+/** An invocation of `cmd` about the workspace `rootDid`, as a record carries it. */
+async function signed(signer: Signer, rootDid: Did, cmd: string, args: Record<string, unknown>): Promise<string> {
+  let proofs: readonly import('@workspace.sh/ucan-boundary').Delegated[] = [];
+  if (signer.principal.did() !== rootDid) {
+    const chain = signer.membership ? chainFor(await readChains(signer.membership), cmd) : undefined;
+    if (!chain) throw new Error(`this device may not ${cmd} in this workspace`);
+    proofs = chain;
+  }
+  // Recorded for good: the log decides, and `apply` reads no clock.
+  const inv = await invoke({ issuer: signer.principal, subject: rootDid, cmd, args, proofs, expiration: null });
+  return b4a.toString(invocationContainer(inv), 'base64');
+}
+
+/**
+ * The invocation a record carries, when it is a valid one of `cmd` about this
+ * workspace: its issuer, arguments, CID and chain. Checked as the gate checks
+ * one, but with no clock (`apply` reads none) and no revocations (they are in
+ * another log; the gate refuses a revoked device at its next connection).
+ */
+async function authorised(
+  block: { ucan?: unknown },
+  rootDid: Did,
+  cmd: string,
+): Promise<{ issuer: Did; args: Record<string, unknown>; cid: string; holders: Did[] } | null> {
+  if (typeof block.ucan !== 'string') return null;
+  const checked = await checkInvocation(b4a.from(block.ucan, 'base64'), { audience: rootDid, subject: rootDid, cmd, now: 0 });
+  if (!checked.ok) return null;
+  return { issuer: checked.invocation.issuer, args: checked.invocation.args, cid: checked.invocation.cid, holders: checked.holders };
+}
+
+/**
+ * Whether `cert` is `person`'s delegation to `did`, from the person's own
+ * workspace: its chain starts at the person key and ends at this device.
+ */
+async function certifies(cert: unknown, person: Did, did: Did): Promise<boolean> {
+  if (typeof cert !== 'string') return false;
+  try {
+    const chains = await readChains(b4a.from(cert, 'base64'));
+    for (const chain of chains) {
+      const leaf = chain.at(-1)!;
+      if (leaf.audience !== did) continue;
+      if ((await checkChain(chain, { holder: did, subject: person, cmd: leaf.cmd, now: 0 })).ok) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const isDid = (v: unknown): v is Did => typeof v === 'string' && v.startsWith('did:key:z');
+
+function parse(body: Uint8Array): Record<string, unknown> | null {
+  try {
+    const v = JSON.parse(b4a.toString(body));
+    return typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The system view's records, in order. */
+export async function systemRecords(base: MultiLog): Promise<SystemRecord[]> {
+  const out: SystemRecord[] = [];
+  for (let i = 0; i < base.systemLength; i++) {
+    const r = parse(await base.getSystem(i));
+    if (r !== null) out.push(r as SystemRecord);
+  }
+  return out;
+}
+
+/** What `membership` folds records into. */
+export interface Membership {
+  members: Set<Did>;
+  removed: Set<Did>;
+  writers: Map<Did, Array<{ key: LogKey; blobs?: LogKey }>>;
+  /** The member that vouched for a device, for each member the admin did not admit itself. */
+  via: Map<Did, Did>;
+  /** The role the admin gave each member it admitted. Absent is an editor. */
+  roles: Map<Did, Role>;
+  /** Whether devices may meet through relays for this workspace: the admin's last word, else yes. */
+  relaysAllowed: boolean;
+  /** The only relays devices may use for this workspace, when the admin named some; null for any. */
+  relaysOnly: RelayDescription[] | null;
+}
+
+/** What `did` may do: its own role, or for a vouched device the role of the member that vouched for it. */
+export function roleOf(state: Membership, did: Did): Role {
+  return state.roles.get(state.via.get(did) ?? did) ?? 'editor';
+}
+
+/** The devices `did` vouched for. */
+function vouchedBy(state: Membership, did: Did): Did[] {
+  return [...state.via].filter(([, by]) => by === did).map(([device]) => device);
+}
+
+/** Who is a member, who is removed, and each DID's writer keys, from records in order. */
+export function membership(records: readonly SystemRecord[]): Membership {
+  const members = new Set<Did>();
+  const removed = new Set<Did>();
+  const writers = new Map<Did, Array<{ key: LogKey; blobs?: LogKey }>>();
+  const via = new Map<Did, Did>();
+  const roles = new Map<Did, Role>();
+  const state: Membership = { members, removed, writers, via, roles, relaysAllowed: true, relaysOnly: null };
+  for (const r of records) {
+    if (r.t === 'member') {
+      members.add(r.did);
+      if (r.via) {
+        via.set(r.did, r.via);
+      } else {
+        via.delete(r.did);
+        removed.delete(r.did);
+        if (r.role) roles.set(r.did, r.role);
+        else roles.delete(r.did);
+      }
+    } else if (r.t === 'role') {
+      roles.set(r.did, r.role);
+      // A viewer's writer keys, and those of the devices it vouched for, were taken away.
+      if (r.role === 'viewer') for (const did of [r.did, ...vouchedBy(state, r.did)]) writers.delete(did);
+    } else if (r.t === 'remove') {
+      // What it vouched for goes with it.
+      for (const device of vouchedBy(state, r.did)) {
+        members.delete(device);
+        writers.delete(device);
+        via.delete(device);
+      }
+      removed.add(r.did);
+      writers.delete(r.did);
+      via.delete(r.did);
+    } else if (r.t === 'relays') {
+      state.relaysAllowed = r.allow;
+      state.relaysOnly = r.allow && r.only ? r.only : null;
+    } else if (r.t === 'writer') {
+      const list = writers.get(r.did) ?? [];
+      list.push({ key: r.key, ...(r.blobs ? { blobs: r.blobs } : {}) });
+      writers.set(r.did, list);
+    }
+  }
+  return state;
+}
+
+/**
+ * The workspace's `apply`. `baseKey` is read when a block is applied, never
+ * before: a new base learns its key only once it exists. `rootDid` is the
+ * workspace's root: every invocation a record carries must be about it.
+ */
+export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
+  return async (nodes, views, host) => {
+    // Read once per batch from the system view (small: one record per member
+    // and per writer), then kept in step with what this batch adds.
+    const records: SystemRecord[] = [];
+    for (let i = 0; i < views.system.length; i++) {
+      const r = parse(await views.system.get(i));
+      if (r !== null) records.push(r as SystemRecord);
+    }
+    const state = membership(records);
+    const bound = new Map<LogKey, Extract<SystemRecord, { t: 'person' }>>();
+    for (const r of records) if (r.t === 'person') bound.set(r.key, r);
+    const named = new Map<LogKey, string>();
+    for (const r of records) if (r.t === 'name') named.set(r.key, r.name);
+    // Each invocation counts once: one copied into a later block is not a second admission.
+    const applied = new Set<string>();
+    for (const r of records) if ('cid' in r && typeof r.cid === 'string') applied.add(r.cid);
+    const record = async (r: SystemRecord) => {
+      records.push(r);
+      if ('cid' in r && typeof r.cid === 'string') applied.add(r.cid);
+      await views.system.append(enc(r));
+    };
+    const authorisedOnce = async (block: Record<string, unknown>, cmd: string) => {
+      const a = await authorised(block, rootDid, cmd);
+      return a === null || applied.has(a.cid) ? null : a;
+    };
+
+    for (const node of nodes) {
+      const block = node.value;
+      if (block === null || block.length === 0) continue;
+      const body = block.subarray(1);
+      if (block[0] === DATA) {
+        // Only writers' blocks reach here unacknowledged; an optimistic data
+        // block from anyone else is never acknowledged, so never applied.
+        if (node.optimistic) continue;
+        await views.data.append(authored(node.from, body));
+        continue;
+      }
+      if (block[0] !== SYSTEM) continue;
+      const v = parse(body);
+      if (v === null) continue;
+
+      if (v.t === 'member' && !node.optimistic) {
+        const a = await authorisedOnce(v, MEMBERS_ADD);
+        if (a === null || !isDid(a.args.did)) continue;
+        const did = a.args.did;
+        const role = isRole(a.args.role) ? a.args.role : undefined;
+        state.members.add(did);
+        state.removed.delete(did);
+        state.via.delete(did);
+        if (role) state.roles.set(did, role);
+        else state.roles.delete(did);
+        await record({ t: 'member', did, ...(role ? { role } : {}), cid: a.cid });
+      } else if (v.t === 'relays' && !node.optimistic) {
+        const a = await authorisedOnce(v, SETTINGS_RELAYS);
+        if (a === null || typeof a.args.allow !== 'boolean') continue;
+        const allow = a.args.allow;
+        const only = allow && a.args.only !== undefined ? relayList(a.args.only) : null;
+        // A list that does not read as relays is refused whole, not trimmed.
+        if (only === undefined) continue;
+        if (state.relaysAllowed === allow && JSON.stringify(state.relaysOnly) === JSON.stringify(only)) continue;
+        state.relaysAllowed = allow;
+        state.relaysOnly = only;
+        await record({ t: 'relays', allow, ...(only ? { only } : {}), cid: a.cid });
+      } else if (v.t === 'role' && !node.optimistic) {
+        const a = await authorisedOnce(v, MEMBERS_ROLE);
+        if (a === null || !isDid(a.args.did) || !isRole(a.args.role)) continue;
+        const did = a.args.did;
+        const role = a.args.role;
+        // Only for a member admitted itself: a vouched device has the role of the member that vouched for it.
+        if (!state.members.has(did) || state.removed.has(did) || state.via.has(did)) continue;
+        if ((state.roles.get(did) ?? 'editor') === role) continue;
+        state.roles.set(did, role);
+        if (role === 'viewer') {
+          for (const d of [did, ...vouchedBy(state, did)]) {
+            for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
+            state.writers.delete(d);
+          }
+        }
+        await record({ t: 'role', did, role, cid: a.cid });
+      } else if (v.t === 'remove' && !node.optimistic) {
+        const a = await authorisedOnce(v, MEMBERS_REMOVE);
+        if (a === null || !isDid(a.args.did)) continue;
+        const did = a.args.did;
+        for (const d of [did, ...vouchedBy(state, did)]) {
+          for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
+          state.writers.delete(d);
+          state.via.delete(d);
+          if (d !== did) state.members.delete(d);
+        }
+        state.removed.add(did);
+        await record({ t: 'remove', did, cid: a.cid });
+      } else if (v.t === 'device' && !node.optimistic && isDid(v.did) && typeof v.membership === 'string') {
+        // A member vouches for another device. Never optimistic, so only a
+        // writer's block; the writer must be a member admitted itself, so what
+        // was vouched for cannot vouch on. The block carries the device's
+        // delegations, each issued by that member on its own chain.
+        const by = [...state.writers].find(([, keys]) => keys.some((w) => w.key === node.from))?.[0];
+        if (by === undefined || !state.members.has(by) || state.removed.has(by) || state.via.has(by)) continue;
+        if (state.members.has(v.did) || state.removed.has(v.did)) continue;
+        if (!(await delegatedBy(v.membership, by, v.did, rootDid))) continue;
+        state.members.add(v.did);
+        state.via.set(v.did, by);
+        await record({ t: 'member', did: v.did, via: by, membership: v.membership });
+      } else if (v.t === 'person' && !node.optimistic) {
+        // A device says whose it is, or that it is no one's: its own
+        // invocation, tying it to the log it writes to.
+        const a = await authorised(v, rootDid, ATTRIBUTE);
+        if (a === null || a.args.writerKey !== node.from || a.args.base !== baseKey()) continue;
+        const did = a.issuer;
+        const person = a.args.person;
+        const last = bound.get(node.from);
+        if (person === null) {
+          if (!last || last.person === null || last.did !== did) continue;
+          const r: SystemRecord = { t: 'person', key: node.from, did, person: null, name: '', at: views.data.length };
+          bound.set(node.from, r);
+          await record(r);
+          continue;
+        }
+        if (!isDid(person)) continue;
+        const name = cleanDeviceName(a.args.name);
+        if (last && last.did === did && last.person === person && last.name === name) continue;
+        if (!(await certifies(v.cert, person, did))) continue;
+        const r: SystemRecord = { t: 'person', key: node.from, did, person, name, at: views.data.length };
+        bound.set(node.from, r);
+        await record(r);
+      } else if (v.t === 'join') {
+        const a = await authorised(v, rootDid, JOIN);
+        if (a === null || a.args.base !== baseKey() || a.args.writerKey !== node.from) continue;
+        const did = a.issuer;
+        const blobs = typeof a.args.blobs === 'string' ? (a.args.blobs as LogKey) : undefined;
+        if (!state.members.has(did) || state.removed.has(did)) continue;
+        if (roleOf(state, did) !== 'editor') continue;
+        if ((state.writers.get(did) ?? []).some((w) => w.key === node.from)) continue;
+        await host.ackWriter(node.from);
+        await host.addWriter(node.from, { indexer: false });
+        state.writers.set(did, [...(state.writers.get(did) ?? []), { key: node.from, ...(blobs ? { blobs } : {}) }]);
+        await record({ t: 'writer', did, key: node.from, ...(blobs ? { blobs } : {}) });
+      } else if (v.t === 'share' && !node.optimistic) {
+        const a = await authorisedOnce(v, SHARE);
+        const share = parseShare(a?.args);
+        if (a === null || share === null) continue;
+        await record({ t: 'share', ...share, madeBy: a.issuer, cid: a.cid });
+      } else if (v.t === 'unshare' && !node.optimistic) {
+        const a = await authorisedOnce(v, SHARE);
+        if (a === null || typeof a.args.share !== 'string' || typeof a.args.updatedAt !== 'number') continue;
+        const made = [...records].reverse().find((r) => r.t === 'share' && r.id === a.args.share);
+        // Only whoever made the share, or the workspace's root, takes it back.
+        if (!made || (made.t === 'share' && made.madeBy !== a.issuer && a.issuer !== rootDid)) continue;
+        const revocations = Array.isArray(a.args.revoke) ? a.args.revoke.filter((r): r is string => typeof r === 'string') : [];
+        await record({ t: 'unshare', id: a.args.share, updatedAt: a.args.updatedAt, madeBy: a.issuer, cid: a.cid, revocations });
+      } else if (v.t === 'name' && !node.optimistic) {
+        // Never optimistic, so only a writer's block: a device names the log
+        // it writes to, and no other. A name it has already given records
+        // nothing: restating it each session costs nothing, and a client that
+        // restates it too often can't grow the log.
+        const name = cleanDeviceName(v.name);
+        if (named.get(node.from) === name) continue;
+        named.set(node.from, name);
+        await record({ t: 'name', key: node.from, name, at: views.data.length });
+      }
+    }
+  };
+}
+
+/** The commands records invoke (docs/permissions/roles-and-sharing.md § Grants). */
+export const MEMBERS_ADD = '/workspace/manage/members/add';
+export const MEMBERS_REMOVE = '/workspace/manage/members/remove';
+export const MEMBERS_ROLE = '/workspace/manage/members/role';
+export const SETTINGS_RELAYS = '/workspace/manage/settings/relays';
+export const JOIN = '/workspace/files/edit/join';
+export const ATTRIBUTE = '/workspace/files/edit/attribute';
+export const SHARE = '/workspace/files/share';
+
+/** Whether `membership` (base64 container) holds delegations to `did` issued by `by` on its own chains from the root. */
+async function delegatedBy(membership: string, by: Did, did: Did, rootDid: Did): Promise<boolean> {
+  try {
+    const chains = await readChains(b4a.from(membership, 'base64'));
+    if (chains.length === 0) return false;
+    for (const chain of chains) {
+      const leaf = chain.at(-1)!;
+      if (leaf.audience !== did || leaf.issuer !== by) return false;
+      if (!(await checkChain(chain, { holder: did, subject: rootDid, cmd: leaf.cmd, now: 0 })).ok) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** A share's fields from its invocation's arguments, or null if they are not a share. */
+function parseShare(args: Record<string, unknown> | undefined): Omit<Extract<SystemRecord, { t: 'share' }>, 't' | 'madeBy' | 'cid'> | null {
+  if (!args) return null;
+  const { share, scope, access, expiresAt, guest, updatedAt } = args as Record<string, unknown>;
+  if (typeof share !== 'string' || !isDid(guest) || typeof updatedAt !== 'number') return null;
+  if (access !== 'view' && access !== 'edit') return null;
+  if (expiresAt !== null && typeof expiresAt !== 'number') return null;
+  const sc = scope as { kind?: unknown; path?: unknown } | null;
+  if (!sc || (sc.kind !== 'file' && sc.kind !== 'folder') || typeof sc.path !== 'string') return null;
+  return { id: share, scope: { kind: sc.kind, path: sc.path }, access, expiresAt, guest, updatedAt };
+}
+
+/**
+ * Who was removed and then admitted again, from records in order: the last
+ * word on them is a `member` record, and a `remove` came before it. Only the
+ * admin removes and re-admits a removed device (a vouch for one is refused),
+ * so this is the admin letting them back in. A device whose removal hasn't
+ * reached this replica yet is not in it: its original admission alone never
+ * counts, so a revocation that arrives first is never undone by it.
+ */
+export function readmitted(records: readonly SystemRecord[]): Set<Did> {
+  const removedOnce = new Set<Did>();
+  const out = new Set<Did>();
+  for (const r of records) {
+    if (r.t === 'remove') {
+      removedOnce.add(r.did);
+      out.delete(r.did);
+    } else if (r.t === 'member' && removedOnce.has(r.did)) {
+      out.add(r.did);
+    }
+  }
+  return out;
+}
+
+/** What each writer key's device calls itself, from records in order: the latest name, none when cleared. */
+export function deviceNames(records: readonly SystemRecord[]): Map<LogKey, string> {
+  const names = new Map<LogKey, string>();
+  for (const r of records) {
+    if (r.t !== 'name') continue;
+    if (r.name === '') names.delete(r.key);
+    else names.set(r.key, r.name);
+  }
+  return names;
+}
+
+/**
+ * Whose device each writer key is, what each person goes by, and which device
+ * writes to each key (from its writer record, whether or not it has said whose
+ * it is), from records in order.
+ */
+export function people(records: readonly SystemRecord[]): {
+  devices: Map<LogKey, { did: Did; person: Did }>;
+  names: Map<Did, string>;
+  writers: Map<LogKey, Did>;
+} {
+  const devices = new Map<LogKey, { did: Did; person: Did }>();
+  const names = new Map<Did, string>();
+  const writers = new Map<LogKey, Did>();
+  for (const r of records) {
+    if (r.t === 'writer') {
+      writers.set(r.key, r.did);
+      continue;
+    }
+    if (r.t !== 'person') continue;
+    if (r.person === null) {
+      devices.delete(r.key);
+      continue;
+    }
+    devices.set(r.key, { did: r.did, person: r.person });
+    if (r.name === '') names.delete(r.person);
+    else names.set(r.person, r.name);
+  }
+  return { devices, names, writers };
+}
+
+/**
+ * Say whose device this is: `cert` is the person's delegation to this device
+ * from the person's own workspace (a container, base64), and the invocation
+ * ties this device to the log it writes to.
+ */
+export async function bindPerson(base: MultiLog, signer: Signer, rootDid: Did, person: Did, cert: string, name: string): Promise<void> {
+  const ucan = await signed(signer, rootDid, ATTRIBUTE, { base: base.key, writerKey: base.localWriterKey, person, name: cleanDeviceName(name) });
+  await base.append(tagged(SYSTEM, enc({ t: 'person', ucan, cert })));
+}
+
+/** End this device's binding to a person: what it writes from here on is its own. */
+export async function unbindPerson(base: MultiLog, signer: Signer, rootDid: Did): Promise<void> {
+  const ucan = await signed(signer, rootDid, ATTRIBUTE, { base: base.key, writerKey: base.localWriterKey, person: null, name: '' });
+  await base.append(tagged(SYSTEM, enc({ t: 'person', ucan })));
+}
+
+/**
+ * Who each writer was, entry by entry: every name and binding with the
+ * position in the data view it took effect at, in order. History reads an
+ * entry's author as it was when the entry was written, from these.
+ */
+export function authorship(records: readonly SystemRecord[]): Authorship {
+  const out: Authorship = { names: [], bindings: [] };
+  for (const r of records) {
+    if (r.t === 'name') out.names.push({ key: r.key, name: r.name, at: r.at });
+    else if (r.t === 'person') out.bindings.push({ key: r.key, person: r.person, name: r.name, at: r.at });
+  }
+  return out;
+}
+
+/** See `authorship`. */
+export interface Authorship {
+  names: Array<{ key: LogKey; name: string; at: number }>;
+  bindings: Array<{ key: LogKey; person: Did | null; name: string; at: number }>;
+}
+
+/**
+ * Vouch for another device, as a member that writes: it becomes a member
+ * through this one. `membership` is the device's delegations from this member
+ * (a container), which every device checks.
+ */
+export async function vouchForDevice(base: MultiLog, did: Did, membership: Uint8Array): Promise<void> {
+  await base.append(tagged(SYSTEM, enc({ t: 'device', did, membership: b4a.toString(membership, 'base64') })));
+}
+
+/** Name this device, for the writers' records: what other devices show beside its changes. */
+export async function nameDevice(base: MultiLog, name: string): Promise<void> {
+  await base.append(tagged(SYSTEM, enc({ t: 'name', name: cleanDeviceName(name) })));
+}
+
+/** Admit `did`: the record that it is a member, and what it may write. An editor when no role is given. */
+export async function admitMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did, role?: Role): Promise<void> {
+  const ucan = await signed(signer, rootDid, MEMBERS_ADD, { did, ...(role === 'viewer' ? { role } : {}) });
+  await base.append(tagged(SYSTEM, enc({ t: 'member', ucan } satisfies Authorised & { t: string })));
+}
+
+/**
+ * Change what a member the admin admitted may do. A viewer's writer keys, and
+ * those of the devices it vouched for, stop counting; an editor's devices ask
+ * to write again on their own.
+ */
+export async function setRole(base: MultiLog, signer: Signer, rootDid: Did, did: Did, role: Role): Promise<void> {
+  const ucan = await signed(signer, rootDid, MEMBERS_ROLE, { did, role });
+  await base.append(tagged(SYSTEM, enc({ t: 'role', ucan })));
+}
+
+/** The most relays a workspace may name. */
+export const MAX_WORKSPACE_RELAYS = 8;
+
+/** `v` as a list of relays, or undefined if it is not one: 1 to 8, each a ws(s) URL with a kind, host and operator. */
+function relayList(v: unknown): RelayDescription[] | undefined {
+  if (!Array.isArray(v) || v.length === 0 || v.length > MAX_WORKSPACE_RELAYS) return undefined;
+  const out: RelayDescription[] = [];
+  for (const r of v) {
+    if (typeof r !== 'object' || r === null) return undefined;
+    const { url, kind, host, operator } = r as Record<string, unknown>;
+    const text = (s: unknown) => typeof s === 'string' && s.trim().length > 0 && s.length <= 100;
+    if (typeof url !== 'string' || url.length > 300 || !/^wss?:\/\/[^\s/]+/.test(url)) return undefined;
+    if (kind !== 'serverless' && kind !== 'server') return undefined;
+    if (!text(host) || !text(operator)) return undefined;
+    out.push({ url, kind, host: (host as string).trim(), operator: (operator as string).trim() });
+  }
+  return out;
+}
+
+/**
+ * Set this workspace's rule on relays: the admin's record, which every
+ * member's device follows. `only` limits it to those relays.
+ */
+export async function setRelaysAllowed(base: MultiLog, signer: Signer, rootDid: Did, allow: boolean, only?: RelayDescription[]): Promise<void> {
+  const ucan = await signed(signer, rootDid, SETTINGS_RELAYS, { allow, ...(allow && only ? { only: only as unknown as Record<string, unknown>[] } : {}) });
+  await base.append(tagged(SYSTEM, enc({ t: 'relays', ucan })));
+}
+
+/** Stop `did` writing: the admin's record, which removes every writer key it has. */
+export async function removeMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did): Promise<void> {
+  const ucan = await signed(signer, rootDid, MEMBERS_REMOVE, { did });
+  await base.append(tagged(SYSTEM, enc({ t: 'remove', ucan })));
+}
+
+/** Record a live share, or a change to one: what, with whom, and how (workspace#1088). */
+export async function recordShare(
+  base: MultiLog,
+  signer: Signer,
+  rootDid: Did,
+  share: Omit<Extract<SystemRecord, { t: 'share' }>, 't' | 'madeBy' | 'cid' | 'id'> & { id: string },
+): Promise<void> {
+  const { id, ...rest } = share;
+  const ucan = await signed(signer, rootDid, SHARE, { share: id, ...rest });
+  await base.append(tagged(SYSTEM, enc({ t: 'share', ucan })));
+}
+
+/**
+ * Record that a live share was turned off, with the `/ucan/revoke` of each of
+ * its guest's delegations (UCAN containers), so every member refuses the link.
+ */
+export async function recordUnshare(
+  base: MultiLog,
+  signer: Signer,
+  rootDid: Did,
+  id: string,
+  updatedAt: number,
+  revocations: readonly Uint8Array[] = [],
+): Promise<void> {
+  const ucan = await signed(signer, rootDid, SHARE, {
+    share: id,
+    updatedAt,
+    ...(revocations.length > 0 ? { revoke: revocations.map((r) => b4a.toString(r, 'base64')) } : {}),
+  });
+  await base.append(tagged(SYSTEM, enc({ t: 'unshare', ucan })));
+}
+
+/**
+ * Ask to write, if this device is a member that isn't a writer yet: an
+ * optimistic, signed `join`. Appended only once its `member` record is in the
+ * view, so the join comes causally after it and is never ordered before it.
+ * True when a join was appended.
+ */
+export async function askToWrite(base: MultiLog, signer: Signer, rootDid: Did, blobs: LogKey | undefined): Promise<boolean> {
+  if (base.writable) return false;
+  const did = signer.principal.did();
+  const state = membership(await systemRecords(base));
+  const { members, removed, writers } = state;
+  if (!members.has(did) || removed.has(did)) return false;
+  // A viewer's join would not be applied; it asks once it is made an editor.
+  if (roleOf(state, did) !== 'editor') return false;
+  if ((writers.get(did) ?? []).some((w) => w.key === base.localWriterKey)) return false;
+  const ucan = await signed(signer, rootDid, JOIN, { base: base.key, writerKey: base.localWriterKey, ...(blobs ? { blobs } : {}) });
+  await base.append(tagged(SYSTEM, enc({ t: 'join', ucan })), { optimistic: true });
+  return true;
+}
+
+/**
+ * The base as the `Log` this package reads documents from: the data view,
+ * appended to through this device's input core.
+ */
+export function baseDataLog(base: MultiLog): Log {
+  return {
+    get key(): LogKey {
+      return base.key;
+    },
+    get writable(): boolean {
+      return base.writable;
+    },
+    get length(): number {
+      return base.length;
+    },
+    // The view is built locally: everything in it can be read now.
+    get contiguousLength(): number {
+      return base.length;
+    },
+    async append(block: Uint8Array): Promise<number> {
+      await base.append(tagged(DATA, block));
+      return base.length;
+    },
+    async get(index: number): Promise<Uint8Array> {
+      return unwrapData(await base.get(index)).bytes;
+    },
+    on(event: 'append', cb: () => void): () => void {
+      if (event !== 'append') throw new Error(`unknown event: ${String(event)}`);
+      return base.on('update', cb);
+    },
+    close(): Promise<void> {
+      return base.close();
+    },
+  };
+}

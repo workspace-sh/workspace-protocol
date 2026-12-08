@@ -1,7 +1,7 @@
 // Runs the relay as a plain process: `node src/cli.ts`, or the
 // `workspace-relay` bin. Settings come from the environment:
 //   PORT (default 8787), HOST (default 127.0.0.1; use 0.0.0.0 behind a proxy),
-//   RELAY_WAIT_MS, RELAY_MAX_FRAME_BYTES, RELAY_MAX_MEETING_BYTES, RELAY_MAX_MEETING_MS.
+//   RELAY_WAIT_MS, RELAY_MAX_WAITING, RELAY_MAX_FRAME_BYTES, RELAY_MAX_MEETING_BYTES, RELAY_MAX_MEETING_MS.
 
 import { limitsFrom } from './core.ts';
 import { startRelayServer } from './node.ts';

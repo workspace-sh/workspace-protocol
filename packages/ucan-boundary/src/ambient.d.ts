@@ -4,6 +4,8 @@
 declare module 'b4a' {
   const b4a: {
     alloc(size: number): Uint8Array<ArrayBuffer>;
+    from(input: Uint8Array | string, encoding?: string): Uint8Array<ArrayBuffer>;
+    toString(buf: Uint8Array, encoding?: string): string;
   };
   export default b4a;
 }

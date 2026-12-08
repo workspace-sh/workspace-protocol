@@ -129,7 +129,12 @@ export async function flushLogToDir(
   const existing = await listSeqFiles(dir);
   let seq = nextSeq(existing);
 
-  if (main.length === 0) {
+  // Only what this device holds from block 0. The log can be longer than that
+  // the moment a peer announces more, and asking the capture replica for
+  // blocks `main` doesn't have waits for them forever: `main` is local and
+  // has no peer to fetch them from.
+  const end = main.contiguousLength as number;
+  if (end === 0) {
     await main.close();
     return { written: 0, length: 0 };
   }
@@ -142,7 +147,7 @@ export async function flushLogToDir(
       // The capture replica is a rebuildable cache; the folder is the record.
       await replayInto(cap, dir);
     }
-    if (cap.length >= main.length) {
+    if (cap.length >= end) {
       return { written: 0, length: cap.length as number };
     }
 
@@ -175,7 +180,7 @@ export async function flushLogToDir(
     const s2 = cap.replicate(false);
     s1.pipe(s2).pipe(s1);
     try {
-      await cap.download({ start: 0, end: main.length }).done();
+      await cap.download({ start: 0, end }).done();
     } finally {
       cap.core.verify = origVerify;
       s1.destroy();

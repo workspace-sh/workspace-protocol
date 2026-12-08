@@ -14,41 +14,157 @@ import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 // Framing only — NOT the `/ipc` barrel, which re-exports NodeTransport and so
 // drags node:child_process into the Bare worklet graph (#229).
 import { encode, LineDecoder } from '@workspace.sh/p2p-runtime/ipc/framing';
-import { Workspace } from '../index.ts';
+import { decodeInvite } from '@workspace.sh/portable-bootstrap';
+import { Workspace, type RelaySocketFactory } from '../index.ts';
+import type { SerialisedEnvelope } from '@workspace.sh/portable-bootstrap';
+import type { AskStage, JoinStage } from '../types.ts';
 import type { Did } from '@workspace.sh/p2p-runtime';
 import type {
+  AskCodeEvent,
+  AskProgressEvent,
   BootstrapNode,
   ChangeEvent,
   ChildToParent,
   Hex,
+  JoinProgressEvent,
   Params,
   Request,
+  RequestEndedEvent,
+  RequestEvent,
+  WsAskCancelResult,
   WsCloseResult,
   WsEntriesResult,
   WsFlushResult,
+  WsSyncResult,
   WsWatchResult,
   WorkingTreeEvent,
   WsInfoResult,
   WsListResult,
   WsInviteResult,
+  WsJoinCancelResult,
+  WsRequestListResult,
+  WsRequestRespondResult,
+  WsCreateInviteResult,
+  WsListInvitesResult,
+  WsRevokeInviteResult,
+  WsRevokeMemberResult,
+  WsSetMemberRoleResult,
+  WsSetRelaysAllowedResult,
+  WsRevokedMembersResult,
+  WsListMembersResult,
+  WsAuthoredEntriesResult,
+  WsDeviceNamesResult,
+  WsCertificateResult,
+  WsPeopleResult,
+  WsGrantDeviceResult,
+  WsRequestsEnabledResult,
   StatusEvent,
   WsStatusResult,
   WsWriteResult,
+  WsShareResult,
+  ShareSaveEvent,
 } from './protocol.ts';
+
+/**
+ * Live share's sharing side, for a platform that can run it (the Node child,
+ * through @workspace.sh/share): one per folder and identity, holding that
+ * folder's shares open at a relay. Supplied by the entry point, so the
+ * worklet's bundle doesn't carry it.
+ */
+export type StartSharing = (opts: {
+  seed: Uint8Array;
+  /** The workspace's root DID, and this device's membership from it: a guest's grant extends it. */
+  rootDid: Did;
+  membership(): Uint8Array | Promise<Uint8Array>;
+  isRevoked?(cid: string): boolean;
+  relay: string;
+  folder: string;
+  /** Save a guest's write as this device's edit: `path` relative to `folder`. */
+  save(path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void>;
+}) => Promise<ChildSharing>;
+
+export interface ChildSharing {
+  share(spec: { paths: string[]; access: 'view' | 'edit'; expiresAt: number | null }): Promise<{
+    id: string;
+    fragment: string;
+    /** Whom the link was made for. */
+    guest: Did;
+    revoke(): void;
+    /** The `/ucan/revoke` of each delegation made to the guest (UCAN containers). */
+    revocations(): Promise<Uint8Array[]>;
+  }>;
+  /** A file changed on this device, `path` relative to the folder: its guests are told. */
+  changed(path: string): void;
+  /** What was at `from` is at `to` now, relative to the folder: its shares follow it. */
+  moved(from: string, to: string): void;
+  close(): Promise<void>;
+}
+
+/** A sharing the child runs, for one folder and identity. */
+interface HeldSharing {
+  sharing: Promise<ChildSharing>;
+  handles: string[];
+  folder: string;
+  ids: Set<string>;
+}
+
+/** How long a guest's save waits for the app's answer before it is refused. */
+const SHARE_SAVE_MS = 30_000;
 
 export class WorkspaceChild {
   private workspaces = new Map<string, Workspace>();
+  /**
+   * Workspaces opened by `wsOpen`, by what they were opened with, and the
+   * handles holding each. A second `wsOpen` of the same store shares the one
+   * already open rather than opening it again, which RocksDB refuses with
+   * "File descriptor could not be locked" (#624). It is closed when its last
+   * handle closes.
+   */
+  private opened = new Map<string, { ws: Workspace; handles: Set<string> }>();
+  /** Stores still opening, by the same key: a second open waits for the first and shares it. */
+  private opening = new Map<string, Promise<Workspace>>();
+  private openedKeyOf = new Map<string, string>();
+  /** Each handle's event subscriptions, dropped when that handle closes. */
+  private subscriptions = new Map<string, Array<() => void>>();
   /** Active working-tree watchers, by handle. */
   private watchers = new Map<string, () => void>();
   private nextHandle = 1;
   private decoder = new LineDecoder();
   private write: (s: string) => void;
+  /** Joins in progress that can be cancelled, by `joinId`. */
+  private joins = new Map<string, AbortController>();
+  /** Asks in progress that can be cancelled, by `askId`. */
+  private asks = new Map<string, AbortController>();
   /** The DHT used when a create or open request names none. */
   private defaultBootstrap: BootstrapNode[] | undefined;
+  /** The relays every workspace this child opens may meet its devices through. */
+  private relays: string[];
+  /** Opens a relay's WebSocket where the platform has none of its own. */
+  private relaySocket: RelaySocketFactory | undefined;
+  /** Live share's sharing side, where this platform runs it. */
+  private startSharing: StartSharing | undefined;
+  /**
+   * Sharing, by folder and identity. `handles`: the open handles that asked it
+   * for a link, oldest first; a guest's save goes to the newest, so a workspace
+   * opened again (or by an app that reloaded) takes its guests' saves. `ids`:
+   * its links.
+   */
+  private sharings = new Map<string, HeldSharing>();
+  /** Live shares, by id. */
+  private shares = new Map<string, { revoke(): void; revocations(): Promise<Uint8Array[]>; handle: string }>();
+  /** Guests' saves waiting for the app's answer, by `saveId`. */
+  private shareSaves = new Map<number, { resolve(): void; reject(e: Error): void }>();
+  private nextSaveId = 1;
 
-  constructor(write: (s: string) => void, options: { bootstrap?: BootstrapNode[] } = {}) {
+  constructor(
+    write: (s: string) => void,
+    options: { bootstrap?: BootstrapNode[]; relays?: string[]; relaySocket?: RelaySocketFactory; startSharing?: StartSharing } = {},
+  ) {
     this.write = write;
     this.defaultBootstrap = options.bootstrap;
+    this.relays = options.relays ?? [];
+    this.relaySocket = options.relaySocket;
+    this.startSharing = options.startSharing;
   }
 
   /**
@@ -57,19 +173,42 @@ export class WorkspaceChild {
    * A workspace that fails to close does not stop the others.
    */
   async closeAll(): Promise<void> {
+    // Guests see the sharer go offline.
+    const sharings = [...this.sharings.values()];
+    this.sharings.clear();
+    this.shares.clear();
+    await Promise.all(sharings.map((s) => s.sharing.then((x) => x.close()).catch(() => {})));
     for (const stop of this.watchers.values()) stop();
     this.watchers.clear();
-    const open = [...this.workspaces.values()];
+    // A Set: handles sharing one opened store (#624) must close it once.
+    const open = [...new Set(this.workspaces.values())];
     this.workspaces.clear();
+    this.opened.clear();
+    this.openedKeyOf.clear();
+    for (const unsubscribes of this.subscriptions.values()) for (const unsubscribe of unsubscribes) unsubscribe();
+    this.subscriptions.clear();
     await Promise.all(open.map((ws) => ws.close().catch(() => {})));
   }
 
   /** Feed a chunk read from stdin. Dispatches each complete message. */
   async feed(chunk: string): Promise<void> {
     const messages = this.decoder.feed(chunk);
+    const opens: Promise<void>[] = [];
     for (const m of messages) {
-      await this.handle(m as Request);
+      const req = m as Request;
+      // Requests run in order, except a join and its cancel. A join can take
+      // minutes and nothing that follows depends on it, and a cancel must not
+      // wait behind the join it cancels, even in the same chunk.
+      const method = req.params?.method;
+      if (method === 'wsJoin' || method === 'wsJoinCancel' || method === 'wsAskToJoin' || method === 'wsAskCancel') {
+        void this.handle(req);
+      } else if (method === 'wsOpen') {
+        // An open can wait a minute for a member to update an older copy, and
+        // the requests sent while this child started arrive as one chunk.
+        opens.push(this.handle(req));
+      } else await this.handle(req);
     }
+    await Promise.all(opens);
   }
 
   private async handle(req: Request): Promise<void> {
@@ -80,6 +219,36 @@ export class WorkspaceChild {
       const message = err instanceof Error ? err.message : String(err);
       this.send({ id: req.id, ok: false, error: { message } });
     }
+  }
+
+  /** Hand a guest's save to the app, and wait for its answer. */
+  private askAppToSave(handle: string, path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void> {
+    const saveId = this.nextSaveId++;
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.shareSaves.delete(saveId);
+        reject(new Error('the sharer couldn’t save it'));
+      }, SHARE_SAVE_MS);
+      this.shareSaves.set(saveId, {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      const evt: ShareSaveEvent = {
+        event: 'shareSave',
+        handle,
+        saveId,
+        path,
+        bytesHex: bytesToHex(bytes),
+        basedOnHex: basedOn === null ? null : bytesToHex(basedOn),
+      };
+      this.send(evt);
+    });
   }
 
   private async dispatch(params: Params): Promise<unknown> {
@@ -95,24 +264,192 @@ export class WorkspaceChild {
             ? hexToBytes(params.identitySeedHex)
             : undefined,
           bootstrap: params.bootstrap ?? this.defaultBootstrap,
+          relays: params.relays ?? this.relays,
+          ...(this.relaySocket ? { relaySocket: this.relaySocket } : {}),
         });
         return this.track(ws);
       }
       case 'wsOpen': {
-        const ws = await Workspace.open({
-          createRuntime,
-          folder: params.folder,
-          storage: params.storage,
-          identitySeed: hexToBytes(params.identitySeedHex),
-          ...(params.rootSeedHex !== undefined ? { rootSeed: hexToBytes(params.rootSeedHex) } : {}),
-          bootstrap: params.bootstrap ?? this.defaultBootstrap,
-        });
-        return this.track(ws);
+        // Shared only when everything the open depends on matches: the same
+        // store opened by another identity, or as admin where it was opened as
+        // a member, must not quietly come back as the other.
+        const key = [
+          params.folder.replace(/\/+$/, ''),
+          params.storage?.replace(/\/+$/, '') ?? '',
+          params.identitySeedHex,
+          params.rootSeedHex ?? '',
+        ].join('\0');
+        const already = this.opened.get(key);
+        if (already !== undefined) {
+          const info = this.track(already.ws);
+          already.handles.add(info.handle);
+          this.openedKeyOf.set(info.handle, key);
+          return info;
+        }
+        let opening = this.opening.get(key);
+        if (opening === undefined) {
+          opening = Workspace.open({
+            createRuntime,
+            folder: params.folder,
+            storage: params.storage,
+            identitySeed: hexToBytes(params.identitySeedHex),
+            ...(params.rootSeedHex !== undefined ? { rootSeed: hexToBytes(params.rootSeedHex) } : {}),
+            bootstrap: params.bootstrap ?? this.defaultBootstrap,
+            relays: params.relays ?? this.relays,
+            ...(this.relaySocket ? { relaySocket: this.relaySocket } : {}),
+          }).finally(() => this.opening.delete(key));
+          this.opening.set(key, opening);
+        }
+        const ws = await opening;
+        const info = this.track(ws);
+        const shared = this.opened.get(key);
+        if (shared !== undefined) shared.handles.add(info.handle);
+        else this.opened.set(key, { ws, handles: new Set([info.handle]) });
+        this.openedKeyOf.set(info.handle, key);
+        return info;
+      }
+      case 'wsJoin': {
+        const { joinId } = params;
+        const controller = new AbortController();
+        if (joinId !== undefined) this.joins.set(joinId, controller);
+        try {
+          const ws = await Workspace.join({
+            createRuntime,
+            link: params.link,
+            folder: params.folder,
+            storage: params.storage,
+            identitySeed: hexToBytes(params.identitySeedHex),
+            bootstrap: params.bootstrap ?? this.defaultBootstrap,
+            relays: params.relays ?? this.relays,
+            ...(this.relaySocket ? { relaySocket: this.relaySocket } : {}),
+            ...(params.grant !== undefined ? { grant: params.grant as SerialisedEnvelope } : {}),
+            ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+            ...(params.waitForMemberMs !== undefined ? { waitForMemberMs: params.waitForMemberMs } : {}),
+            ...(joinId !== undefined
+              ? {
+                  signal: controller.signal,
+                  onProgress: (stage: JoinStage) => {
+                    const evt: JoinProgressEvent = { event: 'joinProgress', joinId, stage };
+                    this.send(evt);
+                  },
+                }
+              : {}),
+          });
+          return this.track(ws);
+        } finally {
+          if (joinId !== undefined) this.joins.delete(joinId);
+        }
+      }
+      case 'wsJoinCancel': {
+        const join = this.joins.get(params.joinId);
+        join?.abort();
+        return { cancelled: join !== undefined } satisfies WsJoinCancelResult;
+      }
+      case 'wsAskToJoin': {
+        const { askId } = params;
+        const controller = new AbortController();
+        if (askId !== undefined) this.asks.set(askId, controller);
+        try {
+          const ws = await Workspace.askToJoin({
+            createRuntime,
+            link: params.link,
+            folder: params.folder,
+            name: params.name,
+            storage: params.storage,
+            identitySeed: hexToBytes(params.identitySeedHex),
+            bootstrap: params.bootstrap ?? this.defaultBootstrap,
+            relays: params.relays ?? this.relays,
+            ...(this.relaySocket ? { relaySocket: this.relaySocket } : {}),
+            ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+            ...(params.invite === undefined ? {} : { invite: decodeInvite(params.invite) }),
+            ...(params.again === true ? { again: true } : {}),
+            ...(askId !== undefined
+              ? {
+                  signal: controller.signal,
+                  onStage: (stage: AskStage) => {
+                    const evt: AskProgressEvent = { event: 'askProgress', askId, stage };
+                    this.send(evt);
+                  },
+                  onCode: (code: string) => {
+                    const evt: AskCodeEvent = { event: 'askCode', askId, code };
+                    this.send(evt);
+                  },
+                }
+              : {}),
+          });
+          return this.track(ws);
+        } finally {
+          if (askId !== undefined) this.asks.delete(askId);
+        }
+      }
+      case 'wsAskCancel': {
+        const ask = this.asks.get(params.askId);
+        ask?.abort();
+        return { cancelled: ask !== undefined } satisfies WsAskCancelResult;
       }
       case 'wsInvite': {
         const ws = this.require(params.handle);
-        await ws.invite(params.recipientDid as Did);
+        await ws.invite(params.recipientDid as Did, params.role);
         return { ok: true } satisfies WsInviteResult;
+      }
+      case 'wsRequestsEnabled': {
+        const ws = this.require(params.handle);
+        await ws.setRequestsEnabled(params.enabled);
+        return { enabled: ws.requestsEnabled } satisfies WsRequestsEnabledResult;
+      }
+      case 'wsRequestList': {
+        const ws = this.require(params.handle);
+        return { requests: ws.listRequests() } satisfies WsRequestListResult;
+      }
+      case 'wsRequestRespond': {
+        const ws = this.require(params.handle);
+        await ws.respondToRequest(params.id, params.decision);
+        return { ok: true } satisfies WsRequestRespondResult;
+      }
+      case 'wsCreateInvite': {
+        const ws = this.require(params.handle);
+        const { link, record } = await ws.createInvite({
+          ...(params.uses === undefined ? {} : { uses: params.uses }),
+          ...(params.expiresInMs === undefined ? {} : { expiresInMs: params.expiresInMs }),
+          ...(params.label === undefined ? {} : { label: params.label }),
+          ...(params.role === undefined ? {} : { role: params.role }),
+        });
+        return { link, invite: record } satisfies WsCreateInviteResult;
+      }
+      case 'wsListInvites': {
+        const ws = this.require(params.handle);
+        return { invites: ws.listInvites() } satisfies WsListInvitesResult;
+      }
+      case 'wsRevokeInvite': {
+        const ws = this.require(params.handle);
+        return { revoked: await ws.revokeInvite(params.id) } satisfies WsRevokeInviteResult;
+      }
+      case 'wsRevokeMember': {
+        const ws = this.require(params.handle);
+        await ws.revokeMember(params.memberDid as Did);
+        return { ok: true } satisfies WsRevokeMemberResult;
+      }
+      case 'wsSetMemberRole': {
+        const ws = this.require(params.handle);
+        await ws.setMemberRole(params.memberDid as Did, params.role);
+        return { ok: true } satisfies WsSetMemberRoleResult;
+      }
+      case 'wsSetRelaysAllowed': {
+        const ws = this.require(params.handle);
+        await ws.setRelaysAllowed(params.allow, params.only);
+        return { ok: true } satisfies WsSetRelaysAllowedResult;
+      }
+      case 'wsRevokedMembers': {
+        const ws = this.require(params.handle);
+        // The signature is dropped: it is checked where the block is read, and
+        // a caller on this side has no key to check it against anyway.
+        return {
+          revocations: ws.revokedMembers().map(({ subject, at }) => ({ subject, at })),
+        } satisfies WsRevokedMembersResult;
+      }
+      case 'wsListMembers': {
+        const ws = this.require(params.handle);
+        return { members: await ws.listMembers() } satisfies WsListMembersResult;
       }
       case 'wsWrite': {
         const ws = this.require(params.handle);
@@ -123,6 +460,45 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         const entries = await ws.entries();
         return { entriesHex: entries.map(bytesToHex) } satisfies WsEntriesResult;
+      }
+      case 'wsAuthoredEntries': {
+        const ws = this.require(params.handle);
+        const { entries, writerKey } = await ws.authoredEntries();
+        return {
+          entries: entries.map((e) => ({ hex: bytesToHex(e.bytes), ...(e.by ? { by: e.by } : {}) })),
+          writerKey,
+        } satisfies WsAuthoredEntriesResult;
+      }
+      case 'wsDeviceNames': {
+        const ws = this.require(params.handle);
+        return { names: await ws.deviceNames() } satisfies WsDeviceNamesResult;
+      }
+      case 'wsSetDeviceName': {
+        const ws = this.require(params.handle);
+        await ws.setDeviceName(params.name);
+        return { ok: true } satisfies WsWriteResult;
+      }
+      case 'wsCertificate': {
+        const ws = this.require(params.handle);
+        return { cert: await ws.certificate() } satisfies WsCertificateResult;
+      }
+      case 'wsSetPerson': {
+        const ws = this.require(params.handle);
+        await ws.setPerson(params.person as Did, params.cert, params.name);
+        return { ok: true } satisfies WsWriteResult;
+      }
+      case 'wsClearPerson': {
+        const ws = this.require(params.handle);
+        await ws.clearPerson();
+        return { ok: true };
+      }
+      case 'wsPeople': {
+        const ws = this.require(params.handle);
+        return (await ws.people()) satisfies WsPeopleResult;
+      }
+      case 'wsGrantDevice': {
+        const ws = this.require(params.handle);
+        return { grant: await ws.grantDevice(params.did as Did) } satisfies WsGrantDeviceResult;
       }
       case 'wsWatch': {
         const ws = this.require(params.handle);
@@ -146,7 +522,7 @@ export class WorkspaceChild {
               bytesHex: change.bytes === null ? null : bytesToHex(change.bytes),
             };
             this.send(evt);
-          }),
+          }, params.textExtensions === undefined ? {} : { textExtensions: params.textExtensions }),
         );
         return { watching: true } satisfies WsWatchResult;
       }
@@ -159,13 +535,126 @@ export class WorkspaceChild {
           files: files.map(f => ({ path: f.path, bytesHex: bytesToHex(f.bytes) })),
         } satisfies WsListResult;
       }
+      case 'wsSyncFiles': {
+        const { live, seen, textExtensions } = params;
+        return this.require(params.handle).syncFiles({ live, seen, textExtensions });
+      }
+      case 'wsWriteBlob':
+        return this.require(params.handle).writeBlob(hexToBytes(params.bytesHex));
+      case 'wsReadBlob':
+        return { bytesHex: bytesToHex(await this.require(params.handle).readBlob(params.ref)) };
       case 'wsFlush': {
         const ws = this.require(params.handle);
         const r = await ws.flushStore();
         return { written: r === null ? null : r.written } satisfies WsFlushResult;
       }
+      case 'wsSync': {
+        return (await this.require(params.handle).syncOnce({ timeoutMs: params.timeoutMs })) satisfies WsSyncResult;
+      }
       case 'wsStatus': {
         return this.require(params.handle).status() satisfies WsStatusResult;
+      }
+      case 'wsShare': {
+        const ws = this.require(params.handle);
+        const startSharing = this.startSharing;
+        if (!startSharing) throw new Error('live share is not available here');
+        const relay = params.relay ?? this.relays[0];
+        if (!relay) throw new Error('live share needs a relay, and none is set');
+        const folder = params.folder.replace(/\/+$/, '');
+        const inFolder = (path: string) => {
+          if (!path.startsWith(folder + '/')) throw new Error(`${path} is not in ${folder}`);
+          return path.slice(folder.length + 1);
+        };
+        const paths = [inFolder(params.path), ...(params.with ?? []).map(inFolder)];
+        const key = [folder, params.identitySeedHex, relay].join('\0');
+        let held = this.sharings.get(key);
+        if (!held) {
+          const made: HeldSharing = {
+            handles: [],
+            folder,
+            ids: new Set(),
+            sharing: startSharing({
+              seed: hexToBytes(params.identitySeedHex),
+              rootDid: ws.rootDid,
+              membership: () => ws.membership(),
+              isRevoked: (cid) => ws.isRevoked(cid),
+              relay,
+              folder,
+              save: (path, bytes, basedOn) => this.askAppToSave(made.handles.at(-1)!, `${folder}/${path}`, bytes, basedOn),
+            }),
+          };
+          made.sharing.catch(() => this.sharings.delete(key));
+          this.sharings.set(key, made);
+          held = made;
+        }
+        held.handles = [...held.handles.filter((h) => h !== params.handle), params.handle];
+        const share = await (await held.sharing).share({
+          paths,
+          access: params.access,
+          expiresAt: params.expiresAt,
+        });
+        this.shares.set(share.id, { revoke: () => share.revoke(), revocations: () => share.revocations(), handle: params.handle });
+        held.ids.add(share.id);
+        // Recorded in the workspace's log (workspace#1088): what, with whom and how, so every member knows it.
+        const now = Date.now();
+        await ws
+          .recordShare({
+            id: share.id,
+            scope: { kind: 'file', path: paths[0]! },
+            access: params.access,
+            expiresAt: params.expiresAt,
+            guest: share.guest,
+            updatedAt: now,
+          })
+          .catch((error: unknown) => {
+            // eslint-disable-next-line no-console
+            console.warn(`[workspace] the share was made, but not recorded: ${error instanceof Error ? error.message : String(error)}`);
+          });
+        return { id: share.id, fragment: share.fragment } satisfies WsShareResult;
+      }
+      case 'wsShareRevoke': {
+        const held = this.shares.get(params.id);
+        held?.revoke();
+        this.shares.delete(params.id);
+        // Taken back the UCAN way, in the workspace's log: a /ucan/revoke of each guest delegation, so every member refuses it.
+        if (held) {
+          const ws = this.workspaces.get(held.handle);
+          if (ws) {
+            await held
+              .revocations()
+              .then((revocations) => ws.recordUnshare(params.id, revocations))
+              .catch((error: unknown) => {
+                // eslint-disable-next-line no-console
+                console.warn(`[workspace] the share was turned off here, but not recorded: ${error instanceof Error ? error.message : String(error)}`);
+              });
+          }
+        }
+        for (const held of this.sharings.values()) held.ids.delete(params.id);
+        return {};
+      }
+      case 'wsShareChanged': {
+        for (const held of this.sharings.values()) {
+          if (!params.path.startsWith(held.folder + '/')) continue;
+          const path = params.path.slice(held.folder.length + 1);
+          held.sharing.then((s) => s.changed(path)).catch(() => {});
+        }
+        return {};
+      }
+      case 'wsShareMoved': {
+        for (const held of this.sharings.values()) {
+          if (!params.from.startsWith(held.folder + '/') || !params.to.startsWith(held.folder + '/')) continue;
+          const from = params.from.slice(held.folder.length + 1);
+          const to = params.to.slice(held.folder.length + 1);
+          held.sharing.then((s) => s.moved(from, to)).catch(() => {});
+        }
+        return {};
+      }
+      case 'wsShareSaved': {
+        const waiting = this.shareSaves.get(params.saveId);
+        this.shareSaves.delete(params.saveId);
+        if (params.error !== undefined) waiting?.reject(new Error(params.error));
+        else waiting?.resolve();
+        return {};
       }
       case 'wsClose': {
         const ws = this.require(params.handle);
@@ -174,8 +663,31 @@ export class WorkspaceChild {
           stopWatch();
           this.watchers.delete(params.handle);
         }
-        await ws.close();
         this.workspaces.delete(params.handle);
+        // Its guests' saves go to another open handle that shared the folder;
+        // with none left, the sharing stops and its guests see the sharer go offline.
+        for (const [key, held] of this.sharings) {
+          if (!held.handles.includes(params.handle)) continue;
+          held.handles = held.handles.filter((h) => h !== params.handle);
+          if (held.handles.length > 0) continue;
+          this.sharings.delete(key);
+          for (const id of held.ids) this.shares.delete(id);
+          await held.sharing.then((s) => s.close()).catch(() => {});
+        }
+        // A workspace another handle still holds goes on emitting; this
+        // handle's events stop here either way.
+        for (const unsubscribe of this.subscriptions.get(params.handle) ?? []) unsubscribe();
+        this.subscriptions.delete(params.handle);
+        const key = this.openedKeyOf.get(params.handle);
+        this.openedKeyOf.delete(params.handle);
+        const shared = key === undefined ? undefined : this.opened.get(key);
+        if (shared !== undefined) {
+          shared.handles.delete(params.handle);
+          // Another handle still holds it: this one lets go, the store stays open.
+          if (shared.handles.size > 0) return { ok: true } satisfies WsCloseResult;
+          this.opened.delete(key!);
+        }
+        await ws.close();
         return { ok: true } satisfies WsCloseResult;
       }
     }
@@ -184,14 +696,26 @@ export class WorkspaceChild {
   private track(ws: Workspace): WsInfoResult {
     const handle = `ws${this.nextHandle++}`;
     this.workspaces.set(handle, ws);
-    ws.on('change', () => {
-      const evt: ChangeEvent = { event: 'change', handle, length: ws.length };
-      this.send(evt);
-    });
-    ws.onStatus((status) => {
-      const evt: StatusEvent = { event: 'status', handle, ...status };
-      this.send(evt);
-    });
+    this.subscriptions.set(handle, [
+      ws.on('change', () => {
+        const evt: ChangeEvent = { event: 'change', handle, length: ws.length };
+        this.send(evt);
+      }),
+      ws.onStatus((status) => {
+        const evt: StatusEvent = { event: 'status', handle, ...status };
+        this.send(evt);
+      }),
+      // Only ever fires for an admin handle; a member's Workspace has no
+      // request inbox to raise these from.
+      ws.onRequest((request) => {
+        const evt: RequestEvent = { event: 'request', handle, ...request };
+        this.send(evt);
+      }),
+      ws.onRequestEnded((id, reason) => {
+        const evt: RequestEndedEvent = { event: 'requestEnded', handle, id, reason };
+        this.send(evt);
+      }),
+    ]);
     return {
       handle,
       id: ws.id,

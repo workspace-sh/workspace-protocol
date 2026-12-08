@@ -13,7 +13,7 @@ The same core runs in two places:
 
 | Where | Adapter | Notes |
 |---|---|---|
-| Cloudflare Workers | `src/cloudflare.ts` | One Durable Object per meeting, with the hibernation API, so a waiting meeting costs nothing. SQLite-backed objects, which the free plan allows. |
+| Cloudflare Workers | `src/cloudflare.ts` | One Durable Object per meeting, with the hibernation API, so a waiting meeting costs nothing, and one lobby object per served key that only places connections. SQLite-backed objects, which the free plan allows. |
 | Any machine (VPS, home server) | `src/node.ts`, run with `npm start` | A plain Node process. Put TLS in front of it (Caddy, nginx) for `wss://`. |
 
 One test suite (`tests/suite.ts`) runs against both: the plain process
@@ -25,23 +25,34 @@ no Cloudflare account.
 1. A device opens `wss://<relay>/v1/pair/<key>`, where `<key>` is 64
    lowercase hex characters (32 bytes) that both devices derived for this
    meeting.
-2. A third connection to a meeting that already has two is refused (HTTP 409).
+2. A third connection to a meeting that already has two is accepted and
+   closed at once with 4005, as a browser cannot read the status of a
+   refused upgrade.
 3. When the second device arrives, the relay sends the text frame `paired`
    to both. Devices send nothing before it.
 4. After that, every binary frame one device sends reaches the other
    unchanged and in order. Text frames from devices are refused.
 5. When either device leaves, the relay closes the other. The key can then
    be used again.
+6. **Serving.** Devices that stand ready for a visitor open
+   `/v1/serve/<key>`; a visitor opens `/v1/reach/<key>`. Up to `RELAY_MAX_WAITING`
+   (16 by default) may serve one key at once. Each visitor is paired with the device that has served
+   longest, and a visitor who arrives first waits for the first to serve.
+   Two serving devices never meet each other, nor two visitors. Each pair is
+   a meeting of its own, as above, with its own limits. A `pair` connection
+   never meets one serving or reaching the same key.
 
 Close codes: 4000 the other device left; 4001 a protocol error (data before
 `paired`, or a text frame); 4002 no second device arrived in time; 4003 a
-limit was reached.
+limit was reached; 4004 a device that sends heartbeats went silent; 4005
+the meeting is full, or as many as `RELAY_MAX_WAITING` (16 by default) already serve the key.
 
 Limits, set by environment variable (Cloudflare: `[vars]` or `--var`):
 
 | Variable | Default |
 |---|---|
 | `RELAY_WAIT_MS` | 60000 (one minute) |
+| `RELAY_MAX_WAITING` | 16 (devices waiting to serve one key at once, and as many to reach it) |
 | `RELAY_MAX_FRAME_BYTES` | 1 MiB |
 | `RELAY_MAX_MEETING_BYTES` | 512 MiB |
 | `RELAY_MAX_MEETING_MS` | 2 hours |
@@ -71,8 +82,11 @@ does not trust. That holds only if devices do their part:
   device and so block it, though not read it. A key reused across meetings
   lets the relay link them, so devices should derive a fresh key per meeting.
   How devices derive and exchange keys is not settled yet.
-- **The relay stores nothing.** The Cloudflare adapter keeps per-connection
-  counters in memory and in the socket attachment only.
+- **The relay stores nothing it relays.** The Cloudflare adapter keeps
+  per-connection counters in memory and in the socket attachment, and, for
+  a served key, which of its meetings are waiting and since when. That entry
+  goes when the meeting pairs or ends, and in any case after twice the wait
+  limit.
 
 ## Known gaps
 

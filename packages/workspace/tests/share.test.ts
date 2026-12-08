@@ -1,0 +1,95 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { ShareScope, cleanPath, decodeShareLink, encodeShareLink, shareUrl, type ShareLink } from '../src/share/index.ts';
+
+const link: ShareLink = {
+  relay: 'wss://relay.example',
+  sharer: new Uint8Array(32).fill(1),
+  guestSeed: new Uint8Array(32).fill(2),
+  grant: new Uint8Array([9, 8, 7]),
+  id: 'abc',
+  paths: ['notes', 'plan.md'],
+  access: 'edit',
+  expiresAt: 1_800_000_000_000,
+};
+
+test('a share link reads back as it was written, from any of its forms', () => {
+  const value = encodeShareLink(link);
+  assert.match(value, /^[A-Za-z0-9_-]+$/);
+  for (const form of [value, `share=${value}`, `#share=${value}&doc=notes/a.md`, shareUrl('https://web.example/', link)]) {
+    const back = decodeShareLink(form);
+    assert.deepEqual({ ...back, sharer: [...back.sharer], guestSeed: [...back.guestSeed], grant: [...back.grant] }, {
+      ...link,
+      sharer: [...link.sharer],
+      guestSeed: [...link.guestSeed],
+      grant: [...link.grant],
+    });
+  }
+});
+
+test('anything that is not a share link is refused', () => {
+  for (const bad of ['', 'share=!!', '#share=e30', encodeShareLink({ ...link, relay: 'http://x' })]) {
+    assert.throws(() => decodeShareLink(bad));
+  }
+});
+
+test('a path cannot climb out, or into the workspace folder', () => {
+  assert.equal(cleanPath('/notes/a.md/'), 'notes/a.md');
+  assert.equal(cleanPath(''), '');
+  for (const bad of ['../x', 'a/../b', 'a//b', 'a/./b', 'a\\b', '.workspace/keys', 'x/.Workspace', 'a\0b']) {
+    assert.throws(() => cleanPath(bad), bad);
+  }
+});
+
+test('a scope covers its paths and what is under them, and leads to them', () => {
+  const scope = new ShareScope(['notes', 'docs/plan.md']);
+  assert.equal(scope.covers('notes'), true);
+  assert.equal(scope.covers('notes/a.md'), true);
+  assert.equal(scope.covers('notesX'), false);
+  assert.equal(scope.covers('docs'), false);
+  assert.equal(scope.covers('docs/other.md'), false);
+  assert.deepEqual(scope.leadsTo('').sort((a, b) => a.name.localeCompare(b.name)), [
+    { name: 'docs', beyond: true },
+    { name: 'notes', beyond: false },
+  ]);
+  assert.deepEqual(scope.leadsTo('docs'), [{ name: 'plan.md', beyond: false }]);
+  assert.deepEqual(scope.leadsTo('elsewhere'), []);
+  assert.equal(new ShareScope(['']).covers('anything/at/all'), true);
+});
+
+test('a scope follows what it covers when that moves, and nothing else', () => {
+  const scope = new ShareScope(['notes', 'docs/plan.md']);
+  assert.deepEqual(scope.moved('docs/plan.md', 'docs/Plan.textbundle')?.paths, ['notes', 'docs/Plan.textbundle']);
+  assert.deepEqual(scope.moved('notes', 'archive/notes')?.paths, ['archive/notes', 'docs/plan.md']);
+  // Something inside a covered folder moving within it changes nothing.
+  assert.equal(scope.moved('notes/a.md', 'notes/b.md'), null);
+  assert.equal(scope.moved('docs/other.md', 'docs/plan.md'), null);
+  assert.equal(scope.moved('notesX', 'elsewhere'), null);
+  assert.equal(new ShareScope(['']).moved('a', 'b'), null);
+  assert.throws(() => scope.moved('notes', '../out'));
+});
+
+test("the browser's ed25519 scalar multiplication matches libsodium's", async () => {
+  const sodium = (await import('sodium-universal')).default;
+  const { scalarmultEd25519Noclamp } = await import('../src/share/sodium-browser.ts');
+  for (let i = 0; i < 20; i++) {
+    const pk = new Uint8Array(32);
+    const sk = new Uint8Array(64);
+    sodium.crypto_sign_keypair(pk, sk);
+    const scalar = new Uint8Array(32);
+    sodium.randombytes_buf(scalar);
+    scalar[0]! &= 248;
+    scalar[31]! &= 127;
+    scalar[31]! |= 64;
+    const native = new Uint8Array(32);
+    sodium.crypto_scalarmult_ed25519_noclamp(native, scalar, pk);
+    const ours = new Uint8Array(32);
+    scalarmultEd25519Noclamp(ours, scalar, pk);
+    assert.deepEqual(ours, native);
+  }
+  // A point of small order is refused, as libsodium refuses it.
+  const small = new Uint8Array(32);
+  small[0] = 1;
+  assert.throws(() => scalarmultEd25519Noclamp(new Uint8Array(32), new Uint8Array(32).fill(9), small));
+});

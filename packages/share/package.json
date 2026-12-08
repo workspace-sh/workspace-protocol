@@ -1,0 +1,36 @@
+{
+  "name": "@workspace.sh/share",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Pre-alpha. The sharing side of live share: holds a device's shares open at a relay and serves their files to the browsers that hold the links.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/host.ts",
+      "default": "./src/host.ts"
+    }
+  },
+  "bin": {
+    "workspace-share": "./src/cli.ts"
+  },
+  "scripts": {
+    "start": "node --experimental-strip-types --no-warnings src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --no-warnings --test \"tests/**/*.test.ts\""
+  },
+  "engines": {
+    "node": ">=22.6"
+  },
+  "dependencies": {
+    "@workspace.sh/p2p-runtime": "*",
+    "@workspace.sh/ucan-boundary": "*",
+    "@workspace.sh/workspace": "*",
+    "b4a": "1.8.0",
+    "sodium-universal": "5.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.9.0",
+    "typescript": "^5.6.0"
+  }
+}

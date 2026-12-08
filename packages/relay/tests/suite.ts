@@ -12,6 +12,7 @@ export const TEST_LIMITS: Limits = {
   maxMeetingBytes: 256 * 1024,
   maxMeetingMs: 60_000,
   silenceMs: 1_500,
+  maxWaiting: 16,
 };
 
 interface Client {
@@ -52,6 +53,9 @@ function connect(url: string): Client {
     opened: new Promise((r) => {
       ws.addEventListener('open', () => r(true));
       ws.addEventListener('close', () => r(false));
+      // A refused upgrade: Node 22's WebSocket reports the error and never
+      // closes (a browser does both), so the error alone says it didn't open.
+      ws.addEventListener('error', () => r(false));
     }),
     paired,
     closed: new Promise((r) => ws.addEventListener('close', (e) => r({ code: e.code, reason: e.reason }))),
@@ -123,15 +127,87 @@ export function relaySuite(name: string, start: () => Promise<{ url: string; clo
       const key = newKey();
       const [a, b] = await pair(base, key);
       const c = connect(`${base}/v1/pair/${key}`);
-      assert.equal(await within(c.opened, CLOSE_WAIT_MS, 'third refused'), false);
+      const { code } = await within(c.closed, CLOSE_WAIT_MS, 'third refused');
+      assert.equal(code, CLOSE.FULL);
       a.ws.close();
       await b.closed;
+    });
+
+    it('several devices serve one key: each that reaches it meets one of them, and they never meet each other', async () => {
+      const key = newKey();
+      const s1 = connect(`${base}/v1/serve/${key}`);
+      assert.equal(await within(s1.opened, 5000, 's1 open'), true);
+      const s2 = connect(`${base}/v1/serve/${key}`);
+      assert.equal(await within(s2.opened, 5000, 's2 open'), true);
+      // Two serving, nobody reaching: neither is paired.
+      const early = await Promise.race([
+        Promise.race([s1.paired, s2.paired]).then(() => 'paired'),
+        new Promise((r) => setTimeout(() => r('waiting'), 300)),
+      ]);
+      assert.equal(early, 'waiting');
+
+      // The first to reach the key meets the one that has served longest, the next the other.
+      const r1 = connect(`${base}/v1/reach/${key}`);
+      await within(Promise.all([r1.paired, s1.paired]), 5000, 'r1 meets s1');
+      const r2 = connect(`${base}/v1/reach/${key}`);
+      await within(Promise.all([r2.paired, s2.paired]), 5000, 'r2 meets s2');
+
+      // Each pair is its own meeting.
+      r1.ws.send(new Uint8Array([1]));
+      r2.ws.send(new Uint8Array([2]));
+      assert.deepEqual([...(await within(s1.next(), 3000, 's1 receives'))], [1]);
+      assert.deepEqual([...(await within(s2.next(), 3000, 's2 receives'))], [2]);
+      s2.ws.send(new Uint8Array([3]));
+      assert.deepEqual([...(await within(r2.next(), 3000, 'r2 receives'))], [3]);
+
+      // One meeting ending leaves the other going.
+      r1.ws.close();
+      assert.equal((await within(s1.closed, CLOSE_WAIT_MS, 's1 told')).code, CLOSE.PEER_LEFT);
+      r2.ws.send(new Uint8Array([4]));
+      assert.deepEqual([...(await within(s2.next(), 3000, 's2 still receives'))], [4]);
+      r2.ws.close();
+      await within(s2.closed, CLOSE_WAIT_MS, 's2 told');
+    });
+
+    it('one that reaches a key before anyone serves it waits, and meets the first to serve', async () => {
+      const key = newKey();
+      const r = connect(`${base}/v1/reach/${key}`);
+      assert.equal(await within(r.opened, 5000, 'reach open'), true);
+      const s = connect(`${base}/v1/serve/${key}`);
+      await within(Promise.all([r.paired, s.paired]), 5000, 'met');
+      s.ws.send(new Uint8Array([9]));
+      assert.deepEqual([...(await within(r.next(), 3000, 'r receives'))], [9]);
+      r.ws.close();
+      await within(s.closed, CLOSE_WAIT_MS, 's told');
+    });
+
+    it('serving a key and pairing under it are apart: they never meet', async () => {
+      const key = newKey();
+      const s1 = connect(`${base}/v1/serve/${key}`);
+      assert.equal(await within(s1.opened, 5000, 'serve open'), true);
+      const p1 = connect(`${base}/v1/pair/${key}`);
+      assert.equal(await within(p1.opened, 5000, 'pair open'), true);
+      const p2 = connect(`${base}/v1/pair/${key}`);
+      await within(Promise.all([p1.paired, p2.paired]), 5000, 'the pair meets itself');
+      const early = await Promise.race([s1.paired.then(() => 'paired'), new Promise((r) => setTimeout(() => r('waiting'), 300))]);
+      assert.equal(early, 'waiting');
+      p1.ws.close();
+      s1.ws.close();
+      await within(Promise.all([p2.closed, s1.closed]), CLOSE_WAIT_MS, 'closed');
+    });
+
+    it('a device serving a key is let go at the wait limit, like any other', async () => {
+      const s = connect(`${base}/v1/serve/${newKey()}`);
+      await s.opened;
+      assert.equal((await within(s.closed, TEST_LIMITS.waitMs + CLOSE_WAIT_MS, 'wait limit')).code, CLOSE.NO_PEER);
     });
 
     it('refuses a path without a valid meeting key', async () => {
       for (const path of ['/v1/pair/short', `/v1/pair/${newKey().toUpperCase()}`, `/v2/pair/${newKey()}`]) {
         const c = connect(`${base}${path}`);
         assert.equal(await within(c.opened, CLOSE_WAIT_MS, path), false, path);
+        // Left connecting by Node's WebSocket after a refused upgrade, it would keep the process open.
+        c.ws.close();
       }
     });
 

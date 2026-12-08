@@ -1,0 +1,277 @@
+// The relay client: a fallback for two devices that cannot reach each other
+// directly, such as a phone behind a carrier's NAT and a desktop behind a
+// router that defeats hole-punching.
+//
+// Both devices open a WebSocket to a blind relay (workspace-sh/
+// workspace-protocol, packages/relay) under the same meeting key. The relay
+// pairs them and passes bytes it cannot read: the devices run the same Noise
+// handshake over the pipe as over a direct connection, and the connection
+// then goes through the same gate. The relay is told nothing but the key.
+//
+// The meeting key comes from a Diffie-Hellman exchange between the two
+// devices' identity keys, so only those two can compute it: nobody else can
+// take the meeting's place first. It changes every hour, so the relay cannot
+// link one hour's meetings to the next by key alone (it still sees addresses).
+
+import b4a from 'b4a';
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore -- no types
+import sodium from 'sodium-universal';
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore -- no types
+import NoiseSecretStream from '@hyperswarm/secret-stream';
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore -- no types
+import { Duplex } from 'streamx';
+
+/** The relay's wire protocol version this client speaks. */
+export const RELAY_PROTOCOL = 1;
+/** How often a device sends the relay a heartbeat; the relay lets a silent one go. */
+export const RELAY_HEARTBEAT_MS = 20_000;
+/** A relay that has answered no heartbeat for this long is taken to be gone. */
+export const RELAY_SILENCE_MS = 45_000;
+/** How long one meeting key lasts. */
+export const MEETING_EPOCH_MS = 60 * 60 * 1000;
+const CONTEXT = b4a.from('workspace-relay/meeting-key/v1');
+
+export interface KeyPair {
+  publicKey: Uint8Array;
+  secretKey: Uint8Array;
+}
+
+/** The smallest WebSocket this client needs; the global one in Node and browsers fits. */
+export interface RelaySocket {
+  binaryType: string;
+  readonly readyState: number;
+  bufferedAmount?: number;
+  send(data: Uint8Array | string): void;
+  close(code?: number, reason?: string): void;
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onclose: ((ev: { code?: number }) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+}
+
+export type RelaySocketFactory = (url: string) => RelaySocket;
+
+function compare(a: Uint8Array, b: Uint8Array): number {
+  return b4a.compare(b4a.from(a), b4a.from(b));
+}
+
+/**
+ * The meeting key two devices use at `now`, hex: the same on both sides, and
+ * computable by nobody else.
+ */
+export function meetingKey(mine: KeyPair, theirs: Uint8Array, now = Date.now()): string {
+  const myCurve = b4a.alloc(32);
+  const theirCurve = b4a.alloc(32);
+  const shared = b4a.alloc(32);
+  sodium.crypto_sign_ed25519_sk_to_curve25519(myCurve, b4a.from(mine.secretKey));
+  sodium.crypto_sign_ed25519_pk_to_curve25519(theirCurve, b4a.from(theirs));
+  sodium.crypto_scalarmult(shared, myCurve, theirCurve);
+  const [lo, hi] = compare(mine.publicKey, theirs) < 0 ? [mine.publicKey, theirs] : [theirs, mine.publicKey];
+  const epoch = b4a.alloc(8);
+  new DataView(epoch.buffer, epoch.byteOffset, 8).setBigUint64(0, BigInt(Math.floor(now / MEETING_EPOCH_MS)));
+  const out = b4a.alloc(32);
+  sodium.crypto_generichash(out, b4a.concat([CONTEXT, epoch, b4a.from(lo), b4a.from(hi)]), shared);
+  sodium.sodium_memzero(myCurve);
+  sodium.sodium_memzero(shared);
+  return b4a.toString(out, 'hex');
+}
+
+/**
+ * Keeps a heartbeat on a relay socket from the moment it opens: a `ping`
+ * every RELAY_HEARTBEAT_MS, so the relay lets this device go within seconds
+ * of it losing its network, and the socket closed here when the relay has
+ * answered none for RELAY_SILENCE_MS, so this device notices a dead path as
+ * quickly and looks for the other device again. Returns the function that
+ * records an answer; the heartbeat stops when the socket closes.
+ */
+interface Heartbeat {
+  pong(): void;
+  stop(): void;
+  /** What happens when the relay has stopped answering; the socket is closed first. */
+  onDead: () => void;
+}
+
+function heartbeat(ws: RelaySocket, opts: { intervalMs?: number; silenceMs?: number } = {}): Heartbeat {
+  const interval = opts.intervalMs ?? RELAY_HEARTBEAT_MS;
+  const silence = opts.silenceMs ?? RELAY_SILENCE_MS;
+  let heard = Date.now();
+  const beat = () => {
+    if (ws.readyState !== 1) return;
+    if (Date.now() - heard > silence) {
+      stop();
+      try {
+        ws.close(1000);
+      } catch {
+        /* already closed */
+      }
+      self.onDead();
+      return;
+    }
+    try {
+      ws.send('ping');
+    } catch {
+      /* closing */
+    }
+  };
+  const timer = setInterval(beat, Math.min(interval, silence / 2));
+  if (typeof (timer as { unref?: () => void }).unref === 'function') (timer as { unref: () => void }).unref();
+  const stop = () => clearInterval(timer);
+  const self: Heartbeat = {
+    pong: () => {
+      heard = Date.now();
+    },
+    stop,
+    onDead: () => {},
+  };
+  return self;
+}
+
+/** A byte stream over a paired WebSocket, for NoiseSecretStream to run over. */
+class SocketStream extends Duplex {
+  private readonly ws: RelaySocket;
+  constructor(ws: RelaySocket, beat: Heartbeat) {
+    super();
+    this.ws = ws;
+    // A relay that stopped answering is a path that has gone: end the
+    // connection now, so the devices look for each other again.
+    beat.onDead = () => this.destroy(new Error('relay stopped answering'));
+    ws.onmessage = (ev) => {
+      // After `paired` the relay sends only binary frames, and its answers to heartbeats.
+      if (ev.data === 'pong') return beat.pong();
+      if (typeof ev.data === 'string') return this.destroy(new Error('relay sent text after pairing'));
+      beat.pong();
+      this.push(b4a.from(ev.data as ArrayBuffer));
+    };
+    // The relay closed the socket: the other device left, the relay ended the
+    // meeting, or the path went. Nothing more can cross it either way, so the
+    // connection ends, rather than waiting on a write side nobody will close.
+    ws.onclose = () => {
+      beat.stop();
+      this.destroy();
+    };
+    ws.onerror = () => this.destroy(new Error('relay socket failed'));
+  }
+  override _write(data: unknown, cb: (err: Error | null) => void): void {
+    try {
+      this.ws.send(data as Uint8Array);
+      cb(null);
+    } catch (err) {
+      cb(err as Error);
+    }
+  }
+  override _final(cb: (err: Error | null) => void): void {
+    this.ws.close(1000);
+    cb(null);
+  }
+  override _destroy(cb: (err: Error | null) => void): void {
+    try {
+      this.ws.close(1000);
+    } catch {
+      /* already closed */
+    }
+    cb(null);
+  }
+}
+
+export interface MeetOptions {
+  /** The relay's base URL, e.g. wss://relay.example */
+  url: string;
+  keyPair: KeyPair;
+  /** The device to meet, by its identity public key. */
+  remotePublicKey: Uint8Array;
+  /** Give up if nobody is paired within this long. */
+  timeoutMs?: number;
+  socket?: RelaySocketFactory;
+  now?: number;
+  /** Heartbeat timings, for tests. */
+  heartbeat?: { intervalMs?: number; silenceMs?: number };
+  /** Called, before meet resolves null, when the meeting already had its two devices. */
+  onFull?: () => void;
+}
+
+/** The relay's close code for a meeting that already has its two devices (CLOSE.FULL in packages/relay). */
+const RELAY_FULL = 4005;
+
+const defaultSocket: RelaySocketFactory = (url) => {
+  const WS = (globalThis as { WebSocket?: new (url: string) => RelaySocket }).WebSocket;
+  if (!WS) throw new Error('no WebSocket on this platform; pass a socket factory');
+  return new WS(url);
+};
+
+/**
+ * Meet one device at the relay. Resolves with an encrypted, authenticated
+ * connection to exactly that device, or null if it did not come.
+ *
+ * The connection is a NoiseSecretStream, as Hyperswarm's are, so it can be
+ * handed to the same gate. It carries `relayed: true`.
+ */
+export function meet(opts: MeetOptions): Promise<RelayedConnection | null> {
+  const key = meetingKey(opts.keyPair, opts.remotePublicKey, opts.now);
+  const base = opts.url.replace(/\/+$/, '');
+  const ws = (opts.socket ?? defaultSocket)(`${base}/v${RELAY_PROTOCOL}/pair/${key}`);
+  ws.binaryType = 'arraybuffer';
+  let beat: Heartbeat | null = null;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (conn: RelayedConnection | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (conn === null) {
+        beat?.stop();
+        try {
+          ws.close(1000);
+        } catch {
+          /* already closed */
+        }
+      }
+      resolve(conn);
+    };
+    const timer = setTimeout(() => finish(null), opts.timeoutMs ?? 75_000);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') (timer as { unref: () => void }).unref();
+    const startBeat = () => {
+      beat = heartbeat(ws, opts.heartbeat);
+      beat.onDead = () => finish(null);
+      return beat;
+    };
+    ws.onopen = () => {
+      startBeat();
+      try {
+        ws.send('ping');
+      } catch {
+        /* closing */
+      }
+    };
+    ws.onerror = () => finish(null);
+    ws.onclose = (ev) => {
+      if (!settled && ev?.code === RELAY_FULL) opts.onFull?.();
+      finish(null);
+    };
+    ws.onmessage = (ev) => {
+      if (ev.data === 'pong') return beat?.pong();
+      if (ev.data !== 'paired') return finish(null);
+      const pairedBeat = beat ?? startBeat();
+      // The lower key starts the handshake; XX, so each learns and checks the other.
+      const initiator = compare(opts.keyPair.publicKey, opts.remotePublicKey) < 0;
+      const raw = new SocketStream(ws, pairedBeat);
+      const conn = new NoiseSecretStream(initiator, raw, { keyPair: opts.keyPair }) as RelayedConnection;
+      conn.relayed = true;
+      conn.relayUrl = opts.url;
+      conn.on('error', () => finish(null));
+      conn.once('close', () => finish(null));
+      conn.once('open', () => {
+        if (!conn.remotePublicKey || compare(conn.remotePublicKey, opts.remotePublicKey) !== 0) {
+          conn.destroy(new Error('relay paired this device with the wrong peer'));
+          return finish(null);
+        }
+        finish(conn);
+      });
+    };
+  });
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type RelayedConnection = any & { relayed: true; remotePublicKey: Uint8Array };

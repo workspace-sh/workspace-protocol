@@ -12,6 +12,7 @@
 // assertion that matters is "the creating device can reopen its own workspace",
 // and nothing weaker would have caught it.
 
+import { containerEncode } from '@workspace.sh/ucan-boundary';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -19,9 +20,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { didFromSeed } from '@workspace.sh/p2p-runtime';
+import { encodeInvite } from '@workspace.sh/portable-bootstrap';
 import { NodeTransport } from '@workspace.sh/p2p-runtime/ipc';
 import { RemoteWorkspace } from '../src/ipc/remote-base.ts';
-import { createWorkspace, openWorkspace } from '../src/ipc/remote.node.ts';
+import { askToJoinWorkspace, createWorkspace, joinWorkspace, openWorkspace } from '../src/ipc/remote.node.ts';
+import { JOIN_CANCELLED, type AskStage, type JoinStage } from '../src/index.ts';
 
 const ROOT_SEED = new Uint8Array(32).fill(7);
 // Deliberately NOT the root seed: the bug is invisible when they are equal.
@@ -54,6 +57,394 @@ test('the device that creates a workspace can reopen it', async () => {
     assert.equal(typeof reopened.id, 'string');
     assert.ok(reopened.id.length > 0);
     await reopened.close();
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('through a real child, a join reports its stage and a cancel reaches it while it runs', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  try {
+    const root = didFromSeed(new Uint8Array(32).fill(9));
+    const stages: JoinStage[] = [];
+    const controller = new AbortController();
+    const started = Date.now();
+    await assert.rejects(
+      () =>
+        joinWorkspace({
+          link: `workspace://v1/${root.slice('did:key:'.length)}`,
+          folder: join(base, 'Joined.workspace'),
+          storage: join(base, 'store'),
+          identitySeed: DEVICE_SEED,
+          // No DHT, so nothing is ever found: the join would run until its timeout.
+          bootstrap: [],
+          timeoutMs: 60_000,
+          onProgress: (stage) => {
+            stages.push(stage);
+            controller.abort();
+          },
+          signal: controller.signal,
+        }),
+      (e: Error) => e.message === JOIN_CANCELLED,
+    );
+    assert.deepEqual(stages, ['finding-grant']);
+    assert.ok(Date.now() - started < 20_000, `took ${Date.now() - started} ms`);
+
+    // Already cancelled: the cancel follows the join onto the pipe at once,
+    // usually in the same chunk. Queued behind the join, it would only be
+    // read after the 60 s timeout.
+    const again = Date.now();
+    await assert.rejects(
+      () =>
+        joinWorkspace({
+          link: `workspace://v1/${root.slice('did:key:'.length)}`,
+          folder: join(base, 'Joined.workspace'),
+          storage: join(base, 'store'),
+          identitySeed: DEVICE_SEED,
+          bootstrap: [],
+          timeoutMs: 60_000,
+          signal: AbortSignal.abort(),
+        }),
+      (e: Error) => e.message === JOIN_CANCELLED,
+    );
+    assert.ok(Date.now() - again < 20_000, `took ${Date.now() - again} ms`);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('through a real child, an ask reports its stage and a cancel reaches it while it runs', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  try {
+    const root = didFromSeed(new Uint8Array(32).fill(21));
+    const stages: AskStage[] = [];
+    const controller = new AbortController();
+    const started = Date.now();
+    await assert.rejects(
+      () =>
+        askToJoinWorkspace({
+          link: `workspace://v1/${root.slice('did:key:'.length)}`,
+          folder: join(base, 'Asked.workspace'),
+          storage: join(base, 'store'),
+          identitySeed: DEVICE_SEED,
+          name: 'a phone',
+          // No DHT, so no admin is ever found: the ask would run until its
+          // own timeout.
+          bootstrap: [],
+          timeoutMs: 60_000,
+          onStage: (stage) => {
+            stages.push(stage);
+            controller.abort();
+          },
+          signal: controller.signal,
+        }),
+      (e: Error) => e.message === JOIN_CANCELLED,
+    );
+    assert.deepEqual(stages, ['finding-admin']);
+    assert.ok(Date.now() - started < 20_000, `took ${Date.now() - started} ms`);
+
+    // Already cancelled: reaches the child at once, the same as a join's.
+    const again = Date.now();
+    await assert.rejects(
+      () =>
+        askToJoinWorkspace({
+          link: `workspace://v1/${root.slice('did:key:'.length)}`,
+          folder: join(base, 'Asked.workspace'),
+          storage: join(base, 'store'),
+          identitySeed: DEVICE_SEED,
+          name: 'a phone',
+          bootstrap: [],
+          timeoutMs: 60_000,
+          signal: AbortSignal.abort(),
+        }),
+      (e: Error) => e.message === JOIN_CANCELLED,
+    );
+    assert.ok(Date.now() - again < 20_000, `took ${Date.now() - again} ms`);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('through a real child, an invite crosses as the link spells it, and a near-miss is refused there', async () => {
+  // The invite reaches the child as z-base-32 TEXT and the child decodes it,
+  // so the strictness a bearer token needs — refuse every near-miss rather
+  // than guess — now lives on that side. These prove it moved rather than
+  // disappeared.
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  try {
+    const root = didFromSeed(new Uint8Array(32).fill(22));
+    const link = `workspace://v1/${root.slice('did:key:'.length)}`;
+    const ask = (invite: string, signal?: AbortSignal, onStage?: (s: AskStage) => void) =>
+      askToJoinWorkspace({
+        link,
+        folder: join(base, `Claimed-${invite.length}-${Math.random()}.workspace`),
+        storage: join(base, 'store'),
+        identitySeed: DEVICE_SEED,
+        name: 'a laptop',
+        invite,
+        bootstrap: [],
+        timeoutMs: 60_000,
+        ...(signal === undefined ? {} : { signal }),
+        ...(onStage === undefined ? {} : { onStage }),
+      });
+
+    // A well-formed invite is accepted by the child, which goes on to look
+    // for an admin — there is none without a DHT, so cancel once it starts.
+    const good = encodeInvite({ seed: new Uint8Array(32).fill(7), chain: containerEncode([new Uint8Array(64).fill(9)], 'bytes') });
+    const controller = new AbortController();
+    const stages: AskStage[] = [];
+    await assert.rejects(
+      () =>
+        ask(good, controller.signal, (stage) => {
+          stages.push(stage);
+          controller.abort();
+        }),
+      (e: Error) => e.message === JOIN_CANCELLED,
+    );
+    assert.deepEqual(stages, ['finding-admin'], 'a valid invite never reached the point of looking for an admin');
+
+    // Every way a string can be almost an invite, refused before anything is
+    // sent — and none of them is a JOIN_CANCELLED or a timeout.
+    const nearMisses: Array<[string, string]> = [
+      [good.slice(0, -1), 'copied one character short'],
+      [`${good}y`, 'one character too many'],
+      [good.replace(/.$/, '9'), 'non-canonical final character'],
+      [good.replace(/^./, '0'), 'a character outside the alphabet'],
+      [good.toUpperCase(), 'upper case'],
+      ['', 'empty'],
+    ];
+    for (const [invite, what] of nearMisses) {
+      const started = Date.now();
+      await assert.rejects(
+        () => ask(invite),
+        (e: Error) => e.message !== JOIN_CANCELLED && !/online/.test(e.message),
+        `${what} was not refused outright`,
+      );
+      assert.ok(Date.now() - started < 20_000, `${what} waited instead of refusing (${Date.now() - started} ms)`);
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('through a real child, a claim with no admin online says it is waiting, and an ask does not borrow the word', async () => {
+  // An invite lasts a week, so a claim usually starts with the admin offline.
+  // It must say it is waiting rather than sit on its opening stage — and an
+  // ASK must not pick up the same stage from the same timer, since for an ask
+  // `waiting-for-admin` means an admin's channel is open and a person is
+  // looking at the request.
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  try {
+    const root = didFromSeed(new Uint8Array(32).fill(23));
+    const link = `workspace://v1/${root.slice('did:key:'.length)}`;
+    const run = async (invite: string | undefined) => {
+      const stages: AskStage[] = [];
+      const controller = new AbortController();
+      const cancelLater = setTimeout(() => controller.abort(), 7_000);
+      await assert.rejects(
+        () =>
+          askToJoinWorkspace({
+            link,
+            folder: join(base, `W-${Math.random()}.workspace`),
+            storage: join(base, 'store'),
+            identitySeed: DEVICE_SEED,
+            name: 'a laptop',
+            ...(invite === undefined ? {} : { invite }),
+            bootstrap: [],
+            timeoutMs: 60_000,
+            onStage: (stage) => stages.push(stage),
+            signal: controller.signal,
+          }),
+        (e: Error) => e.message === JOIN_CANCELLED,
+      );
+      clearTimeout(cancelLater);
+      return stages;
+    };
+
+    assert.deepEqual(await run(encodeInvite({ seed: new Uint8Array(32).fill(7), chain: containerEncode([new Uint8Array(64).fill(9)], 'bytes') })), ['finding-admin', 'waiting-for-admin']);
+    assert.deepEqual(await run(undefined), ['finding-admin'], 'an ask with no admin borrowed the claim\'s waiting stage');
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('through a real child, requests can be switched on and off and the inbox read', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  const folder = join(base, 'acme.workspace');
+  const ADMIN_SEED = new Uint8Array(32).fill(31);
+  try {
+    const admin = await createWorkspace({
+      folder,
+      name: 'Acme',
+      storage: join(base, 'store'),
+      rootSeed: ADMIN_SEED,
+      identitySeed: ADMIN_SEED,
+      bootstrap: [],
+    });
+
+    assert.deepEqual(await admin.listRequests(), []);
+    assert.equal(await admin.setRequestsEnabled(true), true);
+    assert.equal(await admin.setRequestsEnabled(false), false);
+    // Still nothing pending — this is the wire round-trip, not the exchange
+    // itself, which yarn p2p:smoke:request-to-join proves against a real peer.
+    assert.deepEqual(await admin.listRequests(), []);
+
+    await admin.close();
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('through a real child, invites are minted, listed and taken back', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  const folder = join(base, 'acme.workspace');
+  const ADMIN_SEED = new Uint8Array(32).fill(33);
+  try {
+    const admin = await createWorkspace({
+      folder,
+      name: 'Acme',
+      storage: join(base, 'store'),
+      rootSeed: ADMIN_SEED,
+      identitySeed: ADMIN_SEED,
+      bootstrap: [],
+    });
+
+    assert.deepEqual(await admin.listInvites(), []);
+
+    const { link, invite } = await admin.createInvite({ label: 'for a laptop' });
+    // The link carries the secret and the record does not — this is the whole
+    // property the store is built around, so it is checked over the wire too.
+    // The invite: its key's seed and the delegation to it, in z-base-32.
+    assert.match(link, /^workspace:\/\/v1\/z[^#]+#invite=[ybndrfg8ejkmcpqxot1uwisza345h769]+$/);
+    const secret = link.slice(link.indexOf('#invite=') + '#invite='.length);
+    assert.equal(JSON.stringify(invite).includes(secret), false, 'a record carried the secret over the wire');
+    assert.equal(invite.usesLeft, 1);
+    assert.equal(invite.revoked, false);
+    assert.equal(invite.label, 'for a laptop');
+
+    const listed = await admin.listInvites();
+    assert.deepEqual(listed.map((i) => i.id), [invite.id]);
+
+    assert.equal(await admin.revokeInvite(invite.id), true);
+    assert.equal(await admin.revokeInvite(invite.id), false, 'revoking twice is not a second change');
+    assert.equal((await admin.listInvites())[0]?.revoked, true, 'a revoked invite is still listed until it lapses');
+
+    // Minting a second one proves the first did not leave anything wedged.
+    const second = await admin.createInvite({ uses: 3 });
+    assert.equal(second.invite.usesLeft, 3);
+    assert.notEqual(second.link, link);
+
+    await admin.close();
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('through a real child, a member can be revoked and is remembered', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  const folder = join(base, 'acme.workspace');
+  const ADMIN_SEED = new Uint8Array(32).fill(34);
+  const MEMBER = didFromSeed(new Uint8Array(32).fill(44));
+  try {
+    const admin = await createWorkspace({
+      folder,
+      name: 'Acme',
+      storage: join(base, 'store'),
+      rootSeed: ADMIN_SEED,
+      identitySeed: ADMIN_SEED,
+      bootstrap: [],
+    });
+
+    assert.deepEqual(await admin.revokedMembers(), []);
+    // Only a grant can be revoked: one for a device never let in is refused.
+    await assert.rejects(admin.revokeMember(MEMBER), /nothing to revoke/);
+    await admin.invite(MEMBER);
+    await admin.revokeMember(MEMBER);
+
+    const revoked = await admin.revokedMembers();
+    assert.deepEqual(revoked.map((r) => r.subject), [MEMBER]);
+    assert.equal(typeof revoked[0]!.at, 'number');
+    // The revocation itself does not cross: it is checked where the block is read.
+    assert.equal('container' in revoked[0]!, false);
+
+    // That a revoked device is actually REFUSED needs two devices and a real
+    // network; yarn p2p:smoke:revocation proves it. This is the wire.
+    await admin.close();
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('through a real child, members are listed with how they got in and whether revoked', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  const folder = join(base, 'acme.workspace');
+  const ADMIN_SEED = new Uint8Array(32).fill(35);
+  // A real key: an envelope is sealed to it, which a made-up DID cannot be.
+  const MEMBER = didFromSeed(new Uint8Array(32).fill(36));
+  let admin: RemoteWorkspace | undefined;
+  try {
+    admin = await createWorkspace({
+      folder,
+      name: 'Acme',
+      storage: join(base, 'store'),
+      rootSeed: ADMIN_SEED,
+      identitySeed: ADMIN_SEED,
+      bootstrap: [],
+    });
+
+    assert.deepEqual(await admin.listMembers(), [], 'the admin device listed itself');
+    await admin.invite(MEMBER);
+    await admin.revokeMember(MEMBER);
+
+    const [member, ...rest] = await admin.listMembers();
+    assert.deepEqual(rest, []);
+    assert.equal(member?.did, MEMBER);
+    assert.deepEqual(member?.admission, { via: 'share' });
+    assert.equal(typeof member?.revokedAt, 'number');
+  } finally {
+    // Here, so a failed assertion reports rather than leaving the child running.
+    await admin?.close();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('a handle that is told it can write says so, without reopening', async () => {
+  // Writability is fixed today: the creating device writes and everyone else
+  // reads. It stops being fixed the moment write access can be granted to a
+  // running device (#512), and a handle that answered the value it had at open
+  // would refuse edits the person has just been given.
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  const folder = join(base, 'acme.workspace');
+  try {
+    const created = await createWorkspace({
+      folder,
+      name: 'Acme',
+      storage: join(base, 'store'),
+      rootSeed: ROOT_SEED,
+      identitySeed: DEVICE_SEED,
+      bootstrap: [],
+    });
+    assert.equal(created.writable, true);
+
+    // What the child sends when a workspace's status changes. Delivered
+    // through the transport the handle is listening on, as the child's own
+    // events are.
+    const deliver = (writable: boolean) => {
+      (created as unknown as { handleMessage(msg: unknown): void }).handleMessage({
+        event: 'status',
+        handle: created.handle,
+        peers: 0,
+        announce: 'announced',
+        writable,
+      });
+    };
+
+    deliver(false);
+    assert.equal(created.writable, false, 'a handle told it cannot write says so');
+    deliver(true);
+    assert.equal(created.writable, true, 'and back again, with no reopen');
+
+    await created.close();
   } finally {
     await rm(base, { recursive: true, force: true });
   }

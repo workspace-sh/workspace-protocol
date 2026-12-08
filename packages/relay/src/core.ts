@@ -9,15 +9,24 @@
 // The wire protocol, version 1:
 //   1. A device opens `wss://<relay>/v1/pair/<key>`, where <key> is 64 hex
 //      characters (32 bytes) both devices derived for this meeting.
-//   2. A third connection for a key that already has two is refused with
-//      HTTP 409 before the upgrade.
+//   2. A third connection for a key that already has two is accepted and
+//      closed at once with CLOSE.FULL: a browser can't read the status of a
+//      refused upgrade, and a close code it can.
 //   3. When the second device arrives, the relay sends the text frame
 //      `paired` to both. Devices send nothing before it.
 //   4. From then on every binary frame one device sends reaches the other
 //      unchanged. Text frames from devices are not allowed.
 //   5. When either device leaves, the relay closes the other with
 //      CLOSE.PEER_LEFT. The key can be used again for a new meeting.
-//   6. At any time a device may send the text frame `ping`; the relay
+//   6. Serving (`/v1/serve/<key>` and `/v1/reach/<key>`): any number of
+//      devices may wait under one key to serve it, up to maxWaiting, and
+//      each connection that reaches the key is paired with the one that has
+//      waited longest. Two that serve are never paired with each other, nor
+//      two that reach. Each pair is its own meeting, with its own limits, and
+//      ends as one (5). Serving and pairing are apart: a `pair` connection
+//      never meets one serving or reaching the same key. So several devices
+//      can stand ready for one visitor, and none needs to know of the others.
+//   7. At any time a device may send the text frame `ping`; the relay
 //      answers `pong` and passes nothing on. A device that has sent one is
 //      taken to be sending them, every HEARTBEAT_MS: once it has been silent
 //      for `silenceMs` it is closed with CLOSE.SILENT, and its meeting with
@@ -49,6 +58,8 @@ export const CLOSE = {
   LIMIT: 4003,
   /** A device that sends heartbeats stopped sending them. */
   SILENT: 4004,
+  /** The meeting already has its two devices. */
+  FULL: 4005,
 } as const;
 
 export interface Limits {
@@ -62,6 +73,8 @@ export interface Limits {
   maxMeetingMs: number;
   /** How long a device that pings may go without one before it is closed. */
   silenceMs: number;
+  /** Connections that may wait under one key at once to serve it, and as many to reach it. */
+  maxWaiting: number;
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -71,6 +84,9 @@ export const DEFAULT_LIMITS: Limits = {
   maxMeetingMs: 2 * 60 * 60 * 1000,
   // Two heartbeats missed, and a little over.
   silenceMs: 45_000,
+  // Enough members of one workspace standing ready for one link. A setting, not
+  // a rule: whoever runs a relay sets it (RELAY_MAX_WAITING).
+  maxWaiting: 16,
 };
 
 /** Reads limits from string settings (environment variables), keeping defaults for anything unset or invalid. */
@@ -86,28 +102,75 @@ export function limitsFrom(env: Record<string, unknown>, base: Limits = DEFAULT_
     maxMeetingBytes: read('RELAY_MAX_MEETING_BYTES', base.maxMeetingBytes),
     maxMeetingMs: read('RELAY_MAX_MEETING_MS', base.maxMeetingMs),
     silenceMs: read('RELAY_SILENCE_MS', base.silenceMs),
+    maxWaiting: read('RELAY_MAX_WAITING', base.maxWaiting),
   };
 }
 
-const PAIR_PATH = /^\/v1\/pair\/([0-9a-f]{64})$/;
+const MEET_PATH = /^\/v1\/(pair|serve|reach)\/([0-9a-f]{64})$/;
 
-/** The meeting key in a request path, or null if the path is not a pairing request. */
+/** How a connection takes part: one of two in a meeting, or serving a key or reaching one that is served. */
+export type Role = 'pair' | 'serve' | 'reach';
+
+/** The meeting key and role in a request path, or null if the path is not a meeting request. */
+export function meetingFrom(pathname: string): { key: string; role: Role } | null {
+  const m = MEET_PATH.exec(pathname);
+  return m ? { key: m[2]!, role: m[1] as Role } : null;
+}
+
+/** The meeting key in a request path, or null if the path is not a meeting request. */
 export function meetingKeyFrom(pathname: string): string | null {
-  return PAIR_PATH.exec(pathname)?.[1] ?? null;
+  return meetingFrom(pathname)?.key ?? null;
+}
+
+/** A connection already under a key, as `place` needs to see it. */
+export interface Present {
+  role: Role;
+  /** The meeting it is in, within its key. */
+  meeting: string;
+  paired: boolean;
+  joinedAt: number;
+}
+
+export type Placement =
+  | { ok: true; meeting: string; pairs: boolean }
+  | { ok: false; reason: string };
+
+/**
+ * Where a new connection with `role` goes, among those already under its
+ * key. `fresh` names a new meeting, if it starts one. Pairing and serving are
+ * apart: a `pair` connection never meets one serving or reaching the same
+ * key, nor the reverse.
+ */
+export function place(present: readonly Present[], role: Role, fresh: string, maxWaiting = DEFAULT_LIMITS.maxWaiting): Placement {
+  if (role === 'pair') {
+    const a = admit(present.filter((p) => p.role === 'pair').length);
+    return a.ok ? { ok: true, meeting: 'pair', pairs: a.pairs } : a;
+  }
+  const other: Role = role === 'serve' ? 'reach' : 'serve';
+  const waiting = present.filter((p) => !p.paired && p.role !== 'pair');
+  const partner = waiting.filter((p) => p.role === other).sort((a, b) => a.joinedAt - b.joinedAt)[0];
+  if (partner) return { ok: true, meeting: partner.meeting, pairs: true };
+  if (waiting.filter((p) => p.role === role).length >= maxWaiting) {
+    return { ok: false, reason: `${maxWaiting} already waiting` };
+  }
+  return { ok: true, meeting: fresh, pairs: false };
 }
 
 export type Admission =
   | { ok: true; pairs: boolean }
-  | { ok: false; status: number; reason: string };
+  | { ok: false; reason: string };
 
 /** Whether a new connection may join a meeting that already has `present` connections. */
 export function admit(present: number): Admission {
-  if (present >= 2) return { ok: false, status: 409, reason: 'meeting is full' };
+  if (present >= 2) return { ok: false, reason: 'meeting is full' };
   return { ok: true, pairs: present === 1 };
 }
 
 /** What one device's side of a meeting has done, as stored per connection. */
 export interface Side {
+  /** How it takes part, and the meeting it is in within its key. Absent from sides stored before serving: `pair`. */
+  role?: Role;
+  meeting?: string;
   joinedAt: number;
   pairedAt: number | null;
   bytes: number;
@@ -204,9 +267,12 @@ export function expiredDays(days: string[], now: number): string[] {
   return days.filter((d) => d < oldest);
 }
 
-export function newSide(now: number): Side {
-  return { joinedAt: now, pairedAt: null, bytes: 0 };
+export function newSide(now: number, role: Role = 'pair', meeting = 'pair'): Side {
+  return { role, meeting, joinedAt: now, pairedAt: null, bytes: 0 };
 }
+
+/** The meeting a side is in, within its key. */
+export const meetingOf = (side: Side): string => side.meeting ?? 'pair';
 
 /**
  * Each frame is counted as at least this many bytes, so a flood of tiny or

@@ -1,0 +1,144 @@
+// A fake multi-writer base for the fake runtimes in these tests.
+//
+// Every device's blocks go into one shared list, in the order they were
+// appended, and every device replays that list through the real `apply` to
+// build its views. That is a total order Autobase would also accept, which is
+// all the workspace's rules (who may write, revocation) need to be tested
+// against. Autobase's own ordering is tested in p2p-runtime (bases.test.ts).
+
+import type { BaseHost, BaseNode, BaseOptions, BaseView, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
+import { createHash } from 'node:crypto';
+
+interface Shared {
+  nodes: Array<{ from: LogKey; value: Uint8Array; optimistic: boolean; length: number }>;
+  instances: Set<FakeBase>;
+}
+
+const shared = new Map<LogKey, Shared>();
+let counter = 0;
+
+class ListView implements BaseView {
+  blocks: Uint8Array[] = [];
+  get length() {
+    return this.blocks.length;
+  }
+  async get(i: number) {
+    return this.blocks[i]!;
+  }
+  async append(b: Uint8Array) {
+    this.blocks.push(b);
+  }
+}
+
+class FakeBase implements MultiLog {
+  readonly key: LogKey;
+  readonly localWriterKey: LogKey;
+  private data = new ListView();
+  private system = new ListView();
+  private writers = new Set<LogKey>();
+  private readonly updateListeners = new Set<() => void>();
+  private readonly writableListeners = new Set<() => void>();
+  private readonly s: Shared;
+  private readonly opts: BaseOptions;
+
+  constructor(key: LogKey, local: LogKey, opts: BaseOptions) {
+    this.opts = opts;
+    this.key = key;
+    this.localWriterKey = local;
+    this.s = shared.get(key)!;
+    this.s.instances.add(this);
+  }
+
+  get writable() {
+    return this.writers.has(this.localWriterKey);
+  }
+  get length() {
+    return this.data.length;
+  }
+  get(i: number) {
+    return this.data.get(i);
+  }
+  get systemLength() {
+    return this.system.length;
+  }
+  getSystem(i: number) {
+    return this.system.get(i);
+  }
+
+  /** Replay every block from the start: a fresh, deterministic view. */
+  async recompute(): Promise<void> {
+    const wasWritable = this.writable;
+    const data = new ListView();
+    const system = new ListView();
+    const writers = new Set<LogKey>([this.key]);
+    for (const n of this.s.nodes) {
+      const isWriter = writers.has(n.from);
+      if (!isWriter && !n.optimistic) continue;
+      const host: BaseHost = {
+        addWriter: async (k) => void writers.add(k),
+        removeWriter: async (k) => void writers.delete(k),
+        ackWriter: async () => {},
+      };
+      const node: BaseNode = { value: n.value, from: n.from, length: n.length, heads: [], optimistic: n.optimistic && !isWriter };
+      await this.opts.apply([node], { data, system }, host);
+    }
+    this.data = data;
+    this.system = system;
+    this.writers = writers;
+    for (const cb of this.updateListeners) cb();
+    if (wasWritable !== this.writable) for (const cb of this.writableListeners) cb();
+  }
+
+  async append(block: Uint8Array, opts: { optimistic?: boolean } = {}) {
+    if (!this.writable && !opts.optimistic) throw new Error('not writable');
+    const length = this.s.nodes.filter((n) => n.from === this.localWriterKey).length + 1;
+    this.s.nodes.push({ from: this.localWriterKey, value: block, optimistic: opts.optimistic === true, length });
+    for (const b of this.s.instances) await b.recompute();
+  }
+
+  async update() {
+    await this.recompute();
+  }
+
+  on(event: 'update' | 'writable', cb: () => void) {
+    const set = event === 'update' ? this.updateListeners : this.writableListeners;
+    set.add(cb);
+    return () => {
+      set.delete(cb);
+    };
+  }
+
+  async close() {
+    this.s.instances.delete(this);
+  }
+}
+
+/** A writer key as the runtime gives one: 32 bytes, hex. Derived from a label so tests stay deterministic. */
+function hexKey(label: string): LogKey {
+  return createHash('sha256').update(label).digest('hex');
+}
+
+/** The base methods for a fake runtime; `device` tells this runtime's writer key apart. */
+export function fakeBases(device: string) {
+  return {
+    async createBase(opts: BaseOptions): Promise<MultiLog> {
+      const key = hexKey(`base${counter++}`);
+      shared.set(key, { nodes: [], instances: new Set() });
+      creatorOf.set(key, device);
+      const b = new FakeBase(key, key, opts);
+      await b.recompute();
+      return b;
+    },
+    async openBase(key: LogKey, opts: BaseOptions): Promise<MultiLog> {
+      if (!shared.has(key)) shared.set(key, { nodes: [], instances: new Set() });
+      // The creator reopening gets its own key back: it is the base's writer.
+      const local = creatorOf.get(key) === device ? key : hexKey(`${key}@${device}`);
+      const b = new FakeBase(key, local, opts);
+      await b.recompute();
+      return b;
+    },
+  };
+}
+
+/** Which device created each base, so reopening on that device writes as the creator. */
+export const creatorOf = new Map<LogKey, string>();

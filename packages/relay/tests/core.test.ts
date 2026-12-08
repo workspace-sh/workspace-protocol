@@ -32,3 +32,52 @@ test('days older than the keep window are the ones deleted', () => {
   const now = Date.parse('2026-11-20T12:00:00Z');
   assert.deepEqual(expiredDays(['2026-10-20', '2026-10-21', '2026-11-20'], now), ['2026-10-20']);
 });
+
+import { DEFAULT_LIMITS, limitsFrom, meetingFrom, place, type Present } from '../src/core.ts';
+
+const MAX_WAITING = DEFAULT_LIMITS.maxWaiting;
+
+test('a path names its key and how the connection takes part', () => {
+  const key = 'a'.repeat(64);
+  assert.deepEqual(meetingFrom(`/v1/pair/${key}`), { key, role: 'pair' });
+  assert.deepEqual(meetingFrom(`/v1/serve/${key}`), { key, role: 'serve' });
+  assert.deepEqual(meetingFrom(`/v1/reach/${key}`), { key, role: 'reach' });
+  assert.equal(meetingFrom(`/v1/watch/${key}`), null);
+  assert.equal(meetingFrom('/v1/serve/short'), null);
+});
+
+const at = (role: Present['role'], meeting: string, paired: boolean, joinedAt: number): Present => ({ role, meeting, paired, joinedAt });
+
+test('placing: one that reaches meets the longest-waiting server, and servers never meet each other', () => {
+  const two = [at('serve', 'm2', false, 20), at('serve', 'm1', false, 10)];
+  assert.deepEqual(place(two, 'reach', 'new'), { ok: true, meeting: 'm1', pairs: true });
+  assert.deepEqual(place(two, 'serve', 'new'), { ok: true, meeting: 'new', pairs: false });
+  // A server already paired is not met again.
+  assert.deepEqual(place([at('serve', 'm1', true, 10), at('reach', 'm1', true, 11)], 'reach', 'new'), {
+    ok: true,
+    meeting: 'new',
+    pairs: false,
+  });
+  // One waiting to reach is met by the next server.
+  assert.deepEqual(place([at('reach', 'r1', false, 5)], 'serve', 'new'), { ok: true, meeting: 'r1', pairs: true });
+});
+
+test('placing: pairing and serving are apart, and waiting is bounded', () => {
+  assert.deepEqual(place([at('pair', 'pair', false, 1)], 'serve', 'new'), { ok: true, meeting: 'new', pairs: false });
+  assert.deepEqual(place([at('serve', 'm1', false, 1)], 'pair', 'new'), { ok: true, meeting: 'pair', pairs: false });
+  const full = Array.from({ length: MAX_WAITING }, (_, i) => at('serve', `m${i}`, false, i));
+  assert.equal(place(full, 'serve', 'new').ok, false);
+  assert.equal(place(full, 'reach', 'new').ok, true);
+  // Pairing is as it was: two, then full.
+  assert.deepEqual(place([], 'pair', 'x'), { ok: true, meeting: 'pair', pairs: false });
+  assert.deepEqual(place([at('pair', 'pair', false, 1)], 'pair', 'x'), { ok: true, meeting: 'pair', pairs: true });
+  assert.equal(place([at('pair', 'pair', true, 1), at('pair', 'pair', true, 2)], 'pair', 'x').ok, false);
+});
+
+test('the waiting limit is a setting: whoever runs a relay chooses it', () => {
+  const two = [at('serve', 'm1', false, 1), at('serve', 'm2', false, 2)];
+  assert.equal(place(two, 'serve', 'new', 2).ok, false);
+  assert.equal(place(two, 'serve', 'new', 3).ok, true);
+  assert.equal(limitsFrom({ RELAY_MAX_WAITING: '4' }).maxWaiting, 4);
+  assert.equal(limitsFrom({}).maxWaiting, DEFAULT_LIMITS.maxWaiting);
+});

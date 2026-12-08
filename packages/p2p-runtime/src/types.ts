@@ -5,6 +5,8 @@
 // a spawned Node child (macOS), or a stub (web). Only what a P2P log + topic
 // looks like.
 
+import type { PeerRoute } from './route.ts';
+
 /** Stable peer identity. Today: `did:key:z…`. */
 export type Did = `did:key:${string}`;
 
@@ -35,6 +37,8 @@ export interface Log {
    * unaffected; absent means "the whole log is readable".
    */
   readonly contiguousLength?: number;
+  /** Blocks appended since this log was opened that no connected peer is known to have. */
+  readonly unshared?: number;
 
   /** Append a single block. Returns the new length. Writable logs only. */
   append(block: Uint8Array): Promise<number>;
@@ -44,6 +48,33 @@ export interface Log {
 
   /** Subscribe to "new block appeared" events. Returns an unsubscribe fn. */
   on(event: 'append', cb: () => void): () => void;
+
+  /**
+   * Download every block of this log as it becomes available, from now on,
+   * and call `onReadable` whenever more of it can be read locally. Returns a
+   * function that stops both.
+   *
+   * A replica does not fetch a block until something asks for it, and
+   * `append` only says the log got LONGER: a reader that stops at
+   * `contiguousLength` would otherwise never see a block it has not already
+   * fetched. The key delivery log needs this, since a member must hold every
+   * revocation to refuse the device it names (workspace-sh/workspace#545).
+   *
+   * Optional: absent means every block is already local, as for fakes.
+   */
+  keepDownloaded?(onReadable: () => void): () => void;
+
+  /**
+   * Learn the longest length a connected peer has, and download up to it.
+   * Resolves with the length this device now holds.
+   *
+   * Hypercore's own `update({ wait: true })`: it asks the connected peers
+   * rather than waiting for an append that may never come, which is what a
+   * run-once sync needs to know it is caught up.
+   *
+   * Optional: absent means there are no peers to ask, as for fakes.
+   */
+  catchUp?(): Promise<number>;
 
   /** Release this log handle. */
   close(): Promise<void>;
@@ -64,14 +95,33 @@ export interface P2PRuntime {
   /** This peer's stable identity. */
   did(): Did;
 
-  /** Create a new writable log. Returns the `LogKey` (hex public key). */
-  createLog(): Promise<Log>;
+  /**
+   * Create a new writable log. Returns the `LogKey` (hex public key). A `name`
+   * gives the same log each time it is asked for on this device.
+   */
+  createLog(name?: string): Promise<Log>;
 
   /** Open an existing log by key. Read-only if this peer is not the writer. */
   openLog(key: LogKey): Promise<Log>;
 
-  /** Join a discovery topic. Replicates any logs the runtime knows about. */
-  joinTopic(topic: TopicId): Promise<void>;
+  /**
+   * Create a multi-writer base (Autobase): this device is its first writer and
+   * its only indexer. Optional; a runtime without bases leaves it undefined.
+   */
+  createBase?(opts: BaseOptions): Promise<MultiLog>;
+
+  /** Open an existing base by its key. Writable once its writers add this device. */
+  openBase?(key: LogKey, opts: BaseOptions): Promise<MultiLog>;
+
+  /**
+   * Join a discovery topic. Replicates any logs the runtime knows about.
+   *
+   * `announce: false` looks the topic up without telling the DHT this device
+   * is on it: what a device asking to join a workspace does, so that only the
+   * admins answering requests are findable there, and two askers never meet
+   * (docs/permissions/join-by-link.md § Requests and the gate).
+   */
+  joinTopic(topic: TopicId, opts?: { announce?: boolean }): Promise<void>;
 
   /** Leave a discovery topic. */
   leaveTopic(topic: TopicId): Promise<void>;
@@ -82,6 +132,85 @@ export interface P2PRuntime {
    * Optional; absent means the runtime does not count.
    */
   peerCount?(): number;
+
+  /**
+   * The Noise static keys of those peers, hex, in no particular order.
+   *
+   * Each was proven by the handshake, so this says WHICH devices are
+   * replicating rather than only how many — which is what a slow or missing
+   * connection needs to be diagnosed at all (workspace-sh/workspace#505), and
+   * what tells two peers apart when several could be either.
+   *
+   * Optional, like `peerCount`: absent means the runtime does not track them.
+   */
+  peerKeys?(): string[];
+
+  /**
+   * How each of those peers is reached, by the same hex key: over a private
+   * address (`local`), a public one (`internet`), or not known. For
+   * diagnostics only; nothing decides on it. Optional, like `peerKeys`.
+   */
+  peerRoutes?(): Record<string, PeerRoute>;
+
+  /**
+   * Which relay each relayed peer is reached through, by the same hex key:
+   * the relay's URL. Only peers whose route is `relay` appear. Optional, like
+   * `peerRoutes`.
+   */
+  peerRelays?(): Record<string, string>;
+
+  /**
+   * Present this device's membership proof again to peers that have not
+   * admitted it, for a proof that arrives after the connection did — joining
+   * from a link finds its grant while the runtime is already connected.
+   * Optional; absent means the runtime presents its proof once.
+   */
+  refreshAuth?(): void;
+
+  /**
+   * Look for peers on the joined topics again.
+   *
+   * A lookup that finds nobody is not proof that nobody is there: a device
+   * that has just come online, or one behind a network that took time to
+   * settle, is found by a later lookup rather than the first. Measured on the
+   * public DHT: three joins in a row failed after about 100 s each, and the
+   * seven that followed — nothing having changed on either side — connected in
+   * 5 to 9 s (workspace-sh/workspace#505).
+   *
+   * Optional; absent leaves discovery to the swarm's own schedule.
+   */
+  refreshDiscovery?(): Promise<void>;
+
+  /**
+   * The devices to meet through a relay when no direct connection to them
+   * comes, by identity public key: see `CreateRuntimeOptions.relay`. Replaces
+   * the last list. Optional; absent where the runtime has no relay client.
+   */
+  setRelayPeers?(keys: Uint8Array[]): void;
+
+  /**
+   * Whether this runtime replicates over relayed connections at all. False
+   * makes it refuse them, including ones made for another workspace on the
+   * same device, and drop the ones it has. True by default. Optional, like
+   * `setRelayPeers`.
+   */
+  setRelayAllowed?(allowed: boolean): void;
+
+  /**
+   * The only relays to use for this workspace, in place of the device's own
+   * list: an organisation that runs its own and wants no other. Null goes back
+   * to the device's list. A device given no relays still uses none. Optional.
+   */
+  setRelayUrls?(urls: string[] | null): void;
+
+  /**
+   * Whether this device has a network to reach anyone on: an address other
+   * than loopback or link-local. Optional; absent means it isn't known.
+   */
+  hasNetwork?(): boolean;
+
+  /** Hear when the device's network interfaces change. Returns an unsubscribe. Optional, as above. */
+  onNetworkChanged?(cb: () => void): () => void;
 
   /** Hear when `peerCount` changes. Returns an unsubscribe. Optional, as above. */
   onPeersChanged?(cb: (count: number) => void): () => void;
@@ -99,8 +228,39 @@ export interface P2PRuntime {
     dir: string,
   ): Promise<{ applied: number; skipped: number; length: number }>;
 
+  /**
+   * Store `value` on the DHT under the hash of its bytes, and return that hash
+   * (hex). Optional: runtimes with a swarm. DHT nodes keep a record for up to
+   * 48 hours, and publishing it again keeps it.
+   */
+  putRecord?(value: Uint8Array): Promise<string>;
+
+  /** The value stored under `hash` (hex), checked against the hash, or null. */
+  getRecord?(hash: string): Promise<Uint8Array | null>;
+
+  /**
+   * Store `value` on the DHT under `keyPair`'s public key, signed by it. `seq`
+   * must be greater than any earlier publish's under that key.
+   */
+  putSignedRecord?(keyPair: RecordKeyPair, value: Uint8Array, seq: number): Promise<void>;
+
+  /** The latest value stored under `publicKey`, its signature checked, or null. */
+  getSignedRecord?(publicKey: Uint8Array): Promise<SignedRecord | null>;
+
   /** Tear down. After close() the runtime is unusable. */
   close(): Promise<void>;
+}
+
+/** An ed25519 keypair in sodium form: 32-byte public key, 64-byte secret key. */
+export interface RecordKeyPair {
+  publicKey: Uint8Array;
+  secretKey: Uint8Array;
+}
+
+/** A signed DHT record as fetched. */
+export interface SignedRecord {
+  value: Uint8Array;
+  seq: number;
 }
 
 /**
@@ -118,15 +278,107 @@ export interface P2PRuntime {
  * `verifyMembership`, which you wrap into `verify`.
  */
 export interface ConnectionAuth {
-  /** This peer's membership proof bytes, presented to the remote on connect. */
+  /**
+   * This peer's membership, as it holds it (a chain of delegations to its own
+   * DID, in a UCAN container). Empty until it has one: nothing is presented then.
+   */
   localProof: Uint8Array;
+  /**
+   * What to present to one remote peer: a fresh `/workspace/connect`
+   * invocation naming that peer, with `localProof`'s chain as its proofs. It
+   * expires in moments and is never accepted twice.
+   */
+  present(remotePublicKey: Uint8Array): Uint8Array | Promise<Uint8Array>;
   /**
    * Decide whether to accept a connection. `remotePublicKey` is the remote
    * peer's Noise static key (32-byte ed25519), authenticated by the handshake
    * — the trust anchor the proof must bind to. Return true to replicate.
    */
   verify(remotePublicKey: Uint8Array, remoteProof: Uint8Array): boolean | Promise<boolean>;
+  /**
+   * What to send a connection once this peer has admitted it: the workspace's
+   * manifest and attestation, for a peer that joined from a link and holds
+   * neither. Null, or absent, sends nothing.
+   */
+  welcome?(): Uint8Array | null;
+  /**
+   * Hands the auth a way to end this workspace's connections to one peer, for
+   * when what it admitted that peer on stops holding: a revocation learnt
+   * after the connection was made. The gate decides only when a connection
+   * opens, so without this a revoked peer stays connected, and keeps
+   * receiving writes, until it next reconnects. Called once when the runtime
+   * starts; returns what stops it. Absent never drops anyone.
+   */
+  watchAdmitted?(drop: (remotePublicKey: Uint8Array, why: Uint8Array[]) => void): () => void;
+  /**
+   * Why a connection was refused, for the peer that was: sent to it before
+   * its channel closes, one message each. The workspace sends the signed
+   * revocations its chain runs through, so a revoked device learns it was
+   * revoked even though it is cut off before that block replicates to it.
+   * Called after `verify` returns false. Absent, or empty, sends nothing.
+   */
+  refusal?(remotePublicKey: Uint8Array): Uint8Array[];
+  /**
+   * Receives what a peer sent as its reason for refusing or dropping this
+   * device. Unverified as it arrives: the receiver checks it before believing
+   * it. Absent ignores reasons.
+   */
+  onRefused?(remotePublicKey: Uint8Array, why: Uint8Array): void;
+  /**
+   * Receives what a connection sent as its welcome, only once that
+   * connection's proof has verified. Absent ignores welcomes.
+   */
+  onWelcome?(remotePublicKey: Uint8Array, welcome: Uint8Array): void;
+  /**
+   * How a device with no grant asks to join, and how an admin hears it
+   * (docs/permissions/join-by-link.md § Requests and the gate). Absent means this device
+   * neither asks nor listens, which is every device by default.
+   */
+  requests?: RequestHandling;
 }
+
+/**
+ * A request channel: bytes both ways over a connection that has NOT passed the
+ * gate. Nothing replicates over it and the peer is never counted; all it
+ * carries is the exchange that decides whether to seal the asking device a
+ * grant.
+ */
+export interface RequestChannel {
+  /** The remote's Noise static key, proven by the handshake. */
+  readonly remotePublicKey: Uint8Array;
+  /** Send one message. Refused above `MAX_REQUEST_BYTES`. */
+  send(bytes: Uint8Array): void;
+  /** Called for each message the remote sends. Longer ones are dropped. */
+  onMessage(cb: (bytes: Uint8Array) => void): void;
+  /** Called when the channel ends, however it ended. */
+  onClose(cb: () => void): void;
+  /** End the request and drop the connection. */
+  close(): void;
+}
+
+/** Whether this device asks to join, answers those who ask, or neither. */
+export interface RequestHandling {
+  /**
+   * This device is asking. It presents no proof — it has none — and opens a
+   * request channel on each connection instead.
+   */
+  ask?: boolean;
+  /**
+   * Whether this device answers requests right now, asked per connection so a
+   * workspace can be switched back off. Absent or false: the request protocol
+   * is never paired, and a connection that presents no proof is dropped on the
+   * usual timeout.
+   */
+  accepts?(): boolean;
+  /** A request channel, opened by this device or by the remote. */
+  onChannel(channel: RequestChannel): void;
+}
+
+/** The largest request message either side accepts: a name, a nonce, or a sealed grant. */
+export const MAX_REQUEST_BYTES = 8192;
+
+/** How long a request may stay open before the connection is dropped. */
+export const REQUEST_TIMEOUT_MS = 10 * 60_000;
 
 /** Options passed to the per-platform factory. */
 export interface CreateRuntimeOptions {
@@ -153,6 +405,20 @@ export interface CreateRuntimeOptions {
    * - On web: ignored (the web runtime is a stub today).
    */
   storage?: string;
+
+  /**
+   * Which workspace this runtime is for, as an opaque string.
+   *
+   * A device runs one runtime per open workspace but has one identity, so two
+   * of them meet the same peer over ONE connection. The scope keeps their
+   * membership exchanges apart on it: each opens its own channel, named by
+   * this, and a proof for another workspace is a different conversation rather
+   * than a failure (workspace-sh/workspace#525).
+   *
+   * Absent: the runtime uses the unnamed channel, which is what a device with
+   * a single workspace has always done.
+   */
+  scope?: string;
 
   /**
    * DHT bootstrap nodes for Hyperswarm. When set, the runtime uses these
@@ -188,4 +454,118 @@ export interface CreateRuntimeOptions {
    * connect and replicate — the spike's behaviour to date.
    */
   auth?: ConnectionAuth;
+
+  /**
+   * Meet devices through a blind relay when no direct connection to them
+   * comes: see `src/relay.ts`. Unset, the runtime never uses a relay.
+   * Ignored by a runtime without a swarm.
+   */
+  relay?: RelayOptions;
+}
+
+export interface RelayOptions {
+  /** Relays to try, in order: base URLs such as wss://relay.example. */
+  urls: string[];
+  /**
+   * The devices this runtime expects to meet, by their identity public keys.
+   * Asked each round, so it can grow as the workspace learns of devices.
+   * Unset, the runtime meets those given to `setRelayPeers`.
+   */
+  peers?(): Uint8Array[];
+  /**
+   * How long a device gets to connect directly before the relay is tried.
+   * Default 20 s. Ends early once the swarm has found the device and a direct
+   * attempt to it has failed.
+   */
+  graceMs?: number;
+  /** Opens a WebSocket; the platform's global one by default. */
+  socket?: (url: string) => unknown;
+}
+
+// ----------------------------------------------------------------------------
+// Multi-writer bases (Autobase): workspace-sh/workspace docs/internal/multi-writer-plan.md
+// ----------------------------------------------------------------------------
+
+/** One writer's block, as `apply` sees it after linearisation. */
+export interface BaseNode {
+  /** The block, decrypted. Null for Autobase's own acknowledgements. */
+  readonly value: Uint8Array | null;
+  /** The writer's input core key, hex. */
+  readonly from: LogKey;
+  /** Its position in that writer's core, counted from 1. */
+  readonly length: number;
+  /** The nodes it directly referenced: what the writer had seen. */
+  readonly heads: ReadonlyArray<{ readonly key: LogKey; readonly length: number }>;
+  /** Appended by a device that was not (yet) a writer. */
+  readonly optimistic: boolean;
+}
+
+/** What `apply` may change besides the view. */
+export interface BaseHost {
+  addWriter(key: LogKey, opts: { indexer: boolean }): Promise<void>;
+  removeWriter(key: LogKey): Promise<void>;
+  /** Accepts an optimistic block from `key`: without it, the block is not applied. */
+  ackWriter(key: LogKey): Promise<void>;
+}
+
+/** A view `apply` builds: a list of blocks, rebuilt when the order changes. */
+export interface BaseView {
+  readonly length: number;
+  get(index: number): Promise<Uint8Array>;
+  append(block: Uint8Array): Promise<void>;
+}
+
+/**
+ * How a base turns its writers' blocks into its view. It must be deterministic
+ * and read nothing but `nodes` and `view`: Autobase undoes and reapplies it when
+ * new blocks reorder old ones.
+ */
+export type BaseApply = (
+  nodes: readonly BaseNode[],
+  views: { readonly data: BaseView; readonly system: BaseView },
+  host: BaseHost,
+) => Promise<void>;
+
+export interface BaseOptions {
+  /** 32 bytes. The whole base (every writer's blocks, and the view) is encrypted with it. */
+  encryptionKey: Uint8Array;
+  apply: BaseApply;
+}
+
+/** A multi-writer log: every writer's blocks in one agreed order. */
+export interface MultiLog {
+  /** The base's key, hex: its first writer's input core. */
+  readonly key: LogKey;
+  /** This device's input core, hex. */
+  readonly localWriterKey: LogKey;
+  /** Blocks of this device's input core that no connected peer holds yet. Absent where it can't tell. */
+  readonly unshared?: number;
+  /** Whether this device's blocks are applied without being acknowledged. */
+  readonly writable: boolean;
+  /** The data view's length. */
+  readonly length: number;
+  /** A block of the data view. */
+  get(index: number): Promise<Uint8Array>;
+  /** The system view's length: who may write, as `apply` recorded it. */
+  readonly systemLength: number;
+  /** A block of the system view. */
+  getSystem(index: number): Promise<Uint8Array>;
+  /**
+   * Append a block to this device's input core. `optimistic` appends one
+   * before this device is a writer; `apply` decides whether it counts.
+   */
+  append(block: Uint8Array, opts?: { optimistic?: boolean }): Promise<void>;
+  /** Bring the view up to date with what has been received. */
+  update(): Promise<void>;
+  /**
+   * Learn how long each writer's core is from the connected peers, download
+   * up to it, and apply it. Resolves when a round brings nothing new, so a
+   * writer the system view adds along the way is caught up too.
+   *
+   * Optional: absent means there are no peers to ask, as for fakes.
+   */
+  catchUp?(): Promise<void>;
+  /** `update`: the view changed. `writable`: this device became, or stopped being, a writer. */
+  on(event: 'update' | 'writable', cb: () => void): () => void;
+  close(): Promise<void>;
 }
