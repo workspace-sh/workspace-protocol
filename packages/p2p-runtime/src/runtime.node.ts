@@ -786,6 +786,7 @@ export class NodeRuntime implements P2PRuntime {
   private relayAllowed = true;
   private relayUrls: string[] | null = null;
   private releaseRelay: (() => void) | null = null;
+  private stopWatchingAdmitted: (() => void) | null = null;
 
   constructor(opts: CreateRuntimeOptions = {}) {
     this.wantSwarm = opts.swarm !== false;
@@ -799,6 +800,7 @@ export class NodeRuntime implements P2PRuntime {
     this.bootstrap = opts.bootstrap;
     this.scope = opts.scope;
     this.auth = opts.auth;
+    this.stopWatchingAdmitted = opts.auth?.watchAdmitted?.((key) => this.dropPeer(key)) ?? null;
     this.relayOptions = opts.relay;
     if (opts.identitySeed && opts.identitySeed.length !== 32) {
       throw new Error(`identitySeed must be 32 bytes, got ${opts.identitySeed.length}`);
@@ -1205,6 +1207,28 @@ export class NodeRuntime implements P2PRuntime {
     }
   }
 
+  /**
+   * End this workspace's connections to one peer: its membership was revoked
+   * while it was connected.
+   *
+   * The whole connection ends, not only this workspace's channel, because
+   * replication runs over the whole connection and closing the channel would
+   * leave the logs flowing. Another workspace the same device belongs to
+   * meets it again on its next round, and this one's gate refuses it then.
+   */
+  private dropPeer(remotePublicKey: Uint8Array): void {
+    const key = hex(remotePublicKey);
+    for (const conn of [...this.peers]) {
+      const remote = (conn as { remotePublicKey?: Uint8Array }).remotePublicKey;
+      if (remote === undefined || hex(remote) !== key) continue;
+      try {
+        conn.destroy();
+      } catch {
+        /* already gone */
+      }
+    }
+  }
+
   setRelayAllowed(allowed: boolean): void {
     if (this.relayAllowed === allowed) return;
     this.relayAllowed = allowed;
@@ -1460,6 +1484,8 @@ export class NodeRuntime implements P2PRuntime {
     this.channels.clear();
     this.releaseRelay?.();
     this.releaseRelay = null;
+    this.stopWatchingAdmitted?.();
+    this.stopWatchingAdmitted = null;
     if (this.releaseSwarm) {
       try {
         // Destroys the swarm only when this was the last workspace using it.

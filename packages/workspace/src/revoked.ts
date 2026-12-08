@@ -5,12 +5,10 @@
 // that keeps growing. This holds the answer between those two facts: read what
 // the log has, keep reading as it grows, and be a plain `has` to the gate.
 //
-// WHAT THIS DOES NOT DO, said plainly because the gap is easy to miss: it is
-// consulted when a connection is GATED, which is when the connection opens. A
-// peer that is already connected when its revocation arrives stays connected —
-// nothing here, and nothing in the runtime today, can drop one (#545). So
-// revocation takes effect at the revoked device's next connection, not at the
-// admin's next click. Anything that tells a person otherwise is overclaiming.
+// The gate consults this when a connection opens. A peer already connected
+// when its revocation arrives is dropped by the gate's `watchAdmitted`, which
+// hears `onChange` and ends every connection whose membership rests on a
+// revoked CID. It meets the gate again on its next connection, and is refused.
 
 import { scanRevocations, type Revocation } from '@workspace.sh/portable-bootstrap';
 import type { Did, Log } from '@workspace.sh/p2p-runtime';

@@ -111,6 +111,8 @@ export interface MembershipVerdict {
   did?: Did;
   /** Every DID the membership passed through: the root, each holder, the member. Set iff ok. */
   holders?: Did[];
+  /** The CID of every delegation the membership rests on, root first. Set iff ok. */
+  proofs?: string[];
   /** Human-readable rejection reason. Set iff !ok. */
   reason?: string;
 }
@@ -149,5 +151,5 @@ export async function verifyMembership(input: VerifyMembershipInput): Promise<Me
   if (checked.invocation.issuer !== peerDid) {
     return { ok: false, reason: `the invocation was signed by ${checked.invocation.issuer}, not by this connection's ${peerDid}` };
   }
-  return { ok: true, did: peerDid, holders: checked.holders };
+  return { ok: true, did: peerDid, holders: checked.holders, proofs: checked.proofs };
 }

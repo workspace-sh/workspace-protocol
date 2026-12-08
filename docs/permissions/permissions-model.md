@@ -377,13 +377,19 @@ evidence either way.
 
 Forward-only is not the whole of it, and the rest is easy to miss:
 
-- **It takes effect at the next connection.** A connection already open
-  is not closed, so a revoked device that is mid-session keeps
-  replicating until that connection ends for some other reason.
+- **It ends open connections as the revocation is read.** The gate keeps
+  the CIDs each admitted peer's membership rests on; when a revocation
+  names one of them, the connection ends, and the device meets the gate
+  again on its next one and is refused. The whole connection ends, not
+  only this workspace's channel, because replication runs over the whole
+  connection; another workspace that device belongs to meets it again on
+  its next round. Measured on a local testnet: the admin's own connection
+  to a revoked member ends as the revocation is published, and the admin's
+  next write does not reach it.
 - **It is not simultaneous.** Each member enforces a revocation once the
   block reaches *its* replica of the log. A member that admitted the
-  revoked device before reading it goes on serving that device — so a
-  revocation propagates at the speed of the log, not of the click.
+  revoked device before reading it goes on serving that device until it
+  does — so a revocation propagates at the speed of the log, not of the click.
   Every member keeps the whole key delivery log downloading as it grows,
   so a connected member has the block within moments (about 200 ms on a
   local testnet). Before workspace-sh/workspace#599 no member did: a
