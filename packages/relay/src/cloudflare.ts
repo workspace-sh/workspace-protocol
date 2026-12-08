@@ -6,8 +6,15 @@
 // device's pings never wake the object; the alarm reads when each side last
 // pinged and lets a silent one go.
 //
+// A served key (`/v1/serve/<key>`, `/v1/reach/<key>`) has a Lobby object of
+// its own, which only decides which meeting a new connection joins (core's
+// `place`) and keeps the meetings that are waiting. Each meeting is then a
+// Meeting object of its own, like any pairing: so meetings under one key
+// never share a thread, and one ending never waits on another.
+//
 // The free plan allows only SQLite-backed Durable Objects, which is what
-// wrangler.toml declares (`new_sqlite_classes`). The relay stores nothing.
+// wrangler.toml declares (`new_sqlite_classes`). The relay stores nothing but
+// a served key's waiting meetings, for as long as they wait.
 
 import { DurableObject } from 'cloudflare:workers';
 import { Hono } from 'hono';
@@ -26,18 +33,23 @@ import {
   expiredDays,
   meetingEvent,
   outcomeOfClose,
+  meetingFrom,
   meetingKeyFrom,
   newSide,
   onFrame,
+  place,
   type Limits,
   type DayTotals,
   type MeetingEvent,
   type Outcome,
+  type Role,
   type Side,
 } from './core.ts';
 
 export interface Env {
   MEETINGS: DurableObjectNamespace<Meeting>;
+  /** One per served key: which of its meetings are waiting. */
+  LOBBIES: DurableObjectNamespace<Lobby>;
   RELAY_WAIT_MS?: string;
   RELAY_MAX_FRAME_BYTES?: string;
   RELAY_MAX_MEETING_BYTES?: string;
@@ -60,7 +72,43 @@ app.get('/v1/pair/:key', (c) => {
   return stub.fetch(c.req.raw);
 });
 
+// Serving and reaching: the key's lobby says which meeting, and the
+// connection goes to that meeting's own object, named apart from pairing's.
+app.get('/v1/:role/:key', async (c) => {
+  const at = meetingFrom(new URL(c.req.url).pathname);
+  if (!at || at.role === 'pair') return c.text('Not Found', 404);
+  if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') return c.text('expected a WebSocket', 426);
+  const placed = await c.env.LOBBIES.get(c.env.LOBBIES.idFromName(at.key)).place(at.role);
+  if (!placed.ok) return turnAway(placed.reason);
+  const stub = c.env.MEETINGS.get(c.env.MEETINGS.idFromName(`served:${at.key}:${placed.meeting}`));
+  const headers = new Headers(c.req.raw.headers);
+  headers.set(
+    LOBBY_HEADER,
+    JSON.stringify({ key: at.key, meeting: placed.meeting, role: at.role, pairs: placed.pairs } satisfies Placed),
+  );
+  return stub.fetch(new Request(c.req.raw, { headers }));
+});
+
 export default app;
+
+/** Which served meeting a connection was placed in, from the Worker to the Meeting object. */
+const LOBBY_HEADER = 'x-relay-placed';
+
+interface Placed {
+  key: string;
+  meeting: string;
+  role: Role;
+  /** Whether the lobby sent it to meet one waiting there. */
+  pairs: boolean;
+}
+
+/** A WebSocket accepted only to be closed with the reason: a browser can read a close code, not a refused upgrade's status. */
+function turnAway(reason: string): Response {
+  const [turnedAway, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+  server.accept();
+  server.close(CLOSE.FULL, reason);
+  return new Response(null, { status: 101, webSocket: turnedAway });
+}
 
 export class Meeting extends DurableObject<Env> {
   private limits: Limits;
@@ -92,15 +140,20 @@ export class Meeting extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Math.min(...deadlines, Date.now() + this.limits.silenceMs));
   }
 
-  override async fetch(_req: Request): Promise<Response> {
+  override async fetch(req: Request): Promise<Response> {
     const present = this.open();
     const verdict = admit(present.length);
-    if (!verdict.ok) {
-      // Accepted only to be closed with the reason; never one of the meeting's.
-      const [turnedAway, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
-      server.accept();
-      server.close(CLOSE.FULL, verdict.reason);
-      return new Response(null, { status: 101, webSocket: turnedAway });
+    if (!verdict.ok) return turnAway(verdict.reason);
+    const placed = req.headers.get(LOBBY_HEADER);
+    if (placed !== null) {
+      // A served key's meeting. The lobby already counts it as waiting, or
+      // as taken; it is told only when that turned out wrong: sent to meet
+      // one who had already gone, this connection waits here instead.
+      const at = JSON.parse(placed) as Placed;
+      await this.ctx.storage.put('placed', at);
+      if (at.pairs && !verdict.pairs) {
+        this.ctx.waitUntil(this.lobby(at).waiting(at.meeting, at.role, Date.now()).catch(() => undefined));
+      }
     }
 
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
@@ -156,12 +209,14 @@ export class Meeting extends DurableObject<Env> {
       // already closed
     }
     this.peerLeft(ws);
+    this.leftLobby();
     await this.scheduleAlarm();
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
     this.record(ws, 'dropped');
     this.peerLeft(ws);
+    this.leftLobby();
     await this.scheduleAlarm();
   }
 
@@ -174,6 +229,20 @@ export class Meeting extends DurableObject<Env> {
     await this.scheduleAlarm();
   }
 
+  private lobby(at: Placed): DurableObjectStub<Lobby> {
+    return this.env.LOBBIES.get(this.env.LOBBIES.idFromName(at.key));
+  }
+
+  /** A served meeting that ends, or loses its waiting side, is no longer one to offer. */
+  private leftLobby(): void {
+    this.ctx.waitUntil(
+      this.ctx.storage
+        .get<Placed>('placed')
+        .then((at) => (at ? this.lobby(at).taken(at.meeting) : undefined))
+        .catch(() => undefined),
+    );
+  }
+
   /** Closes one side and, with it, the meeting. */
   private end(ws: WebSocket, code: number, reason: string): void {
     this.record(ws, outcomeOfClose(code));
@@ -183,6 +252,7 @@ export class Meeting extends DurableObject<Env> {
       // already closed
     }
     this.peerLeft(ws);
+    this.leftLobby();
   }
 
   private peerLeft(gone: WebSocket): void {
@@ -225,5 +295,45 @@ export class Totals extends DurableObject<Env> {
     const old = expiredDays(days, now);
     if (old.length > 0) await this.ctx.storage.delete(old.map((d) => `day:${d}`));
     if (days.length > old.length) await this.ctx.storage.setAlarm(now + 86_400_000);
+  }
+}
+
+/**
+ * A served key's waiting meetings: which serve and which reach, and since
+ * when. It decides where each new connection goes (core's `place`) and keeps
+ * nothing else; each meeting tells it when it waits and when it no longer
+ * does. Kept in storage, as a lobby holds no socket to keep it in memory.
+ */
+export class Lobby extends DurableObject<Env> {
+  private readonly waitMs = limitsFrom(this.env as unknown as Record<string, unknown>).waitMs;
+
+  private async entries(): Promise<Map<string, { role: Role; joinedAt: number }>> {
+    const all = await this.ctx.storage.list<{ role: Role; joinedAt: number }>({ prefix: 'm:' });
+    // A meeting that failed to say it ended is let go once nobody could still be waiting in it.
+    const stale = [...all].filter(([, e]) => e.joinedAt + this.waitMs * 2 < Date.now()).map(([k]) => k);
+    if (stale.length > 0) await this.ctx.storage.delete(stale);
+    return new Map([...all].filter(([k]) => !stale.includes(k)).map(([k, e]) => [k.slice(2), e]));
+  }
+
+  async place(role: Role): Promise<{ ok: true; meeting: string; pairs: boolean } | { ok: false; reason: string }> {
+    const entries = await this.entries();
+    const present = [...entries].map(([meeting, e]) => ({ role: e.role, meeting, paired: false, joinedAt: e.joinedAt }));
+    const placed = place(present, role, `m${crypto.randomUUID()}`);
+    if (!placed.ok) return placed;
+    // Taken at once, or written as waiting at once, so two connections
+    // arriving together are never both sent to one meeting.
+    if (placed.pairs) await this.ctx.storage.delete(`m:${placed.meeting}`);
+    else await this.ctx.storage.put(`m:${placed.meeting}`, { role, joinedAt: Date.now() });
+    return { ok: true, meeting: placed.meeting, pairs: placed.pairs };
+  }
+
+  /** The meeting has a connection waiting in it (also when one placed to pair found its partner gone). */
+  async waiting(meeting: string, role: Role, joinedAt: number): Promise<void> {
+    await this.ctx.storage.put(`m:${meeting}`, { role, joinedAt });
+  }
+
+  /** The meeting is paired, or ended: not one to offer. */
+  async taken(meeting: string): Promise<void> {
+    await this.ctx.storage.delete(`m:${meeting}`);
   }
 }
