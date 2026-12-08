@@ -28,3 +28,12 @@ new_sqlite_classes = ["Totals"]
 [observability]
 enabled = false
 
+
+# One per served key: which of its meetings are waiting, nothing more.
+[[durable_objects.bindings]]
+name = "LOBBIES"
+class_name = "Lobby"
+
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["Lobby"]

@@ -18,7 +18,15 @@
 //      unchanged. Text frames from devices are not allowed.
 //   5. When either device leaves, the relay closes the other with
 //      CLOSE.PEER_LEFT. The key can be used again for a new meeting.
-//   6. At any time a device may send the text frame `ping`; the relay
+//   6. Serving (`/v1/serve/<key>` and `/v1/reach/<key>`): any number of
+//      devices may wait under one key to serve it, up to MAX_WAITING, and
+//      each connection that reaches the key is paired with the one that has
+//      waited longest. Two that serve are never paired with each other, nor
+//      two that reach. Each pair is its own meeting, with its own limits, and
+//      ends as one (5). Serving and pairing are apart: a `pair` connection
+//      never meets one serving or reaching the same key. So several devices
+//      can stand ready for one visitor, and none needs to know of the others.
+//   7. At any time a device may send the text frame `ping`; the relay
 //      answers `pong` and passes nothing on. A device that has sent one is
 //      taken to be sending them, every HEARTBEAT_MS: once it has been silent
 //      for `silenceMs` it is closed with CLOSE.SILENT, and its meeting with
@@ -92,11 +100,57 @@ export function limitsFrom(env: Record<string, unknown>, base: Limits = DEFAULT_
   };
 }
 
-const PAIR_PATH = /^\/v1\/pair\/([0-9a-f]{64})$/;
+const MEET_PATH = /^\/v1\/(pair|serve|reach)\/([0-9a-f]{64})$/;
 
-/** The meeting key in a request path, or null if the path is not a pairing request. */
+/** How a connection takes part: one of two in a meeting, or serving a key or reaching one that is served. */
+export type Role = 'pair' | 'serve' | 'reach';
+
+/** The meeting key and role in a request path, or null if the path is not a meeting request. */
+export function meetingFrom(pathname: string): { key: string; role: Role } | null {
+  const m = MEET_PATH.exec(pathname);
+  return m ? { key: m[2]!, role: m[1] as Role } : null;
+}
+
+/** The meeting key in a request path, or null if the path is not a meeting request. */
 export function meetingKeyFrom(pathname: string): string | null {
-  return PAIR_PATH.exec(pathname)?.[1] ?? null;
+  return meetingFrom(pathname)?.key ?? null;
+}
+
+/** Connections that may wait to serve one key at once, and to reach it. */
+export const MAX_WAITING = 16;
+
+/** A connection already under a key, as `place` needs to see it. */
+export interface Present {
+  role: Role;
+  /** The meeting it is in, within its key. */
+  meeting: string;
+  paired: boolean;
+  joinedAt: number;
+}
+
+export type Placement =
+  | { ok: true; meeting: string; pairs: boolean }
+  | { ok: false; reason: string };
+
+/**
+ * Where a new connection with `role` goes, among those already under its
+ * key. `fresh` names a new meeting, if it starts one. Pairing and serving are
+ * apart: a `pair` connection never meets one serving or reaching the same
+ * key, nor the reverse.
+ */
+export function place(present: readonly Present[], role: Role, fresh: string): Placement {
+  if (role === 'pair') {
+    const a = admit(present.filter((p) => p.role === 'pair').length);
+    return a.ok ? { ok: true, meeting: 'pair', pairs: a.pairs } : a;
+  }
+  const other: Role = role === 'serve' ? 'reach' : 'serve';
+  const waiting = present.filter((p) => !p.paired && p.role !== 'pair');
+  const partner = waiting.filter((p) => p.role === other).sort((a, b) => a.joinedAt - b.joinedAt)[0];
+  if (partner) return { ok: true, meeting: partner.meeting, pairs: true };
+  if (waiting.filter((p) => p.role === role).length >= MAX_WAITING) {
+    return { ok: false, reason: `${MAX_WAITING} already waiting` };
+  }
+  return { ok: true, meeting: fresh, pairs: false };
 }
 
 export type Admission =
@@ -111,6 +165,9 @@ export function admit(present: number): Admission {
 
 /** What one device's side of a meeting has done, as stored per connection. */
 export interface Side {
+  /** How it takes part, and the meeting it is in within its key. Absent from sides stored before serving: `pair`. */
+  role?: Role;
+  meeting?: string;
   joinedAt: number;
   pairedAt: number | null;
   bytes: number;
@@ -207,9 +264,12 @@ export function expiredDays(days: string[], now: number): string[] {
   return days.filter((d) => d < oldest);
 }
 
-export function newSide(now: number): Side {
-  return { joinedAt: now, pairedAt: null, bytes: 0 };
+export function newSide(now: number, role: Role = 'pair', meeting = 'pair'): Side {
+  return { role, meeting, joinedAt: now, pairedAt: null, bytes: 0 };
 }
+
+/** The meeting a side is in, within its key. */
+export const meetingOf = (side: Side): string => side.meeting ?? 'pair';
 
 /**
  * Each frame is counted as at least this many bytes, so a flood of tiny or

@@ -15,6 +15,8 @@ describe('relay: plain process only', () => {
       const opened = await new Promise((r) => {
         b.addEventListener('open', () => r(true));
         b.addEventListener('close', () => r(false));
+        // Node 22's WebSocket reports a refused upgrade as an error, and never closes.
+        b.addEventListener('error', () => r(false));
       });
       assert.equal(opened, false);
       // The first meeting can still pair.
@@ -36,6 +38,7 @@ describe('relay: plain process only', () => {
         const w = new WebSocket(`${relay.url}/v1/pair/${k.repeat(64)}`);
         w.addEventListener('open', () => r(w));
         w.addEventListener('close', () => r(null));
+        w.addEventListener('error', () => r(null));
       });
     try {
       const held = [await open('1'), await open('2'), await open('3')];

@@ -12,11 +12,12 @@ import {
   PING,
   PONG,
   PROTOCOL_VERSION,
-  admit,
   deadlineFor,
-  meetingKeyFrom,
+  meetingFrom,
+  meetingOf,
   newSide,
   onFrame,
+  place,
   type Limits,
   type Side,
 } from './core.ts';
@@ -25,7 +26,7 @@ export interface RelayServerOptions {
   port?: number;
   host?: string;
   limits?: Partial<Limits>;
-  /** Meetings open at once, waiting or paired; more are refused with 503. */
+  /** Meeting keys open at once, waiting or paired; more are refused with 503. */
   maxMeetings?: number;
   /** Bytes queued towards a slow device before the sender is paused. */
   highWaterBytes?: number;
@@ -61,7 +62,9 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
   const highWater = opts.highWaterBytes ?? 4 * 1024 * 1024;
   const maxPerAddress = opts.maxPerAddress ?? 16;
   const perAddress = new Map<string, number>();
+  // Every connection under each key; a served key holds several meetings.
   const meetings = new Map<string, Member[]>();
+  let fresh = 0;
   const addressOf = (req: IncomingMessage): string => {
     if (opts.addressHeader) {
       const raw = req.headers[opts.addressHeader.toLowerCase()];
@@ -98,9 +101,14 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
     const list = meetings.get(key);
     if (!list?.includes(m)) return;
     // A meeting ends when either side leaves: the other is told and closed,
-    // and the key is free again at once.
-    meetings.delete(key);
-    for (const other of list) {
+    // and its place is free again at once. Other meetings under a served key
+    // go on.
+    const meeting = meetingOf(m.side);
+    const ending = list.filter((o) => meetingOf(o.side) === meeting);
+    const rest = list.filter((o) => meetingOf(o.side) !== meeting);
+    if (rest.length === 0) meetings.delete(key);
+    else meetings.set(key, rest);
+    for (const other of ending) {
       if (other === m) continue;
       if (other.timer) clearTimeout(other.timer);
       other.ws.close(CLOSE.PEER_LEFT, 'peer left');
@@ -109,8 +117,11 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
 
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const path = new URL(req.url ?? '/', 'http://relay').pathname;
-    const key = meetingKeyFrom(path);
-    if (!key) return refuse(socket, 404, 'Not Found');
+    const at = meetingFrom(path);
+    if (!at) return refuse(socket, 404, 'Not Found');
+    // Pairing and serving are apart, so each has its own list under a key.
+    const key = at.role === 'pair' ? at.key : `served:${at.key}`;
+    const role = at.role;
     const address = addressOf(req);
     if ((perAddress.get(address) ?? 0) >= maxPerAddress) return refuse(socket, 429, 'Too Many Requests');
     const present = meetings.get(key)?.length ?? 0;
@@ -119,7 +130,13 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
       // Checked once upgraded, so a full meeting's reason reaches a browser
       // as a close code: it can't read the status of a refused upgrade.
       const list = meetings.get(key) ?? [];
-      const again = admit(list.length);
+      const present = list.map((m) => ({
+        role: m.side.role ?? 'pair',
+        meeting: meetingOf(m.side),
+        paired: m.side.pairedAt !== null,
+        joinedAt: m.side.joinedAt,
+      }));
+      const again = place(present, role, `m${fresh++}`);
       if (!again.ok) return ws.close(CLOSE.FULL, again.reason);
 
       perAddress.set(address, (perAddress.get(address) ?? 0) + 1);
@@ -130,12 +147,12 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
       });
 
       const now = Date.now();
-      const me: Member = { ws, side: newSide(now), pingedAt: null, timer: null };
+      const me: Member = { ws, side: newSide(now, role, again.meeting), pingedAt: null, timer: null };
       list.push(me);
       meetings.set(key, list);
 
       if (again.pairs) {
-        for (const m of list) {
+        for (const m of list.filter((o) => meetingOf(o.side) === again.meeting)) {
           m.side = { ...m.side, pairedAt: now };
           m.ws.send(PAIRED);
           schedule(m);
@@ -151,7 +168,7 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
           schedule(me);
           return;
         }
-        const peers = meetings.get(key) ?? [];
+        const peers = (meetings.get(key) ?? []).filter((o) => meetingOf(o.side) === meetingOf(me.side));
         const total = peers.reduce((n, m) => n + m.side.bytes, 0);
         const size = Array.isArray(data) ? data.reduce((n, b) => n + b.length, 0) : (data as Buffer).byteLength;
         const v = onFrame(me.side, { binary: isBinary, size }, total, limits);
