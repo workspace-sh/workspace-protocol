@@ -493,6 +493,10 @@ export class WorkspaceChild {
         await ws.clearPerson();
         return { ok: true };
       }
+      case 'wsLinkShares': {
+        const ws = this.require(params.handle);
+        return await ws.linkShares();
+      }
       case 'wsPeople': {
         const ws = this.require(params.handle);
         return (await ws.people()) satisfies WsPeopleResult;

@@ -13,8 +13,10 @@
 
 import b4a from 'b4a';
 import sodium from 'sodium-universal';
-import { meet, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
-import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
+import { meetAt, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
+import { didFromPublicKey, keyPairFromSeed, publicKeyFromDid } from '@workspace.sh/p2p-runtime/did';
+
+const publicKeyOf = (did: Did) => publicKeyFromDid(did as Parameters<typeof publicKeyFromDid>[0]);
 import { containerDecode, principalFromSeed, readDelegation, revoke, type Did, type IsRevoked } from '@workspace.sh/ucan-boundary';
 import {
   ShareScope,
@@ -63,8 +65,23 @@ export interface NewShare {
   expiresAt: number | null;
 }
 
+/** A link another member made, as the workspace records it: served here too (workspace#1088). */
+export interface RecordedShare {
+  id: string;
+  /** Whom it was made for. */
+  guest: Did;
+  /** What it covers, relative to the folder. */
+  paths: string[];
+  access: Access;
+  expiresAt: number | null;
+  /** Where its guest looks for a member at the relay: 64 hex characters. */
+  meet: string;
+}
+
 export interface Share {
   readonly id: string;
+  /** Where its guest looks for a member at the relay: 64 hex characters, kept in the workspace's record. */
+  readonly meet: string;
   readonly link: ShareLink;
   /** The value that follows `#share=` in the web client's address. */
   readonly fragment: string;
@@ -84,6 +101,12 @@ export interface Share {
 export interface Sharing {
   readonly did: Did;
   share(opts: NewShare): Promise<Share>;
+  /**
+   * Serve a link another member made (workspace#1088): its guest's requests
+   * are checked against the workspace's root, as any member can, and answered
+   * from this device's folder. Returns a stop.
+   */
+  serve(recorded: RecordedShare): () => void;
   /** A file in the folder changed; every share covering it tells its guest. */
   changed(path: string): void;
   /**
@@ -136,6 +159,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     const guestSeed = random(32);
     const guestKey = keyPairFromSeed(guestSeed).publicKey;
     const guest = didFromPublicKey(guestKey) as Did;
+    // Where any member waits for this guest at the relay (workspace#1088).
+    const meet = random(32);
+    const meetKey = b4a.toString(meet, 'hex');
     const grant = await issueGuestGrant({
       member: principal,
       ...(opts.membership ? { membership: await opts.membership() } : {}),
@@ -154,6 +180,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       paths: [...scope.paths],
       access: spec.access,
       expiresAt: spec.expiresAt,
+      meet,
     };
 
     let on = true;
@@ -189,10 +216,12 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       let backoff = 1000;
       while (answered()) {
         const started = now();
-        const conn = await meet({
+        const conn = await meetAt({
           url: opts.relay,
           keyPair,
-          remotePublicKey: guestKey,
+          key: meetKey,
+          role: 'serve',
+          expect: guestKey,
           timeoutMs: opts.waitMs ?? 70_000,
           socket: factory,
         });
@@ -231,6 +260,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
 
     return {
       id,
+      meet: meetKey,
       link,
       fragment: encodeShareLink(link),
       guest,
@@ -253,9 +283,83 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     };
   }
 
+  /** A link another member made, served from here as well, until stopped. */
+  function serve(recorded: RecordedShare): () => void {
+    let on = true;
+    let waiting: RelaySocket | null = null;
+    const guestKey = publicKeyOf(recorded.guest);
+    const expired = () => recorded.expiresAt !== null && now() >= recorded.expiresAt;
+    const answered = () => on && !closed && !expired();
+    const factory: RelaySocketFactory = (url) => {
+      const make =
+        opts.socket ??
+        ((u: string) => new (globalThis as unknown as { WebSocket: new (u: string) => RelaySocket }).WebSocket(u));
+      waiting = make(url);
+      return waiting;
+    };
+    const entry = {
+      scope: new ShareScope(recorded.paths),
+      served: null as ServedShare | null,
+      stop() {
+        on = false;
+        try {
+          waiting?.close(1000);
+        } catch {
+          /* already closed */
+        }
+        entry.served?.end('offline');
+      },
+      done: Promise.resolve(),
+    };
+    entry.done = (async () => {
+      let backoff = 1000;
+      while (answered()) {
+        const started = now();
+        const conn = await meetAt({
+          url: opts.relay,
+          keyPair,
+          key: recorded.meet,
+          role: 'serve',
+          expect: guestKey,
+          timeoutMs: opts.waitMs ?? 70_000,
+          socket: factory,
+        });
+        waiting = null;
+        if (!conn) {
+          if (now() - started < 1000 && answered()) {
+            await new Promise((r) => setTimeout(r, backoff));
+            backoff = Math.min(backoff * 2, 30_000);
+          }
+          continue;
+        }
+        backoff = 1000;
+        const served = serveShare({
+          connection: conn,
+          fs: opts.fs,
+          id: recorded.id,
+          paths: entry.scope.paths,
+          access: recorded.access,
+          rootDid,
+          guest: recorded.guest,
+          ...(opts.isRevoked ? { isRevoked: opts.isRevoked } : {}),
+          isOn: () => on && !closed,
+          ...(opts.save ? { save: opts.save } : {}),
+          written: changed,
+        });
+        entry.served = served;
+        await served.ended;
+        entry.served = null;
+      }
+      live.delete(entry);
+    })();
+    live.add(entry);
+    return () => entry.stop();
+  }
+
   return {
     did,
     share,
+    serve,
     changed,
     moved,
     async close() {

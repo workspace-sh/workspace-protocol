@@ -23,7 +23,7 @@
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
 import type { Transport } from '@workspace.sh/p2p-runtime/ipc/contract';
-import type { AskStage, JoinStage, RequestEnded } from '../types.ts';
+import type { AskStage, JoinStage, LinkShare, RequestEnded } from '../types.ts';
 import type {
   AskCodeEvent,
   AskProgressEvent,
@@ -334,6 +334,11 @@ export class RemoteWorkspace {
   /** Say this device is no longer anyone's, in this workspace. */
   async clearPerson(): Promise<void> {
     await this.rpc({ method: 'wsClearPerson', handle: this.handle });
+  }
+
+  /** The links this workspace's members have on now. */
+  async linkShares(): Promise<LinkShare[]> {
+    return (await this.rpc({ method: 'wsLinkShares', handle: this.handle })) as LinkShare[];
   }
 
   async people(): Promise<WsPeopleResult> {

@@ -273,5 +273,88 @@ export function meet(opts: MeetOptions): Promise<RelayedConnection | null> {
   });
 }
 
+export interface MeetAtOptions {
+  url: string;
+  keyPair: KeyPair;
+  /** The meeting key, 64 hex characters: shared by whoever may meet under it. */
+  key: string;
+  /**
+   * `serve`: one of the devices standing ready under the key (several may);
+   * `reach`: the visitor, paired with whichever has waited longest.
+   */
+  role: 'serve' | 'reach';
+  /** The device the other end must be, when known (a server knows its visitor). */
+  expect?: Uint8Array;
+  timeoutMs?: number;
+  socket?: RelaySocketFactory;
+  heartbeat?: { intervalMs?: number; silenceMs?: number };
+}
+
+/**
+ * Meet under a shared key rather than a pair's own (relay /v1/serve and
+ * /v1/reach): several devices may serve one key, and a visitor reaches one of
+ * them. Resolves with an encrypted connection, or null if nobody came. The
+ * server starts the handshake (XX), so each learns the other's key; a server
+ * that was told whom to expect checks it.
+ */
+export function meetAt(opts: MeetAtOptions): Promise<RelayedConnection | null> {
+  const base = opts.url.replace(/\/+$/, '');
+  const ws = (opts.socket ?? defaultSocket)(`${base}/v${RELAY_PROTOCOL}/${opts.role}/${opts.key}`);
+  ws.binaryType = 'arraybuffer';
+  let beat: Heartbeat | null = null;
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (conn: RelayedConnection | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (conn === null) {
+        beat?.stop();
+        try {
+          ws.close(1000);
+        } catch {
+          /* already closed */
+        }
+      }
+      resolve(conn);
+    };
+    const timer = setTimeout(() => finish(null), opts.timeoutMs ?? 75_000);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') (timer as { unref: () => void }).unref();
+    const startBeat = () => {
+      beat = heartbeat(ws, opts.heartbeat);
+      beat.onDead = () => finish(null);
+      return beat;
+    };
+    ws.onopen = () => {
+      startBeat();
+      try {
+        ws.send('ping');
+      } catch {
+        /* closing */
+      }
+    };
+    ws.onerror = () => finish(null);
+    ws.onclose = () => finish(null);
+    ws.onmessage = (ev) => {
+      if (ev.data === 'pong') return beat?.pong();
+      if (ev.data !== 'paired') return finish(null);
+      const pairedBeat = beat ?? startBeat();
+      const raw = new SocketStream(ws, pairedBeat);
+      const conn = new NoiseSecretStream(opts.role === 'serve', raw, { keyPair: opts.keyPair }) as RelayedConnection;
+      conn.relayed = true;
+      conn.relayUrl = opts.url;
+      conn.on('error', () => finish(null));
+      conn.once('close', () => finish(null));
+      conn.once('open', () => {
+        if (opts.expect && (!conn.remotePublicKey || compare(conn.remotePublicKey, opts.expect) !== 0)) {
+          conn.destroy(new Error('relay paired this device with the wrong peer'));
+          return finish(null);
+        }
+        finish(conn);
+      });
+    };
+  });
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type RelayedConnection = any & { relayed: true; remotePublicKey: Uint8Array };

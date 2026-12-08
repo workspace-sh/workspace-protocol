@@ -186,6 +186,7 @@ export type Method =
   | 'wsSetPerson'
   | 'wsClearPerson'
   | 'wsPeople'
+  | 'wsLinkShares'
   | 'wsGrantDevice'
   | 'wsFlush'
   | 'wsSync'
@@ -354,6 +355,7 @@ export type Params =
   | { method: 'wsClearPerson'; handle: string }
   /** Whose device each writer is, and what each person goes by. */
   | { method: 'wsPeople'; handle: string }
+  | { method: 'wsLinkShares'; handle: string }
   /** Make a grant for another device of the person at this one. */
   | { method: 'wsGrantDevice'; handle: string; did: string }
   | { method: 'wsFlush'; handle: string }

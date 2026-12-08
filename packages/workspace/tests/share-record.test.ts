@@ -60,6 +60,14 @@ test('a share is recorded, and turning it off revokes its guest delegations for 
   });
   await ws.recordShare({ id: 'share-1', scope: { kind: 'file', path: 'Plan.md' }, access: 'edit', expiresAt: null, guest, updatedAt: Date.now() });
 
+  const listed = await ws.linkShares();
+  assert.deepEqual(
+    listed.map((l) => [l.id, l.path, l.kind, l.access, l.guest]),
+    [['share-1', 'Plan.md', 'file', 'edit', guest]],
+    'every member can list the links that are on',
+  );
+  assert.equal((await ws.linkShares(Date.now())).length, 1);
+
   const toGuest = (await Promise.all(containerDecode(grant).map(readDelegation))).filter((d) => d.audience === guest);
   assert.equal(toGuest.length, 2, 'an edit link is two delegations');
   for (const d of toGuest) assert.equal(ws.isRevoked(d.cid), false);
@@ -67,4 +75,5 @@ test('a share is recorded, and turning it off revokes its guest delegations for 
   const revocations = await Promise.all(toGuest.map((d) => revoke({ issuer: device, path: [d] })));
   await ws.recordUnshare('share-1', revocations);
   await until('the guest delegations to be revoked', () => toGuest.every((d) => ws.isRevoked(d.cid)));
+  assert.deepEqual(await ws.linkShares(), [], 'a link turned off is not listed');
 });

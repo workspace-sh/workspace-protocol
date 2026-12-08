@@ -18,7 +18,7 @@ import './sodium-browser.ts';
 import b4a from 'b4a';
 import Protomux from 'protomux';
 import c from 'compact-encoding';
-import { meet, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
+import { meet, meetAt, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
 
 import { guestRequest } from './grant.ts';
@@ -129,14 +129,25 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   /** Meet the sharing device and present the grant; resolves once it is ready. */
   async function open(timeoutMs: number): Promise<Session> {
     let full = false;
-    const conn = await meet({
-      url: link.relay,
-      keyPair,
-      remotePublicKey: link.sharer,
-      timeoutMs,
-      onFull: () => (full = true),
-      ...(opts.socket ? { socket: opts.socket } : {}),
-    });
+    // A link with a meeting key is served by any member that holds it (workspace#1088):
+    // the guest reaches whichever is there. Without one, only the sharing device.
+    const conn = link.meet
+      ? await meetAt({
+          url: link.relay,
+          keyPair,
+          key: b4a.toString(link.meet, 'hex'),
+          role: 'reach',
+          timeoutMs,
+          ...(opts.socket ? { socket: opts.socket } : {}),
+        })
+      : await meet({
+          url: link.relay,
+          keyPair,
+          remotePublicKey: link.sharer,
+          timeoutMs,
+          onFull: () => (full = true),
+          ...(opts.socket ? { socket: opts.socket } : {}),
+        });
     if (!conn) throw full ? new ShareUnavailable('in-use', IN_USE) : new ShareUnavailable('offline', WORDS.offline);
     return new Promise<Session>((resolve, reject) => {
       let ready = false;
