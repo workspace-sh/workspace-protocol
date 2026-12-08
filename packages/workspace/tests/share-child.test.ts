@@ -116,7 +116,43 @@ test('an app shares a file through its child, and saves what each guest wrote as
     const e = await connect(pictured.result.fragment, opts);
     guests.push(e);
     assert.deepEqual([...((await e.fs.readBytes('plan.assets/dot.png')) ?? [])], [1, 2, 3]);
-    await assert.rejects(b.fs.readBytes('plan.assets/dot.png'), /not part of this share/, 'a link without them does not');
+    assert.deepEqual([...((await b.fs.readBytes('plan.assets/dot.png')) ?? [])], [1, 2, 3], 'and a link without them covers them anyway');
+
+    // A link covers whatever its document shows, wherever it is, for as long as it lasts.
+    mkdirSync(join(folder, 'pics'));
+    writeFileSync(join(folder, 'shot.png'), Buffer.from([4]));
+    writeFileSync(join(folder, 'pics', 'far.png'), Buffer.from([5]));
+    writeFileSync(join(folder, 'secret.png'), Buffer.from([6]));
+    writeFileSync(join(folder, 'later.png'), Buffer.from([7]));
+    writeFileSync(join(folder, 'plan.md'), '![](shot.png)\n<img src="pics/far.png">');
+    assert.equal((await call({ method: 'wsShareChanged', path: join(folder, 'plan.md') })).ok, true);
+    assert.deepEqual([...((await c.fs.readBytes('shot.png')) ?? [])], [4]);
+    assert.deepEqual([...((await c.fs.readBytes('pics/far.png')) ?? [])], [5]);
+    await assert.rejects(c.fs.readBytes('secret.png'), /not part of this share/, 'what it does not show stays unshared');
+    await assert.rejects(c.fs.readBytes('later.png'), /not part of this share/);
+    writeFileSync(join(folder, 'plan.md'), '![](shot.png)\n<img src="pics/far.png">\n![](later.png)');
+    assert.deepEqual([...((await c.fs.readBytes('later.png')) ?? [])], [7], 'a picture added later is covered too');
+
+    // A name that is a folder shares nothing in it.
+    mkdirSync(join(folder, 'private'));
+    writeFileSync(join(folder, 'private', 'inner.png'), Buffer.from([9]));
+    writeFileSync(join(folder, 'plan.md'), '![](shot.png)\n![](later.png)\n![](private)\n<object data="pics"></object>');
+    await assert.rejects(c.fs.readBytes('private/inner.png'), /not part of this share/);
+    await assert.rejects(c.fs.list('private'), /not part of this share/);
+    await assert.rejects(c.fs.readBytes('pics/far.png'), /not part of this share/, 'nor a folder named by an object');
+
+    // An edit link adds pictures to the document's folder for them, and cannot name anything else into the share.
+    await b.fs.writeBytes('plan.assets/new.png', new Uint8Array([8]));
+    assert.deepEqual([...readFileSync(join(folder, 'plan.assets', 'new.png'))], [8]);
+    await b.fs.writeText('plan.md', '![](shot.png)\n![](later.png)\n![](plan.assets/new.png)\nb’s words');
+    await assert.rejects(b.fs.writeText('plan.md', '![](secret.png)'), /cannot add what this share does not cover/);
+    await assert.rejects(b.fs.readBytes('secret.png'), /not part of this share/);
+    await assert.rejects(b.fs.writeBytes('shot.png', new Uint8Array([0])), /not part of this share/, 'what it shows from elsewhere is read only');
+    await b.fs.writeText('plan.assets/note.md', '![](../secret.png)');
+    await assert.rejects(b.fs.rename('plan.assets/note.md', 'plan.md'), /cannot be replaced/);
+    await assert.rejects(b.fs.remove('plan.assets'), /cannot be removed/);
+    await assert.rejects(b.fs.readBytes('secret.png'), /not part of this share/);
+    writeFileSync(join(folder, 'plan.md'), 'b’s edit');
 
     // A folder is recorded as a folder, a document stored as one as a file, and the whole workspace is refused.
     mkdirSync(join(folder, 'notes'), { recursive: true });
