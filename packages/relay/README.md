@@ -35,8 +35,8 @@ no Cloudflare account.
 5. When either device leaves, the relay closes the other. The key can then
    be used again.
 6. **Serving.** Devices that stand ready for a visitor open
-   `/v1/serve/<key>`; a visitor opens `/v1/reach/<key>`. Up to 16 may serve
-   one key at once. Each visitor is paired with the device that has served
+   `/v1/serve/<key>`; a visitor opens `/v1/reach/<key>`. Up to `RELAY_MAX_WAITING`
+   (16 by default) may serve one key at once. Each visitor is paired with the device that has served
    longest, and a visitor who arrives first waits for the first to serve.
    Two serving devices never meet each other, nor two visitors. Each pair is
    a meeting of its own, as above, with its own limits. A `pair` connection
@@ -45,13 +45,14 @@ no Cloudflare account.
 Close codes: 4000 the other device left; 4001 a protocol error (data before
 `paired`, or a text frame); 4002 no second device arrived in time; 4003 a
 limit was reached; 4004 a device that sends heartbeats went silent; 4005
-the meeting is full, or 16 already serve the key.
+the meeting is full, or as many as `RELAY_MAX_WAITING` (16 by default) already serve the key.
 
 Limits, set by environment variable (Cloudflare: `[vars]` or `--var`):
 
 | Variable | Default |
 |---|---|
 | `RELAY_WAIT_MS` | 60000 (one minute) |
+| `RELAY_MAX_WAITING` | 16 (devices waiting to serve one key at once, and as many to reach it) |
 | `RELAY_MAX_FRAME_BYTES` | 1 MiB |
 | `RELAY_MAX_MEETING_BYTES` | 512 MiB |
 | `RELAY_MAX_MEETING_MS` | 2 hours |

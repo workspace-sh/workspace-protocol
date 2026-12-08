@@ -51,6 +51,7 @@ export interface Env {
   /** One per served key: which of its meetings are waiting. */
   LOBBIES: DurableObjectNamespace<Lobby>;
   RELAY_WAIT_MS?: string;
+  RELAY_MAX_WAITING?: string;
   RELAY_MAX_FRAME_BYTES?: string;
   RELAY_MAX_MEETING_BYTES?: string;
   RELAY_MAX_MEETING_MS?: string;
@@ -312,7 +313,8 @@ export class Totals extends DurableObject<Env> {
  * does. Kept in storage, as a lobby holds no socket to keep it in memory.
  */
 export class Lobby extends DurableObject<Env> {
-  private readonly waitMs = limitsFrom(this.env as unknown as Record<string, unknown>).waitMs;
+  private readonly limits = limitsFrom(this.env as unknown as Record<string, unknown>);
+  private readonly waitMs = this.limits.waitMs;
 
   private async entries(): Promise<Map<string, { role: Role; joinedAt: number }>> {
     const all = await this.ctx.storage.list<{ role: Role; joinedAt: number }>({ prefix: 'm:' });
@@ -325,7 +327,7 @@ export class Lobby extends DurableObject<Env> {
   async place(role: Role): Promise<{ ok: true; meeting: string; pairs: boolean } | { ok: false; reason: string }> {
     const entries = await this.entries();
     const present = [...entries].map(([meeting, e]) => ({ role: e.role, meeting, paired: false, joinedAt: e.joinedAt }));
-    const placed = place(present, role, `m${crypto.randomUUID()}`);
+    const placed = place(present, role, `m${crypto.randomUUID()}`, this.limits.maxWaiting);
     if (!placed.ok) return placed;
     // Taken at once, or written as waiting at once, so two connections
     // arriving together are never both sent to one meeting.

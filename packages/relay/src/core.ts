@@ -19,7 +19,7 @@
 //   5. When either device leaves, the relay closes the other with
 //      CLOSE.PEER_LEFT. The key can be used again for a new meeting.
 //   6. Serving (`/v1/serve/<key>` and `/v1/reach/<key>`): any number of
-//      devices may wait under one key to serve it, up to MAX_WAITING, and
+//      devices may wait under one key to serve it, up to maxWaiting, and
 //      each connection that reaches the key is paired with the one that has
 //      waited longest. Two that serve are never paired with each other, nor
 //      two that reach. Each pair is its own meeting, with its own limits, and
@@ -73,6 +73,8 @@ export interface Limits {
   maxMeetingMs: number;
   /** How long a device that pings may go without one before it is closed. */
   silenceMs: number;
+  /** Connections that may wait under one key at once to serve it, and as many to reach it. */
+  maxWaiting: number;
 }
 
 export const DEFAULT_LIMITS: Limits = {
@@ -82,6 +84,9 @@ export const DEFAULT_LIMITS: Limits = {
   maxMeetingMs: 2 * 60 * 60 * 1000,
   // Two heartbeats missed, and a little over.
   silenceMs: 45_000,
+  // Enough members of one workspace standing ready for one link. A setting, not
+  // a rule: whoever runs a relay sets it (RELAY_MAX_WAITING).
+  maxWaiting: 16,
 };
 
 /** Reads limits from string settings (environment variables), keeping defaults for anything unset or invalid. */
@@ -97,6 +102,7 @@ export function limitsFrom(env: Record<string, unknown>, base: Limits = DEFAULT_
     maxMeetingBytes: read('RELAY_MAX_MEETING_BYTES', base.maxMeetingBytes),
     maxMeetingMs: read('RELAY_MAX_MEETING_MS', base.maxMeetingMs),
     silenceMs: read('RELAY_SILENCE_MS', base.silenceMs),
+    maxWaiting: read('RELAY_MAX_WAITING', base.maxWaiting),
   };
 }
 
@@ -115,9 +121,6 @@ export function meetingFrom(pathname: string): { key: string; role: Role } | nul
 export function meetingKeyFrom(pathname: string): string | null {
   return meetingFrom(pathname)?.key ?? null;
 }
-
-/** Connections that may wait to serve one key at once, and to reach it. */
-export const MAX_WAITING = 16;
 
 /** A connection already under a key, as `place` needs to see it. */
 export interface Present {
@@ -138,7 +141,7 @@ export type Placement =
  * apart: a `pair` connection never meets one serving or reaching the same
  * key, nor the reverse.
  */
-export function place(present: readonly Present[], role: Role, fresh: string): Placement {
+export function place(present: readonly Present[], role: Role, fresh: string, maxWaiting = DEFAULT_LIMITS.maxWaiting): Placement {
   if (role === 'pair') {
     const a = admit(present.filter((p) => p.role === 'pair').length);
     return a.ok ? { ok: true, meeting: 'pair', pairs: a.pairs } : a;
@@ -147,8 +150,8 @@ export function place(present: readonly Present[], role: Role, fresh: string): P
   const waiting = present.filter((p) => !p.paired && p.role !== 'pair');
   const partner = waiting.filter((p) => p.role === other).sort((a, b) => a.joinedAt - b.joinedAt)[0];
   if (partner) return { ok: true, meeting: partner.meeting, pairs: true };
-  if (waiting.filter((p) => p.role === role).length >= MAX_WAITING) {
-    return { ok: false, reason: `${MAX_WAITING} already waiting` };
+  if (waiting.filter((p) => p.role === role).length >= maxWaiting) {
+    return { ok: false, reason: `${maxWaiting} already waiting` };
   }
   return { ok: true, meeting: fresh, pairs: false };
 }
