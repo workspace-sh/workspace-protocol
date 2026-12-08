@@ -188,6 +188,7 @@ export type Method =
   | 'wsPeople'
   | 'wsGrantDevice'
   | 'wsFlush'
+  | 'wsSync'
   | 'wsWatch'
   | 'wsList'
   | 'wsSyncFiles'
@@ -356,6 +357,8 @@ export type Params =
   /** Make a grant for another device of the person at this one. */
   | { method: 'wsGrantDevice'; handle: string; did: string }
   | { method: 'wsFlush'; handle: string }
+  /** Sync once with whoever is online, then report. See `Workspace.syncOnce`. */
+  | { method: 'wsSync'; handle: string; timeoutMs: number }
   | { method: 'wsWatch'; handle: string; enabled: boolean; textExtensions?: string[] }
   | { method: 'wsList'; handle: string; extensions?: string[] }
   | ({ method: 'wsSyncFiles'; handle: string } & SyncFilesInput)
@@ -553,6 +556,8 @@ export interface WsWatchResult {
 export interface WsListResult {
   files: { path: string; bytesHex: Hex }[];
 }
+
+export type { WorkspaceSyncResult as WsSyncResult } from '../index.ts';
 
 export interface WsFlushResult {
   /** Transport-form files written, or null on a runtime without a corestore. */

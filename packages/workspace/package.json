@@ -42,6 +42,14 @@
     "./share/folder": {
       "types": "./src/share/folder.ts",
       "default": "./src/share/folder.ts"
+    },
+    "./remote-in-process": {
+      "types": "./src/ipc/remote.in-process.ts",
+      "default": "./src/ipc/remote.in-process.ts"
+    },
+    "./bootstrap": {
+      "types": "./src/ipc/bootstrap.ts",
+      "default": "./src/ipc/bootstrap.ts"
     }
   },
   "_imports_note": "Host builtins, mapped per host. Under Bare there is no `fs` builtin — `bare-fs` IS the filesystem module — so this is correct resolution rather than a workaround, and the `bare` condition scopes it to that host. watcher.ts imports these unprefixed and relies on this map; it previously relied on the GLOBAL bare-pack override instead, which works only while this package is bundled by this repo's own build (#335).",
