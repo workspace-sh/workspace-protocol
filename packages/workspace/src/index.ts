@@ -1660,7 +1660,15 @@ export class Workspace {
     ws.resumeAnsweringInvitesInBackground();
     // Revoked and since let back in: the fresh grant is where join-by-link finds
     // one, on the DHT, since a connection is what the old one can no longer make.
-    if (root === null && (await readChains(localProof)).some((chain) => chain.some((d) => revoked.isRevoked(d.cid)))) {
+    // Looked for when this device knows its grant is revoked: on opening, from
+    // the log, or later, when a peer that refuses it says why — a device cut
+    // off as it was revoked never holds the revocation's block at all.
+    let renewing = false;
+    const renewIfRevoked = async () => {
+      if (renewing || root !== null || ws.closing.signal.aborted) return;
+      if (!(await readChains(localProof)).some((chain) => chain.some((d) => revoked.isRevoked(d.cid)))) return;
+      if (renewing) return;
+      renewing = true;
       void renewGrant({ runtime, rootDid, selfDid, resource, secretKey: selfSecretKeyOf(opts.identitySeed), folder: opts.folder, revoked, signal: ws.closing.signal })
         .then((ucan) => {
           localProof = ucan;
@@ -1669,8 +1677,14 @@ export class Workspace {
         .catch((error: unknown) => {
           // eslint-disable-next-line no-console
           if (!ws.closing.signal.aborted) console.warn(`[workspace] no new grant found after a revocation: ${error instanceof Error ? error.message : String(error)}`);
+        })
+        .finally(() => {
+          renewing = false;
         });
-    }
+    };
+    await renewIfRevoked();
+    const stopRenewing = revoked.onChange(() => void renewIfRevoked().catch(() => {}));
+    ws.closing.signal.addEventListener('abort', stopRenewing, { once: true });
 
     return ws;
   }
