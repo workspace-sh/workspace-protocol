@@ -29,7 +29,7 @@ async function until(what: string, check: () => boolean, ms = 30_000): Promise<v
   }
 }
 
-test('a member revoked while connected is dropped, and the admin’s next write does not reach it', { timeout: 180_000 }, async (t) => {
+test('a member revoked while connected is dropped, is told why, and the admin’s next write does not reach it', { timeout: 180_000 }, async (t) => {
   const createTestnet = require('hyperdht/testnet.js');
   const testnet = await createTestnet(3);
   const base = await mkdtemp(join(tmpdir(), 'ws-revoke-'));
@@ -75,6 +75,10 @@ test('a member revoked while connected is dropped, and the admin’s next write 
   // Revoked while connected: the connection ends, without waiting for a reconnect.
   await admin.revokeMember(didFromSeed(BOB_SEED));
   await until('the admin to drop the revoked member', () => admin.status().peers === 0, 10_000);
+  // Cut off before the revocation's block reaches it, it is told why, with the
+  // signed revocation itself, and says so.
+  await until('the member to learn it was revoked', () => member.status().accessRevokedAt !== undefined, 30_000);
+  assert.deepEqual(member.revokedMembers().map((r) => r.subject), [didFromSeed(BOB_SEED)]);
 
   // And what the admin writes next stays with the admin.
   const before = member.length;

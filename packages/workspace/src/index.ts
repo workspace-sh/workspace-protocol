@@ -68,6 +68,7 @@ import {
   invocationContainer,
   invoke,
   principalFromSeed,
+  proofCids,
   chainFor,
   readChain,
   readChains,
@@ -552,7 +553,7 @@ function membershipGate(args: {
   identitySeed: Uint8Array;
   /** This device's membership as it holds it now: a chain in a container, empty until it has one. */
   membership: () => Uint8Array;
-}): Pick<ConnectionAuth, 'verify' | 'present' | 'watchAdmitted'> {
+}): Pick<ConnectionAuth, 'verify' | 'present' | 'watchAdmitted' | 'refusal' | 'onRefused'> {
   const self = didFromSeed(args.identitySeed);
   const principal = principalFromSeed(args.identitySeed);
   // Invocations already accepted, kept until they expire: a copied one is refused.
@@ -573,6 +574,8 @@ function membershipGate(args: {
       // eslint-disable-next-line no-console
       console.warn(`[workspace] could not read revocations: ${error instanceof Error ? error.message : String(error)}`);
     });
+    const keyHex = b4a.toString(b4a.from(remotePublicKey), 'hex');
+    refused.delete(keyHex);
     return verifyMembership({
       proof: remoteProof,
       remotePublicKey,
@@ -585,26 +588,54 @@ function membershipGate(args: {
       // and the reason is the one thing worth knowing.
       // eslint-disable-next-line no-console
       if (!verdict.ok) console.warn(`[workspace] refused a connection: ${verdict.reason}`);
-      if (verdict.ok) admitted.set(b4a.toString(b4a.from(remotePublicKey), 'hex'), verdict.proofs ?? []);
-      return verdict.ok;
+      if (verdict.ok) admitted.set(keyHex, verdict.proofs ?? []);
+      return verdict.ok ? true : proofCids(remoteProof).then((cids) => {
+        refused.set(keyHex, cids);
+        return false;
+      });
     });
+  };
+  // The signed revocations a chain runs through: what a peer refused or
+  // dropped for one is sent, so it can tell for itself that it was revoked.
+  const revocationsIn = (cids: readonly string[]): Uint8Array[] =>
+    cids.flatMap((cid) => {
+      const r = args.revoked.revocation(cid);
+      return r === undefined ? [] : [r.container];
+    });
+  // The chain CIDs of the last refused proof, by connection key, until `refusal` asks.
+  const refused = new Map<string, string[]>();
+  const refusal = (remotePublicKey: Uint8Array): Uint8Array[] => {
+    const keyHex = b4a.toString(b4a.from(remotePublicKey), 'hex');
+    const cids = refused.get(keyHex) ?? [];
+    refused.delete(keyHex);
+    return revocationsIn(cids);
+  };
+  // A reason is believed only as far as it checks: a revocation signed by
+  // someone entitled to make it, about this workspace. Anything else is
+  // ignored; a peer cannot talk a device out of its access.
+  const onRefused = (_from: Uint8Array, why: Uint8Array) => {
+    void revocationHolds(why, args.rootDid)
+      .then((revocation) => {
+        if (revocation !== null && !args.revoked.isRevoked(revocation.cid)) args.revoked.add(revocation);
+      })
+      .catch(() => {});
   };
   // What each admitted peer's membership rests on, by its connection key: the
   // gate decides once, when a connection opens, so a revocation learnt later
   // is checked against these and ends the connections it covers. Kept per
   // key, replaced when the peer connects again.
   const admitted = new Map<string, string[]>();
-  const watchAdmitted = (drop: (remotePublicKey: Uint8Array) => void) =>
+  const watchAdmitted = (drop: (remotePublicKey: Uint8Array, why: Uint8Array[]) => void) =>
     args.revoked.onChange(() => {
       for (const [key, proofs] of admitted) {
         if (!proofs.some((cid) => args.revoked.isRevoked(cid))) continue;
         admitted.delete(key);
         // eslint-disable-next-line no-console
         console.warn(`[workspace] dropped a connection whose membership was revoked`);
-        drop(b4a.from(key, 'hex'));
+        drop(b4a.from(key, 'hex'), revocationsIn(proofs));
       }
     });
-  return { verify, present, watchAdmitted };
+  return { verify, present, watchAdmitted, refusal, onRefused };
 }
 
 const CAP: (resource: string) => CapabilityDescriptor = (resource) => ({

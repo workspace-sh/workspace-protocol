@@ -695,6 +695,18 @@ async function unpack(container: Uint8Array | string): Promise<{ invocation: Uin
   return { invocation: invocations[0]!, delegations };
 }
 
+/**
+ * The CIDs of the delegations an invocation's container carries, whether or
+ * not it checks: what a revocation could name. Empty if it does not decode.
+ */
+export async function proofCids(container: Uint8Array | string): Promise<string[]> {
+  try {
+    return [...(await unpack(container)).delegations.keys()];
+  } catch {
+    return [];
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Checking an invocation
 // ---------------------------------------------------------------------------

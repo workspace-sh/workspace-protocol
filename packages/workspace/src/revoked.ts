@@ -97,6 +97,11 @@ export class RevokedMembers {
     await this.refresh();
   }
 
+  /** The revocation of the delegation with this CID, if one has been read. */
+  revocation(cid: string): Revocation | undefined {
+    return this.revocations.get(cid);
+  }
+
   /** Everyone revoked, oldest first — for an admin looking at who they removed. */
   list(): Revocation[] {
     const earliest = new Map<Did, Revocation>();

@@ -380,7 +380,12 @@ Forward-only is not the whole of it, and the rest is easy to miss:
 - **It ends open connections as the revocation is read.** The gate keeps
   the CIDs each admitted peer's membership rests on; when a revocation
   names one of them, the connection ends, and the device meets the gate
-  again on its next one and is refused. The whole connection ends, not
+  again on its next one and is refused. Either way it is told why: the
+  refusing side sends the signed revocations its chain runs through, and
+  the device believes one only if it checks (a revocation of this
+  workspace, by someone entitled to make it), so a device cut off before
+  the revocation's block reaches it, or offline when it was revoked, still
+  learns it was revoked. The whole connection ends, not
   only this workspace's channel, because replication runs over the whole
   connection; another workspace that device belongs to meets it again on
   its next round. Measured on a local testnet: the admin's own connection
