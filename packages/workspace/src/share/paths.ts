@@ -32,12 +32,15 @@ export class ShareScope {
 
   constructor(paths: readonly string[]) {
     if (paths.length === 0) throw new SharePathError('a share covers at least one path');
-    this.paths = [...new Set(paths.map(cleanPath))];
+    const cleaned = paths.map(cleanPath);
+    // A whole workspace is never shared by link: a link names files and folders in it.
+    if (cleaned.includes('')) throw new SharePathError('a whole workspace is not shared by link');
+    this.paths = [...new Set(cleaned)];
   }
 
   /** Whether `path` is one the share covers, or under one. */
   covers(path: string): boolean {
-    return this.paths.some((p) => p === '' || path === p || path.startsWith(`${p}/`));
+    return this.paths.some((p) => path === p || path.startsWith(`${p}/`));
   }
 
   /**
