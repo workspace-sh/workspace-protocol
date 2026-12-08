@@ -36,8 +36,8 @@ const until = async (what: string, check: () => boolean | Promise<boolean>, ms =
 
 /** A device's app process: a WorkspaceChild that can share, and saves guests' writes to the folder. */
 function device(bootstrap: unknown, relay: string) {
-  const startSharing: StartSharing = async ({ seed, rootDid, membership, isRevoked, relay, folder, save }) =>
-    start({ seed, rootDid, membership, ...(isRevoked ? { isRevoked } : {}), relay, fs: folderFs(folder), save, waitMs: 4_000 });
+  const startSharing: StartSharing = async ({ seed, rootDid, membership, isRevoked, relay, folder, save, online }) =>
+    start({ seed, rootDid, membership, ...(isRevoked ? { isRevoked } : {}), ...(online ? { online } : {}), relay, fs: folderFs(folder), save, waitMs: 4_000 });
   const replies = new Map<number, { ok: boolean; result?: any; error?: { message: string } }>();
   let id = 0;
   const child: WorkspaceChild = new WorkspaceChild((line) => {
@@ -119,6 +119,9 @@ test('a link made on one device is served by another member once that device is 
   const guest = await connect(shared.result.fragment, { timeoutMs: 30_000, reconnectMs: 5_000 });
   closers.push(async () => guest.close());
   assert.equal(await guest.fs.readText('Plan.md'), 'the plan', 'read from B, with A gone');
+  let online = 0;
+  guest.onOnline((n) => (online = n));
+  await until('the guest to hear how many devices are online', () => online >= 1, 15_000);
   await guest.fs.writeText('Plan.md', 'the plan, edited by the guest');
   await until('the guest’s edit to be saved on B', async () => (await import('node:fs/promises')).readFile(join(bFolder, 'Plan.md'), 'utf8').then((t) => t === 'the plan, edited by the guest'));
 });

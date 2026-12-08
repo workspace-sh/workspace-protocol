@@ -82,6 +82,8 @@ export type StartSharing = (opts: {
   folder: string;
   /** Save a guest's write as this device's edit: `path` relative to `folder`. */
   save(path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void>;
+  /** How many of the workspace's devices are online now, this one included. */
+  online?(): number;
 }) => Promise<ChildSharing>;
 
 export interface ChildSharing {
@@ -192,6 +194,7 @@ export class WorkspaceChild {
           relay,
           folder,
           save: (path, bytes, basedOn) => this.askAppToSave(made.handles.at(-1)!, `${folder}/${path}`, bytes, basedOn),
+          online: () => (ws.status().peers ?? 0) + 1,
         }),
       };
       made.sharing.catch(() => this.sharings.delete(key));
