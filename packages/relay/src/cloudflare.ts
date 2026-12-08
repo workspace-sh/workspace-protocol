@@ -233,13 +233,20 @@ export class Meeting extends DurableObject<Env> {
     return this.env.LOBBIES.get(this.env.LOBBIES.idFromName(at.key));
   }
 
-  /** A served meeting that ends, or loses its waiting side, is no longer one to offer. */
+  /**
+   * A served meeting that ends, or loses its waiting side, is no longer one
+   * to offer, and keeps no record of itself: each served meeting is an object
+   * of its own, so one left behind would stay for every visitor ever served.
+   */
   private leftLobby(): void {
     this.ctx.waitUntil(
-      this.ctx.storage
-        .get<Placed>('placed')
-        .then((at) => (at ? this.lobby(at).taken(at.meeting) : undefined))
-        .catch(() => undefined),
+      (async () => {
+        const at = await this.ctx.storage.get<Placed>('placed');
+        if (!at) return;
+        await this.lobby(at).taken(at.meeting);
+        // Kept if a connection arrived meanwhile: it is the meeting now.
+        if (this.open().length === 0) await this.ctx.storage.delete('placed');
+      })().catch(() => undefined),
     );
   }
 
