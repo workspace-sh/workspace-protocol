@@ -136,7 +136,7 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
         paired: m.side.pairedAt !== null,
         joinedAt: m.side.joinedAt,
       }));
-      const again = place(present, role, `m${fresh++}`);
+      const again = place(present, role, `m${fresh++}`, limits.maxWaiting);
       if (!again.ok) return ws.close(CLOSE.FULL, again.reason);
 
       perAddress.set(address, (perAddress.get(address) ?? 0) + 1);

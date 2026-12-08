@@ -12,6 +12,7 @@ export const TEST_LIMITS: Limits = {
   maxMeetingBytes: 256 * 1024,
   maxMeetingMs: 60_000,
   silenceMs: 1_500,
+  maxWaiting: 16,
 };
 
 interface Client {

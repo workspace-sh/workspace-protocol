@@ -33,7 +33,9 @@ test('days older than the keep window are the ones deleted', () => {
   assert.deepEqual(expiredDays(['2026-10-20', '2026-10-21', '2026-11-20'], now), ['2026-10-20']);
 });
 
-import { MAX_WAITING, meetingFrom, place, type Present } from '../src/core.ts';
+import { DEFAULT_LIMITS, limitsFrom, meetingFrom, place, type Present } from '../src/core.ts';
+
+const MAX_WAITING = DEFAULT_LIMITS.maxWaiting;
 
 test('a path names its key and how the connection takes part', () => {
   const key = 'a'.repeat(64);
@@ -70,4 +72,12 @@ test('placing: pairing and serving are apart, and waiting is bounded', () => {
   assert.deepEqual(place([], 'pair', 'x'), { ok: true, meeting: 'pair', pairs: false });
   assert.deepEqual(place([at('pair', 'pair', false, 1)], 'pair', 'x'), { ok: true, meeting: 'pair', pairs: true });
   assert.equal(place([at('pair', 'pair', true, 1), at('pair', 'pair', true, 2)], 'pair', 'x').ok, false);
+});
+
+test('the waiting limit is a setting: whoever runs a relay chooses it', () => {
+  const two = [at('serve', 'm1', false, 1), at('serve', 'm2', false, 2)];
+  assert.equal(place(two, 'serve', 'new', 2).ok, false);
+  assert.equal(place(two, 'serve', 'new', 3).ok, true);
+  assert.equal(limitsFrom({ RELAY_MAX_WAITING: '4' }).maxWaiting, 4);
+  assert.equal(limitsFrom({}).maxWaiting, DEFAULT_LIMITS.maxWaiting);
 });
