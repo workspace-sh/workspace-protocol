@@ -88,12 +88,19 @@ export interface ChildSharing {
   share(spec: { paths: string[]; access: 'view' | 'edit'; expiresAt: number | null }): Promise<{
     id: string;
     fragment: string;
+    /** Where any member waits for the guest at the relay (workspace#1088). */
+    meet?: string;
     /** Whom the link was made for. */
     guest: Did;
     revoke(): void;
     /** The `/ucan/revoke` of each delegation made to the guest (UCAN containers). */
     revocations(): Promise<Uint8Array[]>;
   }>;
+  /**
+   * Serve a link another member made, as the workspace records it: any member
+   * can check its guest's grant against the workspace's root. Returns a stop.
+   */
+  serve?(recorded: { id: string; guest: Did; paths: string[]; access: 'view' | 'edit'; expiresAt: number | null; meet: string }): () => void;
   /** A file changed on this device, `path` relative to the folder: its guests are told. */
   changed(path: string): void;
   /** What was at `from` is at `to` now, relative to the folder: its shares follow it. */
@@ -168,12 +175,98 @@ export class WorkspaceChild {
     this.startSharing = options.startSharing;
   }
 
+  /** The sharing this child runs for a folder and identity, started the first time it's needed. */
+  private heldSharing(ws: Workspace, handle: string, folder: string, seedHex: string, relay: string, startSharing: StartSharing): HeldSharing {
+    const key = [folder, seedHex, relay].join('\0');
+    let held = this.sharings.get(key);
+    if (!held) {
+      const made: HeldSharing = {
+        handles: [],
+        folder,
+        ids: new Set(),
+        sharing: startSharing({
+          seed: hexToBytes(seedHex),
+          rootDid: ws.rootDid,
+          membership: () => ws.membership(),
+          isRevoked: (cid) => ws.isRevoked(cid),
+          relay,
+          folder,
+          save: (path, bytes, basedOn) => this.askAppToSave(made.handles.at(-1)!, `${folder}/${path}`, bytes, basedOn),
+        }),
+      };
+      made.sharing.catch(() => this.sharings.delete(key));
+      this.sharings.set(key, made);
+      held = made;
+    }
+    held.handles = [...held.handles.filter((h) => h !== handle), handle];
+    return held;
+  }
+
+  /** The links on record each open workspace serves here: its handle's stops, by share id. */
+  private memberServing = new Map<string, { timer: ReturnType<typeof setInterval>; served: Map<string, () => void> }>();
+
+  /**
+   * Serve every link on record that another member made (workspace#1088), so
+   * a link stays up while any member who holds the files is online: the
+   * sharing device going offline doesn't take it down. Looked at once now and
+   * every 15 s; a link turned off or expired stops being served here.
+   */
+  private serveMembersLinks(ws: Workspace, handle: string, folder: string, seedHex: string): void {
+    const startSharing = this.startSharing;
+    const relay = this.relays[0];
+    if (!startSharing || !relay || this.memberServing.has(handle)) return;
+    const served = new Map<string, () => void>();
+    const look = async () => {
+      if (!this.workspaces.has(handle)) return;
+      let links: Awaited<ReturnType<Workspace['linkShares']>>;
+      try {
+        links = await ws.linkShares();
+      } catch {
+        return;
+      }
+      const on = new Set<string>();
+      for (const link of links) {
+        if (link.meet === undefined) continue;
+        on.add(link.id);
+        if (served.has(link.id)) continue;
+        const held = this.heldSharing(ws, handle, folder.replace(/\/+$/, ''), seedHex, relay, startSharing);
+        // A link this device made is served already, by the share that made it.
+        if (held.ids.has(link.id)) continue;
+        const sharing = await held.sharing.catch(() => null);
+        if (sharing?.serve === undefined) continue;
+        served.set(
+          link.id,
+          sharing.serve({ id: link.id, guest: link.guest as Did, paths: [link.path, ...(link.also ?? [])], access: link.access, expiresAt: link.expiresAt, meet: link.meet }),
+        );
+      }
+      for (const [id, stop] of served) {
+        if (on.has(id)) continue;
+        stop();
+        served.delete(id);
+      }
+    };
+    const timer = setInterval(() => void look(), 15_000);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') (timer as { unref: () => void }).unref();
+    this.memberServing.set(handle, { timer, served });
+    void look();
+  }
+
+  /** Stop serving other members' links for this handle. */
+  private stopMembersLinks(handle: string): void {
+    const serving = this.memberServing.get(handle);
+    if (!serving) return;
+    clearInterval(serving.timer);
+    for (const stop of serving.served.values()) stop();
+    this.memberServing.delete(handle);
+  }
+
   /**
    * Close every workspace this child holds, each flushing its log into its
    * folder. For the parent going away without closing them: an app that quits.
    * A workspace that fails to close does not stop the others.
    */
   async closeAll(): Promise<void> {
+    for (const handle of [...this.memberServing.keys()]) this.stopMembersLinks(handle);
     // Guests see the sharer go offline.
     const sharings = [...this.sharings.values()];
     this.sharings.clear();
@@ -307,6 +400,8 @@ export class WorkspaceChild {
         if (shared !== undefined) shared.handles.add(info.handle);
         else this.opened.set(key, { ws, handles: new Set([info.handle]) });
         this.openedKeyOf.set(info.handle, key);
+        // Its members' links are served from here too, while it's open.
+        this.serveMembersLinks(ws, info.handle, params.folder, params.identitySeedHex);
         return info;
       }
       case 'wsJoin': {
@@ -493,6 +588,10 @@ export class WorkspaceChild {
         await ws.clearPerson();
         return { ok: true };
       }
+      case 'wsLinkShares': {
+        const ws = this.require(params.handle);
+        return await ws.linkShares();
+      }
       case 'wsPeople': {
         const ws = this.require(params.handle);
         return (await ws.people()) satisfies WsPeopleResult;
@@ -569,28 +668,7 @@ export class WorkspaceChild {
         const paths = [inFolder(params.path), ...(params.with ?? []).map(inFolder)];
         // A whole workspace is never shared by link (ShareScope refuses it too, for any caller).
         if (paths.some((p) => p.replace(/\/+$/, '') === '')) throw new Error('a whole workspace is not shared by link');
-        const key = [folder, params.identitySeedHex, relay].join('\0');
-        let held = this.sharings.get(key);
-        if (!held) {
-          const made: HeldSharing = {
-            handles: [],
-            folder,
-            ids: new Set(),
-            sharing: startSharing({
-              seed: hexToBytes(params.identitySeedHex),
-              rootDid: ws.rootDid,
-              membership: () => ws.membership(),
-              isRevoked: (cid) => ws.isRevoked(cid),
-              relay,
-              folder,
-              save: (path, bytes, basedOn) => this.askAppToSave(made.handles.at(-1)!, `${folder}/${path}`, bytes, basedOn),
-            }),
-          };
-          made.sharing.catch(() => this.sharings.delete(key));
-          this.sharings.set(key, made);
-          held = made;
-        }
-        held.handles = [...held.handles.filter((h) => h !== params.handle), params.handle];
+        const held = this.heldSharing(ws, params.handle, folder, params.identitySeedHex, relay, startSharing);
         const share = await (await held.sharing).share({
           paths,
           access: params.access,
@@ -603,7 +681,8 @@ export class WorkspaceChild {
         await ws
           .recordShare({
             id: share.id,
-            scope: { kind: await shareKind(params.path), path: paths[0]! },
+            scope: { kind: await shareKind(params.path), path: paths[0]!, ...(paths.length > 1 ? { also: paths.slice(1) } : {}) },
+            ...(share.meet ? { meet: share.meet } : {}),
             access: params.access,
             expiresAt: params.expiresAt,
             guest: share.guest,
@@ -661,6 +740,7 @@ export class WorkspaceChild {
       }
       case 'wsClose': {
         const ws = this.require(params.handle);
+        this.stopMembersLinks(params.handle);
         const stopWatch = this.watchers.get(params.handle);
         if (stopWatch) {
           stopWatch();

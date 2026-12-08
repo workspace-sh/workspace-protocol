@@ -28,6 +28,13 @@ export interface ShareLink {
   access: Access;
   /** When the link stops working, in milliseconds since epoch, or null for never. */
   expiresAt: number | null;
+  /**
+   * Where any member serving the link waits at the relay for its guest
+   * (workspace#1088): 32 bytes, as secret as the link, and kept in the
+   * workspace's record of the share so every member knows it. Absent, the
+   * guest meets the sharing device alone.
+   */
+  meet?: Uint8Array;
 }
 
 export class ShareLinkError extends Error {}
@@ -51,6 +58,7 @@ export function encodeShareLink(link: ShareLink): string {
     p: link.paths,
     a: link.access,
     e: link.expiresAt,
+    ...(link.meet ? { m: b64url(link.meet) } : {}),
   };
   return b64url(b4a.from(JSON.stringify(body), 'utf8'));
 }
@@ -91,5 +99,7 @@ export function decodeShareLink(text: string): ShareLink {
   if (access !== 'view' && access !== 'edit') throw new ShareLinkError("the link's access is not readable");
   const expiresAt = body.e;
   if (expiresAt !== null && typeof expiresAt !== 'number') throw new ShareLinkError("the link's expiry is not readable");
-  return { relay, sharer, guestSeed, grant, id, paths: paths as string[], access, expiresAt };
+  const meet = body.m === undefined ? undefined : fromB64url(body.m, 'meeting key');
+  if (meet !== undefined && meet.length !== 32) throw new ShareLinkError("the link's meeting key is not readable");
+  return { relay, sharer, guestSeed, grant, id, paths: paths as string[], access, expiresAt, ...(meet ? { meet } : {}) };
 }

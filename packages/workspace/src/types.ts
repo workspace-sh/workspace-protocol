@@ -33,3 +33,22 @@ export type AskStage = 'finding-admin' | 'waiting-for-admin' | 'asked' | 'accept
 
 /** Why a request is no longer pending. */
 export type RequestEnded = 'accepted' | 'declined' | 'expired' | 'gone';
+
+/** A link a member has on (see `Workspace.linkShares`). Its path is from the workspace's folder. */
+export interface LinkShare {
+  readonly id: string;
+  readonly path: string;
+  readonly kind: 'file' | 'folder';
+  readonly access: 'view' | 'edit';
+  readonly expiresAt: number | null;
+  /** The guest's key: who the link was made for. */
+  readonly guest: string;
+  /** The member whose device made it. */
+  readonly madeBy: string;
+  readonly updatedAt: number;
+  /** Everything else the link covers beside `path` (a document's pictures). */
+  readonly also?: readonly string[];
+  /** Where any member waits for the guest at the relay: 64 hex characters, as secret as the link. */
+  readonly meet?: string;
+}
+

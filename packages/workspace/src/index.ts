@@ -367,6 +367,8 @@ export interface People {
 }
 
 export type { Admission } from './members.ts';
+export type { LinkShare } from './types.ts';
+import type { LinkShare } from './types.ts';
 export type { Authorship } from './base.ts';
 import type { RelayDescription } from './relays.ts';
 export { WORKSPACE_RELAY_SIGNER, isWorkspaceRelay, relayMessage } from './relay-signature.ts';
@@ -2599,6 +2601,25 @@ export class Workspace {
   }
 
   /** Whose device each writer is, what each person goes by, and who each was when. */
+  /**
+   * The links this workspace's members have on now, from the share records
+   * every member holds (workspace#1088): what each covers, how, for whom,
+   * until when, and who made it. Turned off or expired, a link is not listed.
+   */
+  async linkShares(now = Date.now()): Promise<LinkShare[]> {
+    await this.base.update();
+    const records = await systemRecords(this.base);
+    const on = new Map<string, LinkShare>();
+    for (const r of records) {
+      if (r.t === 'share') {
+        on.set(r.id, { id: r.id, path: r.scope.path, kind: r.scope.kind, access: r.access, expiresAt: r.expiresAt, guest: r.guest, madeBy: r.madeBy, updatedAt: r.updatedAt, ...(r.scope.also ? { also: r.scope.also } : {}), ...(r.meet ? { meet: r.meet } : {}) });
+      } else if (r.t === 'unshare') {
+        on.delete(r.id);
+      }
+    }
+    return [...on.values()].filter((l) => l.expiresAt === null || l.expiresAt > now).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
   async people(): Promise<People> {
     await this.base.update();
     const records = await systemRecords(this.base);
