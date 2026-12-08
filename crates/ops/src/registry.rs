@@ -27,8 +27,8 @@ pub enum Can {
 impl Can {
     pub fn as_str(self) -> &'static str {
         match self {
-            Can::Read => "/workspace/read",
-            Can::Edit => "/workspace/edit",
+            Can::Read => "/workspace/files/read",
+            Can::Edit => "/workspace/files/edit",
         }
     }
 }

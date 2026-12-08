@@ -273,9 +273,9 @@ fn every_operation_has_a_name_its_schema_its_annotations_and_its_leave() {
         assert_eq!(
             op["can"],
             if reads {
-                "/workspace/read"
+                "/workspace/files/read"
             } else {
-                "/workspace/edit"
+                "/workspace/files/edit"
             },
             "{name}"
         );

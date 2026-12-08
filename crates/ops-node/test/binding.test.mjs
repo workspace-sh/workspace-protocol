@@ -11,7 +11,7 @@ const call = (op, input) => JSON.parse(ops.call(op, JSON.stringify(input)));
 
 test("call answers in JSON, and a mistake is an error, not a throw", () => {
   const { operations } = call("operations", {});
-  assert.ok(operations.some((o) => o.name === "document_read" && o.can === "/workspace/read"));
+  assert.ok(operations.some((o) => o.name === "document_read" && o.can === "/workspace/files/read"));
   assert.match(call("nope", {}).error, /isn't a call/);
   assert.match(JSON.parse(ops.call("run", "not json")).error, /isn't JSON/);
 });

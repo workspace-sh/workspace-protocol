@@ -15,7 +15,7 @@ web) is that one function:
 ```rust
 workspace_ops::call("operations", "{}");
 // → {"operations": [{"name": "document_read", "title", "description",
-//     "input": <JSON Schema>, "annotations": <MCP's>, "can": "/workspace/read"}, …]}
+//     "input": <JSON Schema>, "annotations": <MCP's>, "can": "/workspace/files/read"}, …]}
 
 workspace_ops::call("run", r#"{"name": "document_read",
   "input": {"workspace": "Work", "path": "Notes/Plan.md"}, "have": {}}"#);
@@ -69,5 +69,5 @@ answers, is in [`src/run.rs`](src/run.rs).
 | `table_rows_update` | edit | Set values on rows |
 | `table_rows_delete` | edit | Remove rows |
 
-Leave is a UCAN command, as `ucan-boundary` names them: `/workspace/read` or
-`/workspace/edit`.
+Leave is a UCAN command, as the protocol names them (docs/permissions):
+`/workspace/files/read` or `/workspace/files/edit`.
