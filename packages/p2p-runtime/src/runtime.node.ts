@@ -558,6 +558,15 @@ class NodeLog implements Log {
     };
   }
 
+  async catchUp(): Promise<number> {
+    await this.core.update({ wait: true });
+    const length = this.core.length as number;
+    if (this.core.contiguousLength < length) {
+      await this.core.download({ start: 0, end: length }).done();
+    }
+    return this.core.contiguousLength as number;
+  }
+
   on(event: 'append', cb: () => void): () => void {
     if (event !== 'append') throw new Error(`unknown event: ${String(event)}`);
     this.listeners.add(cb);
@@ -695,6 +704,24 @@ class NodeBase implements MultiLog {
 
   async update(): Promise<void> {
     await this.base.update();
+  }
+
+  async catchUp(): Promise<void> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const lengths = () => [...this.base.activeWriters].map((w: any) => `${hex(w.core.key)}:${w.core.length}`).sort().join();
+    for (let round = 0, last = ''; round < 8; round++) {
+      // Hypercore's update({ wait: true }) asks the connected peers for the
+      // core's length rather than waiting for an append that may never come.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await Promise.all([...this.base.activeWriters].map(async (w: any) => {
+        await w.core.update({ wait: true });
+        if (w.core.contiguousLength < w.core.length) await w.core.download({ start: 0, end: w.core.length }).done();
+      }));
+      await this.base.update();
+      const now = lengths();
+      if (now === last) return;
+      last = now;
+    }
   }
 
   on(event: 'update' | 'writable', cb: () => void): () => void {

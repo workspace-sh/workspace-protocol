@@ -64,6 +64,18 @@ export interface Log {
    */
   keepDownloaded?(onReadable: () => void): () => void;
 
+  /**
+   * Learn the longest length a connected peer has, and download up to it.
+   * Resolves with the length this device now holds.
+   *
+   * Hypercore's own `update({ wait: true })`: it asks the connected peers
+   * rather than waiting for an append that may never come, which is what a
+   * run-once sync needs to know it is caught up.
+   *
+   * Optional: absent means there are no peers to ask, as for fakes.
+   */
+  catchUp?(): Promise<number>;
+
   /** Release this log handle. */
   close(): Promise<void>;
 }
@@ -545,6 +557,14 @@ export interface MultiLog {
   append(block: Uint8Array, opts?: { optimistic?: boolean }): Promise<void>;
   /** Bring the view up to date with what has been received. */
   update(): Promise<void>;
+  /**
+   * Learn how long each writer's core is from the connected peers, download
+   * up to it, and apply it. Resolves when a round brings nothing new, so a
+   * writer the system view adds along the way is caught up too.
+   *
+   * Optional: absent means there are no peers to ask, as for fakes.
+   */
+  catchUp?(): Promise<void>;
   /** `update`: the view changed. `writable`: this device became, or stopped being, a writer. */
   on(event: 'update' | 'writable', cb: () => void): () => void;
   close(): Promise<void>;

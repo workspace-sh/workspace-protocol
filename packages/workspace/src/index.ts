@@ -446,6 +446,20 @@ type ChangeListener = () => void;
 export type AnnounceState = 'pending' | 'announced' | 'failed' | 'local-only';
 
 /** What a person would want to know about a workspace's connection. */
+/** What one `syncOnce` did. */
+export interface WorkspaceSyncResult {
+  /** Peers connected at the end; 0 means nothing was synced. */
+  peers: number;
+  /** Data-log entries that arrived from peers during the sync. */
+  received: number;
+  /** The data log's length on this device afterwards. */
+  length: number;
+  /** Whether every log reached the longest length a peer had, in time. */
+  caughtUp: boolean;
+  /** Whether a connected peer holds every block this device has written since it opened the workspace. */
+  confirmed: boolean;
+}
+
 export interface WorkspaceStatus {
   /**
    * Peers this device has admitted for this workspace.
@@ -2755,6 +2769,50 @@ export class Workspace {
    *
    * No-op (returning null) on a runtime that does not own a corestore.
    */
+  /**
+   * Sync once with whoever is online, for a tool that runs and exits.
+   *
+   * Waits for a peer, catches every log up to the longest length a peer has
+   * (Hypercore's `update({ wait: true })`), and, on the device that writes the
+   * data log, waits until a peer holds all of it. Everything is bounded by
+   * `timeoutMs`; the result says what happened rather than claiming success.
+   */
+  async syncOnce(opts: { timeoutMs: number }): Promise<WorkspaceSyncResult> {
+    const deadline = Date.now() + opts.timeoutMs;
+    const peers = () => this.runtime.peerCount?.() ?? 0;
+    const before = this.dataLog.length;
+    while (peers() === 0 && Date.now() < deadline) await sleep(250);
+    if (peers() === 0) {
+      return { peers: 0, received: 0, length: before, caughtUp: false, confirmed: false };
+    }
+
+    // The base's writers, then the single-writer logs beside it.
+    const logs = [this.keyDeliveryLog, this.blobLog].filter((l): l is Log => l !== null);
+    const remaining = () => Math.max(0, deadline - Date.now());
+    const caughtUp = await Promise.race([
+      Promise.all([this.base.catchUp?.(), ...logs.map((log) => log.catchUp?.())]).then(() => true),
+      sleep(remaining()).then(() => false),
+    ]);
+
+    // Confirmed once a connected peer holds every block this device has
+    // written since it opened the workspace. Where the runtime can't tell,
+    // it isn't claimed.
+    const sent = () => this.base.unshared === 0;
+    let confirmed = sent();
+    while (!confirmed && this.base.unshared !== undefined && Date.now() < deadline) {
+      await sleep(100);
+      confirmed = sent();
+    }
+    return {
+      peers: peers(),
+      // Nothing is appended here while syncing, so what the view gained arrived.
+      received: Math.max(0, this.dataLog.length - before),
+      length: this.dataLog.length,
+      caughtUp,
+      confirmed,
+    };
+  }
+
   async flushStore(): Promise<{ written: number } | null> {
     if (!this.runtime.flushLogToDir) return null;
     // A folder moved or deleted while open is not written to: the flush makes

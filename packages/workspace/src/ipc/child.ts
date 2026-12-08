@@ -35,6 +35,7 @@ import type {
   WsCloseResult,
   WsEntriesResult,
   WsFlushResult,
+  WsSyncResult,
   WsWatchResult,
   WorkingTreeEvent,
   WsInfoResult,
@@ -546,6 +547,9 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         const r = await ws.flushStore();
         return { written: r === null ? null : r.written } satisfies WsFlushResult;
+      }
+      case 'wsSync': {
+        return (await this.require(params.handle).syncOnce({ timeoutMs: params.timeoutMs })) satisfies WsSyncResult;
       }
       case 'wsStatus': {
         return this.require(params.handle).status() satisfies WsStatusResult;

@@ -58,6 +58,7 @@ import type {
   WireRevocation,
   StatusEvent,
   WsStatusResult,
+  WsSyncResult,
   WireRequest,
 } from './protocol.ts';
 
@@ -594,6 +595,11 @@ export class RemoteWorkspace {
       error = e instanceof Error ? e.message : String(e);
     }
     await this.rpc(error === undefined ? { method: 'wsShareSaved', saveId: evt.saveId } : { method: 'wsShareSaved', saveId: evt.saveId, error });
+  }
+
+  /** Sync once with whoever is online, then report. See `Workspace.syncOnce`. */
+  async sync(opts: { timeoutMs: number }): Promise<WsSyncResult> {
+    return (await this.rpc({ method: 'wsSync', handle: this.handle, timeoutMs: opts.timeoutMs })) as WsSyncResult;
   }
 
   async close(): Promise<void> {
