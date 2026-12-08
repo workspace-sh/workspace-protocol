@@ -493,7 +493,7 @@ specific role.
 
 ```json
 {
-  "formatVersion": 2,
+  "formatVersion": 1,
   "workspaceId": "z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc",
   "createdAt": 1717200000,
   "rootDid": "did:key:z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc",
@@ -521,8 +521,10 @@ the root can name a different one.
 `logs` holds the Hypercore keys of the data log, the key delivery
 log, and the blob log.
 
-`formatVersion` is 2. A reader refuses a manifest of any other
-version and says which version it found.
+`formatVersion` is 1. There is one format, the newest: before alpha,
+every app follows what is on `develop`, and no copy is refused for the
+number it carries. The number is still signed (§ attestation.json), so
+changing it after the root signed is refused like any other change.
 
 ### `attestation.json`
 
@@ -547,7 +549,7 @@ Format mirrors the `SignedAttestation` struct in
   "payload": {
     "workspaceId": "z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc",
     "createdAt": 1717200000,
-    "formatVersion": 2,
+    "formatVersion": 1,
     "topicId": "af8757dc370b001d97d81bda285b80b147e6ca845967ce387e42ec54425209b9",
     "logs": { "data": "…", "keyDelivery": "…", "blobs": "…" }
   },
@@ -1014,10 +1016,11 @@ Explicit so future contributors don't quietly pick defaults:
    declaration live — in `manifest.json`, in a per-folder dotfile,
    both?
 5. ~~**Workspace identity vs root identity.**~~ **Resolved**: 1 workspace = 1 root identity in v1. The workspace's root pubkey IS the workspaceId at the URI layer; no separate identifier. Orgs with multiple workspaces create multiple `.workspace` folders, each with its own root keypair. See [`uri-scheme.md`](./uri-scheme.md) for the URI-side framing of this decision.
-6. **Workspace versioning.** `manifest.json` carries a
-   `formatVersion`. What changes warrant a version bump? Forward
-   compatibility expectations for older readers encountering newer
-   workspaces?
+6. **Workspace versioning, after alpha.** `manifest.json` carries a
+   `formatVersion`, 1 until alpha, with no compatibility rules: the
+   newest format is the only one. What warrants a new number once there
+   are users to keep compatible, and what an older reader does with a
+   newer workspace, is decided then.
 7. **Manifest content boundary.** What belongs in `manifest.json` vs
    separate files in `.workspace/`? Tension between "single
    authoritative file" and "separation of concerns."

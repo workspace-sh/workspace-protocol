@@ -178,12 +178,19 @@ test('a manifest the root signed with an id that is not its key is rejected', as
   );
 });
 
-test('a workspace of another format version is refused, and says so', async () => {
+test('a workspace signed with another format number opens: no copy is refused for its number', async () => {
   const bundle = await trivialBundle(65);
-  const older: Bundle = { ...bundle, manifest: { ...bundle.manifest, formatVersion: 1 } };
+  const four = resigned(bundle, { ...bundle.manifest, formatVersion: 4 }, seededKey(65).secretKey);
+  const consumed = await consumeBundle(four, four.envelopes[0]!.recipient, seededKey(98).secretKey);
+  assert.ok(consumed.mine);
+});
+
+test('a format number changed after the root signed is refused, as any changed field is', async () => {
+  const bundle = await trivialBundle(65);
+  const changed: Bundle = { ...bundle, manifest: { ...bundle.manifest, formatVersion: 4 } };
   await assert.rejects(
-    () => consumeBundle(older, older.envelopes[0]!.recipient, freshKey().secretKey),
-    new RegExp(`format 1, and this version of Workspace opens format ${FORMAT_VERSION}`),
+    () => consumeBundle(changed, changed.envelopes[0]!.recipient, seededKey(98).secretKey),
+    /attestation payload does not match manifest/,
   );
 });
 

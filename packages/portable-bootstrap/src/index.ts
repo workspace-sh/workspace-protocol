@@ -77,8 +77,12 @@ export interface Manifest {
   };
 }
 
-/** The `.workspace/` format version this code writes and opens. */
-export const FORMAT_VERSION = 4;
+/**
+ * The `.workspace/` format version this code writes. There is one format: the
+ * newest. Before alpha no copy is ever refused for the number it carries, so a
+ * folder written with an earlier number opens as any other.
+ */
+export const FORMAT_VERSION = 1;
 
 const DID_KEY_PREFIX = 'did:key:';
 
@@ -338,12 +342,6 @@ export interface ConsumedBundle {
 export interface ConsumeBundleOptions {
   /** Override "now" in whole seconds — for tests. */
   now?: number;
-  /**
-   * A format version to accept besides `FORMAT_VERSION`: 2, only to update a
-   * single-writer workspace in place (Workspace's migration). Nothing else
-   * reads an older format.
-   */
-  alsoFormat?: number;
 }
 
 export interface ConsumeEnvelopeOptions {
@@ -352,20 +350,14 @@ export interface ConsumeEnvelopeOptions {
 }
 
 /**
- * Check that `manifest` is the one its root signed: this format version, a
- * valid attestation, every field equal to the signed payload, and an id that
- * is the root's own key. Throws, saying which, rather than trusting any of it.
+ * Check that `manifest` is the one its root signed: a valid attestation, every
+ * field equal to the signed payload, and an id that is the root's own key.
+ * Throws, saying which, rather than trusting any of it.
  */
 export function verifyManifest(
   manifest: Manifest,
   attestation: SignedAttestation,
-  alsoFormat?: number,
 ): void {
-  if (manifest.formatVersion !== FORMAT_VERSION && manifest.formatVersion !== alsoFormat) {
-    throw new Error(
-      `this workspace is format ${String(manifest.formatVersion)}, and this version of Workspace opens format ${FORMAT_VERSION} — recreate it`,
-    );
-  }
   // Without a valid attestation nothing in the manifest is trustworthy: any
   // field could have been changed after the root signed it.
   if (!verifyWorkspaceAttestation(attestation)) {
@@ -470,7 +462,7 @@ export async function consumeBundle(
   }
 
   // Step 1: the manifest is the one the root signed.
-  verifyManifest(bundle.manifest, bundle.attestation, opts.alsoFormat);
+  verifyManifest(bundle.manifest, bundle.attestation);
 
   // Step 2: find envelope.
   const myEnvelope = (() => {

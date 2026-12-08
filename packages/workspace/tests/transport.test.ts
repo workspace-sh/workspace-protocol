@@ -13,10 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createRuntime } from '@workspace.sh/p2p-runtime/node';
-import { didFromSeed, encryptedLog, keyPairFromSeed, signWorkspaceAttestation, type CreateRuntimeOptions } from '@workspace.sh/p2p-runtime';
-import { createBundle, createEnvelope, readBundleFolder, writeBundleFolder } from '@workspace.sh/portable-bootstrap';
-import { FORMAT_VERSION } from '@workspace.sh/portable-bootstrap';
-import { principalFromSeed } from '@workspace.sh/ucan-boundary';
+import { didFromSeed, type CreateRuntimeOptions } from '@workspace.sh/p2p-runtime';
 import { Workspace } from '../src/index.ts';
 import { RemoteWorkspace } from '../src/ipc/remote-base.ts';
 
@@ -416,89 +413,5 @@ test('a burst of writes costs one flush, not one per write', async () => {
     // debounced pass is three calls — not fifteen.
     assert.equal(flushes, 3, `expected one pass over three logs, saw ${flushes} calls`);
     await ws.close();
-  });
-});
-
-
-// ---------------------------------------------------------------------------
-// Updating a single-writer workspace (format 2) in place
-// ---------------------------------------------------------------------------
-
-/** A format 2 workspace as the single-writer code wrote it: one data log, sealed blocks. */
-async function writeFormat2(base: string, folder: string, docs: string[]): Promise<void> {
-  const runtime = await offlineRuntime(base, 'store-a')({ identitySeed: ROOT_SEED });
-  const root = await principalFromSeed(ROOT_SEED);
-  const k0 = new Uint8Array(32).fill(4);
-  const rawData = await runtime.createLog();
-  const keyDelivery = await runtime.createLog();
-  const blobs = await runtime.createLog();
-  const data = encryptedLog(rawData, k0);
-  for (const d of docs) await data.append(enc.encode(d));
-  const bundle = await createBundle({
-    root,
-    rootSecretKey: keyPairFromSeed(ROOT_SEED).secretKey,
-    recipients: [],
-    logs: { data: rawData.key, keyDelivery: keyDelivery.key, blobs: blobs.key },
-  });
-  // Signed as format 2, as the single-writer code did.
-  bundle.manifest.formatVersion = 2;
-  const { workspaceId, createdAt, topicId, logs } = bundle.manifest;
-  bundle.attestation = signWorkspaceAttestation(
-    { workspaceId, createdAt, formatVersion: 2, topicId, ...(logs ? { logs } : {}) },
-    keyPairFromSeed(ROOT_SEED).secretKey,
-  );
-  const resource = `workspace://v1/${workspaceId}`;
-  const capability = { with: resource, can: 'workspace/read' } as never;
-  for (const did of [didFromSeed(ROOT_SEED), didFromSeed(BOB_SEED)]) {
-    bundle.envelopes.push(await createEnvelope({ did, resource, key: k0 }, root));
-  }
-  await writeBundleFolder(bundle, folder);
-  for (const key of [rawData.key, keyDelivery.key, blobs.key]) {
-    await runtime.flushLogToDir!(key, join(folder, '.workspace', 'store', 'v1', key));
-  }
-  await runtime.close();
-}
-
-test('a format 2 workspace is updated in place on the device with its root key, history kept', async () => {
-  await withBase(async base => {
-    const folder = join(base, 'old.workspace');
-    await writeFormat2(base, folder, ['first', 'second']);
-    const before = (await readBundleFolder(folder)).manifest;
-
-    const admin = await Workspace.open({
-      createRuntime: offlineRuntime(base, 'store-a'),
-      folder,
-      identitySeed: ROOT_SEED,
-      rootSeed: ROOT_SEED,
-    });
-    assert.deepEqual((await admin.entries()).map(e => dec.decode(e)), ['first', 'second']);
-    assert.equal(admin.writable, true);
-    await admin.write(enc.encode('third'));
-    await admin.close();
-
-    const after = (await readBundleFolder(folder)).manifest;
-    assert.equal(after.formatVersion, FORMAT_VERSION);
-    assert.equal(after.workspaceId, before.workspaceId);
-    assert.equal(after.topicId, before.topicId);
-    assert.equal(after.createdAt, before.createdAt);
-    assert.equal(after.logs?.keyDelivery, before.logs?.keyDelivery);
-
-    // The updated folder opens anywhere, Bob included, with everything in it.
-    const copy = join(base, 'copy.workspace');
-    await cp(folder, copy, { recursive: true });
-    const bob = await Workspace.open({ createRuntime: offlineRuntime(base, 'store-b'), folder: copy, identitySeed: BOB_SEED });
-    assert.deepEqual((await bob.entries()).map(e => dec.decode(e)), ['first', 'second', 'third']);
-    await bob.close();
-
-    // Opening it again does not update it again.
-    const reopened = await Workspace.open({
-      createRuntime: offlineRuntime(base, 'store-a'),
-      folder,
-      identitySeed: ROOT_SEED,
-      rootSeed: ROOT_SEED,
-    });
-    assert.deepEqual((await reopened.entries()).map(e => dec.decode(e)), ['first', 'second', 'third']);
-    assert.equal((await readBundleFolder(folder)).manifest.logs?.data, after.logs?.data);
-    await reopened.close();
   });
 });

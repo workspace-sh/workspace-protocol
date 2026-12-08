@@ -216,11 +216,6 @@ export interface WorkspaceOpenOptions {
   relays?: string[];
   /** Opens a WebSocket to a relay, where the platform has no global one (Bare). */
   relaySocket?: RelaySocketFactory;
-  /**
-   * How long a member's copy of a format 2 workspace looks for a device that
-   * has the updated workspace. Default 60 s. Only read when there is one.
-   */
-  updateTimeoutMs?: number;
 }
 
 export interface WorkspaceJoinOptions {
@@ -665,152 +660,6 @@ function transportDir(folder: string, key: string): string {
 }
 
 /**
- * Update a single-writer workspace (format 2) to a multi-writer one, in place,
- * on the device that holds its root key (multi-writer plan, after § 6).
- *
- * Every entry of the old data log goes into a new base, in order, so documents
- * and their history are kept. Every device it was shared with is a member of
- * the base, so it can write once it joins again. The manifest is signed again
- * by the same root, with the same id, topic, creation time, key delivery log,
- * blob log and envelopes: only `logs.data` and the format change. Local-only:
- * everything it needs is on this device.
- */
-async function migrateFromFormat2(opts: WorkspaceOpenOptions, bundle: Bundle): Promise<void> {
-  const manifest = bundle.manifest;
-  if (!manifest.logs) throw new Error('workspace manifest has no log keys — cannot open (created by an older writer?)');
-  if (opts.rootSeed === undefined) throw new Error('only the device holding the root key updates a workspace in place');
-  const selfDid = didFromSeed(opts.identitySeed);
-  const consumed = await consumeBundle(bundle, selfDid, keyPairFromSeed(opts.identitySeed).secretKey, { alsoFormat: 2 });
-  if (!consumed.mine) {
-    throw new Error(`no envelope addressed to ${selfDid} in this workspace — ask an admin to invite you`);
-  }
-  const root = await principalFromSeed(opts.rootSeed);
-  if (root.did() !== consumed.rootDid) {
-    throw new Error(`the root seed given does not belong to workspace ${consumed.workspaceId}`);
-  }
-  const k0 = consumed.mine.key;
-  const runtime = await opts.createRuntime({
-    storage: opts.storage,
-    identitySeed: opts.identitySeed,
-    scope: manifest.workspaceId,
-    swarm: false,
-  });
-  try {
-    await hydrateAll(runtime, opts.folder);
-    const old = encryptedLog(await runtime.openLog(manifest.logs.data), k0);
-    const readable = old.contiguousLength ?? old.length;
-    if (!runtime.createBase) throw new Error('this runtime has no multi-writer bases');
-    let baseKey = '';
-    const base = await runtime.createBase({ encryptionKey: k0, apply: workspaceApply(() => baseKey, consumed.rootDid) });
-    baseKey = base.key;
-    const data = baseDataLog(base);
-    for (let i = 0; i < readable; i++) await data.append(await old.get(i));
-    for (const envelope of bundle.envelopes) {
-      if (envelope.recipient !== selfDid) await admitMember(base, { principal: root, membership: null }, consumed.rootDid, envelope.recipient);
-    }
-    await base.update();
-    // The new log goes into the folder before the manifest names it, so a
-    // copy taken at any moment opens.
-    if (runtime.flushLogToDir) await runtime.flushLogToDir(base.key, transportDir(opts.folder, base.key));
-    const next = await createBundle({
-      root,
-      rootSecretKey: keyPairFromSeed(opts.rootSeed).secretKey,
-      recipients: [],
-      createdAt: manifest.createdAt,
-      logs: {
-        data: base.key,
-        keyDelivery: manifest.logs.keyDelivery,
-        ...(manifest.logs.blobs ? { blobs: manifest.logs.blobs } : {}),
-      },
-    });
-    if (next.manifest.workspaceId !== manifest.workspaceId || next.manifest.topicId !== manifest.topicId) {
-      throw new Error('updating this workspace would change its id or topic — not updated');
-    }
-    next.envelopes.push(...bundle.envelopes);
-    await writeBundleFolder(next, opts.folder);
-  } finally {
-    await runtime.close();
-  }
-}
-
-/**
- * Why `next` cannot be the update of the copy that holds `old`, in a sentence,
- * or null when it can. A welcome is already checked against the root in the
- * link; this is what makes it THIS workspace, moved forward and not back.
- */
-export function refuseUpdate(old: Manifest, next: Manifest): string | null {
-  if (next.workspaceId !== old.workspaceId || next.topicId !== old.topicId) {
-    return 'it is for a different workspace';
-  }
-  if (next.formatVersion <= old.formatVersion) return 'it is not newer than this copy';
-  if (!next.logs || next.logs.keyDelivery !== old.logs?.keyDelivery) return 'it changes more than the data log';
-  return null;
-}
-
-/**
- * Bring a member's copy of a format 2 workspace up to date, in place.
- *
- * The device that created the workspace has already updated it
- * (`migrateFromFormat2`): same id, topic, root and envelopes, and every device
- * it was shared with is a member of the new base. This device asks the
- * workspace's topic for the manifest the root signed again, using the grant
- * already in its folder as its proof, checks it with `refuseUpdate`, and
- * writes it. The folder's documents and this device's identity are kept; the
- * caller opens the folder as any other. Format 2 was single-writer, so this
- * device has no writes of its own to carry. Separate from `join`, which still
- * refuses a folder that holds a workspace.
- */
-async function updateMemberCopy(opts: WorkspaceOpenOptions, bundle: Bundle): Promise<void> {
-  const old = bundle.manifest;
-  const selfDid = didFromSeed(opts.identitySeed);
-  const own = [...bundle.envelopes].reverse().find(e => e.recipient === selfDid);
-  if (!own) throw new Error(`no envelope addressed to ${selfDid} in this workspace — ask an admin to invite you`);
-  const rootDid = old.rootDid;
-  const resource = `workspace://v1/${old.workspaceId}`;
-  // Checks the grant is this device's and the root's, before it is shown to anyone.
-  await consumeEnvelope(own, selfDid, keyPairFromSeed(opts.identitySeed).secretKey, rootDid);
-
-  let welcomed: Welcome | null = null;
-  const runtime = await opts.createRuntime({
-    storage: opts.storage,
-    identitySeed: opts.identitySeed,
-    scope: old.workspaceId,
-    ...(opts.bootstrap ? { bootstrap: opts.bootstrap } : {}),
-    auth: {
-      localProof: own.ucan,
-      ...membershipGate({ rootDid, revoked: new RevokedMembers(), identitySeed: opts.identitySeed, membership: () => own.ucan }),
-      welcome: () => null,
-      onWelcome: (_from, bytes) => {
-        if (welcomed !== null) return;
-        try {
-          const welcome = decodeWelcome(bytes, rootDid);
-          if (refuseUpdate(old, welcome.manifest) === null) welcomed = welcome;
-        } catch {
-          /* not a welcome for this copy: wait for one that is */
-        }
-      },
-    },
-  });
-  try {
-    const deadline = Date.now() + (opts.updateTimeoutMs ?? 60_000);
-    await runtime.joinTopic(topicIdForRoot(rootDid));
-    let lookedAgainAt = Date.now();
-    while (welcomed === null) {
-      if (Date.now() > deadline) throw new Error(NO_MEMBER_ONLINE);
-      if (Date.now() - lookedAgainAt > DISCOVERY_REFRESH_MS) {
-        lookedAgainAt = Date.now();
-        void runtime.refreshDiscovery?.();
-      }
-      await sleep(200);
-    }
-    const { manifest, attestation } = welcomed as Welcome;
-    await writeBundleFolder({ manifest, attestation, envelopes: bundle.envelopes }, opts.folder);
-  } finally {
-    await runtime.close();
-  }
-}
-
-/**
  * Hydrate every log the folder's transport form holds. Best-effort per log, by
  * design: a folder with no store, or a torn tail, hydrates what it can and
  * replication heals the rest.
@@ -834,7 +683,7 @@ async function hydrateAll(runtime: P2PRuntime, folder: string): Promise<void> {
 }
 
 /**
- * Open a workspace's logs from its manifest: the base (format 3's `data`), the
+ * Open a workspace's logs from its manifest: the base (`data`), the
  * key delivery log, and the blob log this device writes to. That is the
  * manifest's when this device can write it (the creator's store), and this
  * device's own otherwise, named by the base so it is the same one each time.
@@ -1515,14 +1364,7 @@ export class Workspace {
   // -------------------------------------------------------------------------
 
   static async open(opts: WorkspaceOpenOptions): Promise<Workspace> {
-    let bundle = await readBundleFolder(opts.folder);
-    // A single-writer workspace (format 2) is updated in place on the device
-    // that holds its root key, then opened as any other.
-    if (bundle.manifest.formatVersion === 2) {
-      if (opts.rootSeed === undefined) await updateMemberCopy(opts, bundle);
-      else await migrateFromFormat2(opts, bundle);
-      bundle = await readBundleFolder(opts.folder);
-    }
+    const bundle = await readBundleFolder(opts.folder);
     const manifest: Manifest = bundle.manifest;
     if (!manifest.logs) {
       throw new Error('workspace manifest has no log keys — cannot open (created by an older writer?)');
