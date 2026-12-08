@@ -46,5 +46,9 @@ export interface LinkShare {
   /** The member whose device made it. */
   readonly madeBy: string;
   readonly updatedAt: number;
+  /** Everything else the link covers beside `path` (a document's pictures). */
+  readonly also?: readonly string[];
+  /** Where any member waits for the guest at the relay: 64 hex characters, as secret as the link. */
+  readonly meet?: string;
 }
 
