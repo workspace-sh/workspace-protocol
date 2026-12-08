@@ -713,6 +713,16 @@ export class WorkspaceChild {
                 console.warn(`[workspace] the share was turned off here, but not recorded: ${error instanceof Error ? error.message : String(error)}`);
               });
           }
+        } else if (params.handle !== undefined) {
+          // Made here before the app last started, so not held now: recorded as turned off all the same, so no
+          // member serves it from now on (only the device that made it, or the root, may).
+          await this.workspaces
+            .get(params.handle)
+            ?.recordUnshare(params.id, [])
+            .catch((error: unknown) => {
+              // eslint-disable-next-line no-console
+              console.warn(`[workspace] the link could not be turned off: ${error instanceof Error ? error.message : String(error)}`);
+            });
         }
         for (const held of this.sharings.values()) held.ids.delete(params.id);
         return {};

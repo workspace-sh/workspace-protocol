@@ -560,7 +560,7 @@ export class RemoteWorkspace {
 
   /** Turn a live share off: its guest is told, and the link stops working. */
   async revokeShare(id: string): Promise<void> {
-    await this.rpc({ method: 'wsShareRevoke', id });
+    await this.rpc({ method: 'wsShareRevoke', id, handle: this.handle });
   }
 
   /**

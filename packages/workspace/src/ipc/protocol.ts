@@ -393,7 +393,7 @@ export type Params =
       relay?: string;
     }
   /** Turn a live share off: its guest is told, and its link stops working. */
-  | { method: 'wsShareRevoke'; id: string }
+  | { method: 'wsShareRevoke'; id: string; handle?: string }
   /** The app's answer to a `shareSave` event: saved, or why not. */
   | { method: 'wsShareSaved'; saveId: number; error?: string }
   /**
