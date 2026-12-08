@@ -345,8 +345,8 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
   guest, recorded in the log.
 - One content key (`K0`) for the whole workspace.
 - Taking access back revokes the person's delegations (`/ucan/revoke`):
-  their devices are refused from their next connection, and their writes
-  from then on.
+  their open connections end as each member reads the revocation, their
+  devices are refused from then on, and so are their writes.
 
 ## Order of work
 

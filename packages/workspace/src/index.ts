@@ -552,7 +552,7 @@ function membershipGate(args: {
   identitySeed: Uint8Array;
   /** This device's membership as it holds it now: a chain in a container, empty until it has one. */
   membership: () => Uint8Array;
-}): Pick<ConnectionAuth, 'verify' | 'present'> {
+}): Pick<ConnectionAuth, 'verify' | 'present' | 'watchAdmitted'> {
   const self = didFromSeed(args.identitySeed);
   const principal = principalFromSeed(args.identitySeed);
   // Invocations already accepted, kept until they expire: a copied one is refused.
@@ -585,10 +585,26 @@ function membershipGate(args: {
       // and the reason is the one thing worth knowing.
       // eslint-disable-next-line no-console
       if (!verdict.ok) console.warn(`[workspace] refused a connection: ${verdict.reason}`);
+      if (verdict.ok) admitted.set(b4a.toString(b4a.from(remotePublicKey), 'hex'), verdict.proofs ?? []);
       return verdict.ok;
     });
   };
-  return { verify, present };
+  // What each admitted peer's membership rests on, by its connection key: the
+  // gate decides once, when a connection opens, so a revocation learnt later
+  // is checked against these and ends the connections it covers. Kept per
+  // key, replaced when the peer connects again.
+  const admitted = new Map<string, string[]>();
+  const watchAdmitted = (drop: (remotePublicKey: Uint8Array) => void) =>
+    args.revoked.onChange(() => {
+      for (const [key, proofs] of admitted) {
+        if (!proofs.some((cid) => args.revoked.isRevoked(cid))) continue;
+        admitted.delete(key);
+        // eslint-disable-next-line no-console
+        console.warn(`[workspace] dropped a connection whose membership was revoked`);
+        drop(b4a.from(key, 'hex'));
+      }
+    });
+  return { verify, present, watchAdmitted };
 }
 
 const CAP: (resource: string) => CapabilityDescriptor = (resource) => ({
@@ -2215,9 +2231,9 @@ export class Workspace {
    *
    * Forward-only, and the limits matter more than the call does:
    *
-   *   - it refuses the device the NEXT time it connects. A peer already
-   *     connected stays connected until that connection drops, because
-   *     nothing can drop one yet (#545);
+   *   - it ends the device's open connections as each member reads the
+   *     revocation (the gate's `watchAdmitted`), and refuses it from then
+   *     on. A member that has not read it yet still serves it until it has;
    *   - it does not recall what has already replicated to that device. What
    *     reached it is on it, and no protocol takes that back;
    *   - it does not re-key the workspace, so writes made before the next

@@ -722,6 +722,8 @@ export type InvocationCheck =
       invocation: Invoked;
       /** Every DID the authority passed through: the root, each holder, then the invoker. */
       holders: Did[];
+      /** The CID of every delegation in the chain, root first: what a later revocation would name. */
+      proofs: string[];
     }
   | { ok: false; error: string };
 
@@ -755,7 +757,7 @@ export async function checkInvocation(container: Uint8Array | string, opts: Chec
     if (result.cmd !== opts.cmd) return { ok: false, error: `the invocation is ${result.cmd}, not ${opts.cmd}` };
     // The library checks a powerline proof's subject against the invocation's; the root of a chain must be the subject itself.
     const holders = proofs.length === 0 ? [result.issuer] : [proofs[0]!.issuer, ...proofs.map((p) => p.audience)];
-    return { ok: true, invocation: result, holders };
+    return { ok: true, invocation: result, holders, proofs: proofs.map((p) => p.cid) };
   } catch (error) {
     return { ok: false, error: (error as Error).message };
   }

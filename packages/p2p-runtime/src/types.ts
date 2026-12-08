@@ -290,6 +290,15 @@ export interface ConnectionAuth {
    */
   welcome?(): Uint8Array | null;
   /**
+   * Hands the auth a way to end this workspace's connections to one peer, for
+   * when what it admitted that peer on stops holding: a revocation learnt
+   * after the connection was made. The gate decides only when a connection
+   * opens, so without this a revoked peer stays connected, and keeps
+   * receiving writes, until it next reconnects. Called once when the runtime
+   * starts; returns what stops it. Absent never drops anyone.
+   */
+  watchAdmitted?(drop: (remotePublicKey: Uint8Array) => void): () => void;
+  /**
    * Receives what a connection sent as its welcome, only once that
    * connection's proof has verified. Absent ignores welcomes.
    */
