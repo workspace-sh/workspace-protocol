@@ -73,11 +73,14 @@ test('a member revoked while connected is dropped, is told why, and the admin’
   assert.ok(admin.status().peers >= 1);
 
   // Revoked while connected: the connection ends, without waiting for a reconnect.
+  const revokedAt = Date.now();
   await admin.revokeMember(didFromSeed(BOB_SEED));
   await until('the admin to drop the revoked member', () => admin.status().peers === 0, 10_000);
   // Cut off before the revocation's block reaches it, it is told why, with the
-  // signed revocation itself, and says so.
-  await until('the member to learn it was revoked', () => member.status().accessRevokedAt !== undefined, 30_000);
+  // signed revocation itself, as the connection ends, and says so. Not on its
+  // next connection: that takes seconds, this takes a round trip.
+  await until('the member to learn it was revoked', () => member.status().accessRevokedAt !== undefined, 2_000);
+  t.diagnostic(`the member learnt it was revoked ${Date.now() - revokedAt} ms after the revocation`);
   assert.deepEqual(member.revokedMembers().map((r) => r.subject), [didFromSeed(BOB_SEED)]);
 
   // And what the admin writes next stays with the admin.

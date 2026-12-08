@@ -577,6 +577,9 @@ class NodeLog implements Log {
 
 const hex = (b: Uint8Array): string => b4a.toString(b, 'hex');
 
+/** How long a dropped connection has to close by itself before it is destroyed. */
+const DROP_GRACE_MS = 2_000;
+
 class NodeBase implements MultiLog {
   private sharedFrom: number | null = null;
   private readonly sentBlocks = new Set<number>();
@@ -1240,9 +1243,12 @@ export class NodeRuntime implements P2PRuntime {
     for (const conn of [...this.peers]) {
       const remote = (conn as { remotePublicKey?: Uint8Array }).remotePublicKey;
       if (remote === undefined || hex(remote) !== key) continue;
-      // Told why first, as far as a connection about to end can be. If it
-      // does not arrive, the device's next connection is refused at the gate,
-      // which tells it on a channel that stays open long enough.
+      // Told why first, then ended gracefully: `end` lets what is already
+      // queued, the reason included, reach the device, and refuses anything
+      // written after it, so nothing the workspace writes from here on goes
+      // out. Destroyed outright if it has not closed in a moment. Should the
+      // reason still not arrive, the device's next connection is refused at
+      // the gate, which tells it on a channel that stays open.
       const tell = this.tellRefused.get(conn);
       for (const bytes of why) {
         try {
@@ -1251,11 +1257,20 @@ export class NodeRuntime implements P2PRuntime {
           /* already gone */
         }
       }
+      if (this.peers.delete(conn)) this.notifyPeers();
       try {
-        conn.destroy();
+        conn.end();
       } catch {
         /* already gone */
       }
+      const timer = setTimeout(() => {
+        try {
+          conn.destroy();
+        } catch {
+          /* already gone */
+        }
+      }, DROP_GRACE_MS);
+      if (typeof timer.unref === 'function') timer.unref();
     }
   }
 
