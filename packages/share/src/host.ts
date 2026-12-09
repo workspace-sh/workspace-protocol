@@ -21,6 +21,7 @@ import { containerDecode, principalFromSeed, readDelegation, revoke, type Did, t
 import {
   ShareScope,
   encodeShareLink,
+  guestSeedFor,
   issueGuestGrant,
   serveShare,
   type Access,
@@ -89,6 +90,8 @@ export interface Share {
   readonly fragment: string;
   /** The guest's DID: whom the link was made for. */
   readonly guest: Did;
+  /** The guest's grant (a UCAN container), for the workspace's record: with the guest's key, the link. */
+  readonly grant: Uint8Array;
   /** Turn the share off: its guest is told and the link stops working. */
   revoke(): void;
   /**
@@ -109,6 +112,12 @@ export interface Sharing {
    * from this device's folder. Returns a stop.
    */
   serve(recorded: RecordedShare): () => void;
+  /**
+   * The link to a share this device made, made again from its record and this
+   * device's seed: the same link as before. Null when this device didn't make
+   * it, or made it before guest keys were derived.
+   */
+  linkAgain(recorded: RecordedShare & { grant: Uint8Array }): string | null;
   /** A file in the folder changed; every share covering it tells its guest. */
   changed(path: string): void;
   /**
@@ -158,7 +167,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     if (closed) throw new Error('sharing has stopped');
     const scope = new ShareScope(spec.paths);
     const id = b4a.toString(random(16), 'hex');
-    const guestSeed = random(32);
+    // Derived, so this device can send the same link again (docs/network/live-share.md).
+    const guestSeed = guestSeedFor(opts.seed, id);
     const guestKey = keyPairFromSeed(guestSeed).publicKey;
     const guest = didFromPublicKey(guestKey) as Did;
     // Where any member waits for this guest at the relay (workspace#1088).
@@ -267,6 +277,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       link,
       fragment: encodeShareLink(link),
       guest,
+      grant,
       async revocations() {
         const mine = (await Promise.all(containerDecode(grant).map(readDelegation))).filter(
           (d) => d.audience === guest && d.issuer === did,
@@ -360,10 +371,27 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     return () => entry.stop();
   }
 
+  function linkAgain(recorded: RecordedShare & { grant: Uint8Array }): string | null {
+    const guestSeed = guestSeedFor(opts.seed, recorded.id);
+    if (didFromPublicKey(keyPairFromSeed(guestSeed).publicKey) !== recorded.guest) return null;
+    return encodeShareLink({
+      relay: opts.relay,
+      sharer: keyPair.publicKey,
+      guestSeed,
+      grant: recorded.grant,
+      id: recorded.id,
+      paths: [...new ShareScope(recorded.paths).paths],
+      access: recorded.access,
+      expiresAt: recorded.expiresAt,
+      meet: b4a.from(recorded.meet, 'hex') as Uint8Array,
+    });
+  }
+
   return {
     did,
     share,
     serve,
+    linkAgain,
     changed,
     moved,
     async close() {

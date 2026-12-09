@@ -50,5 +50,7 @@ export interface LinkShare {
   readonly also?: readonly string[];
   /** Where any member waits for the guest at the relay: 64 hex characters, as secret as the link. */
   readonly meet?: string;
+  /** The guest's grant (a UCAN container, base64): with the guest's key, the link. Not secret alone. */
+  readonly grant?: string;
 }
 

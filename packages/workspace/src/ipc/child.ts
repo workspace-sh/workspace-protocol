@@ -20,6 +20,8 @@ import type { SerialisedEnvelope } from '@workspace.sh/portable-bootstrap';
 import type { AskStage, JoinStage } from '../types.ts';
 import type { Did } from '@workspace.sh/p2p-runtime';
 import { stat } from 'fs/promises';
+import b4a from 'b4a';
+import { guestDidFor } from '../share/guest-key.ts';
 import type {
   AskCodeEvent,
   AskProgressEvent,
@@ -63,6 +65,8 @@ import type {
   WsStatusResult,
   WsWriteResult,
   WsShareResult,
+  WsLinkSharesResult,
+  WsShareLinkResult,
   ShareSaveEvent,
 } from './protocol.ts';
 
@@ -94,6 +98,8 @@ export interface ChildSharing {
     meet?: string;
     /** Whom the link was made for. */
     guest: Did;
+    /** The guest's grant, for the record: with the guest's key, the link. */
+    grant?: Uint8Array;
     revoke(): void;
     /** The `/ucan/revoke` of each delegation made to the guest (UCAN containers). */
     revocations(): Promise<Uint8Array[]>;
@@ -103,6 +109,8 @@ export interface ChildSharing {
    * can check its guest's grant against the workspace's root. Returns a stop.
    */
   serve?(recorded: { id: string; guest: Did; paths: string[]; access: 'view' | 'edit'; expiresAt: number | null; meet: string }): () => void;
+  /** The link to a share this device made, made again: null if it didn't make it. */
+  linkAgain?(recorded: { id: string; guest: Did; paths: string[]; access: 'view' | 'edit'; expiresAt: number | null; meet: string; grant: Uint8Array }): string | null;
   /** A file changed on this device, `path` relative to the folder: its guests are told. */
   changed(path: string): void;
   /** What was at `from` is at `to` now, relative to the folder: its shares follow it. */
@@ -206,6 +214,9 @@ export class WorkspaceChild {
   }
 
   /** The links on record each open workspace serves here: its handle's stops, by share id. */
+  /** What each handle was opened with, for the links this device made: its folder and identity seed. */
+  private openedWith = new Map<string, { folder: string; seedHex: string }>();
+
   private memberServing = new Map<string, { timer: ReturnType<typeof setInterval>; served: Map<string, () => void> }>();
 
   /**
@@ -404,6 +415,7 @@ export class WorkspaceChild {
         else this.opened.set(key, { ws, handles: new Set([info.handle]) });
         this.openedKeyOf.set(info.handle, key);
         // Its members' links are served from here too, while it's open.
+        this.openedWith.set(info.handle, { folder: params.folder.replace(/\/+$/, ''), seedHex: params.identitySeedHex });
         this.serveMembersLinks(ws, info.handle, params.folder, params.identitySeedHex);
         return info;
       }
@@ -593,7 +605,34 @@ export class WorkspaceChild {
       }
       case 'wsLinkShares': {
         const ws = this.require(params.handle);
-        return await ws.linkShares();
+        const seedHex = this.openedWith.get(params.handle)?.seedHex;
+        const seed = seedHex === undefined ? null : hexToBytes(seedHex);
+        // Each with whether this device can send it again; the grant stays here.
+        return (await ws.linkShares()).map(({ grant, ...link }) => ({
+          ...link,
+          sendable: seed !== null && grant !== undefined && link.meet !== undefined && guestDidFor(seed, link.id) === link.guest,
+        })) satisfies WsLinkSharesResult;
+      }
+      case 'wsShareLink': {
+        const ws = this.require(params.handle);
+        const opened = this.openedWith.get(params.handle);
+        const startSharing = this.startSharing;
+        const relay = this.relays[0];
+        if (!opened || !startSharing || !relay) return { fragment: null } satisfies WsShareLinkResult;
+        const link = (await ws.linkShares()).find((l) => l.id === params.id);
+        if (!link || link.meet === undefined || link.grant === undefined) return { fragment: null } satisfies WsShareLinkResult;
+        const sharing = await this.heldSharing(ws, params.handle, opened.folder, opened.seedHex, relay, startSharing).sharing;
+        const fragment =
+          sharing.linkAgain?.({
+            id: link.id,
+            guest: link.guest as Did,
+            paths: [link.path, ...(link.also ?? [])],
+            access: link.access,
+            expiresAt: link.expiresAt,
+            meet: link.meet,
+            grant: new Uint8Array(b4a.from(link.grant, 'base64')),
+          }) ?? null;
+        return { fragment } satisfies WsShareLinkResult;
       }
       case 'wsPeople': {
         const ws = this.require(params.handle);
@@ -686,6 +725,7 @@ export class WorkspaceChild {
             id: share.id,
             scope: { kind: await shareKind(params.path), path: paths[0]!, ...(paths.length > 1 ? { also: paths.slice(1) } : {}) },
             ...(share.meet ? { meet: share.meet } : {}),
+            ...(share.grant ? { grant: b4a.toString(share.grant, 'base64') } : {}),
             access: params.access,
             expiresAt: params.expiresAt,
             guest: share.guest,

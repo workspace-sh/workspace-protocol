@@ -2612,7 +2612,7 @@ export class Workspace {
     const on = new Map<string, LinkShare>();
     for (const r of records) {
       if (r.t === 'share') {
-        on.set(r.id, { id: r.id, path: r.scope.path, kind: r.scope.kind, access: r.access, expiresAt: r.expiresAt, guest: r.guest, madeBy: r.madeBy, updatedAt: r.updatedAt, ...(r.scope.also ? { also: r.scope.also } : {}), ...(r.meet ? { meet: r.meet } : {}) });
+        on.set(r.id, { id: r.id, path: r.scope.path, kind: r.scope.kind, access: r.access, expiresAt: r.expiresAt, guest: r.guest, madeBy: r.madeBy, updatedAt: r.updatedAt, ...(r.scope.also ? { also: r.scope.also } : {}), ...(r.meet ? { meet: r.meet } : {}), ...(r.grant ? { grant: r.grant } : {}) });
       } else if (r.t === 'unshare') {
         on.delete(r.id);
       }

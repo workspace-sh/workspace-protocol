@@ -23,7 +23,7 @@
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
 import type { Transport } from '@workspace.sh/p2p-runtime/ipc/contract';
-import type { AskStage, JoinStage, LinkShare, RequestEnded } from '../types.ts';
+import type { AskStage, JoinStage, RequestEnded } from '../types.ts';
 import type {
   AskCodeEvent,
   AskProgressEvent,
@@ -34,6 +34,8 @@ import type {
   WorkingTreeEvent,
   ShareSaveEvent,
   WsShareResult,
+  WsLinkSharesResult,
+  WsShareLinkResult,
   Hex,
   Method,
   Params,
@@ -336,9 +338,14 @@ export class RemoteWorkspace {
     await this.rpc({ method: 'wsClearPerson', handle: this.handle });
   }
 
-  /** The links this workspace's members have on now. */
-  async linkShares(): Promise<LinkShare[]> {
-    return (await this.rpc({ method: 'wsLinkShares', handle: this.handle })) as LinkShare[];
+  /** The links this workspace's members have on now, each with whether this device can send it again. */
+  async linkShares(): Promise<WsLinkSharesResult> {
+    return (await this.rpc({ method: 'wsLinkShares', handle: this.handle })) as WsLinkSharesResult;
+  }
+
+  /** A link this device made, made again from its record: what follows `#share=`, or null. */
+  async shareLinkAgain(id: string): Promise<string | null> {
+    return ((await this.rpc({ method: 'wsShareLink', handle: this.handle, id })) as WsShareLinkResult).fragment;
   }
 
   async people(): Promise<WsPeopleResult> {

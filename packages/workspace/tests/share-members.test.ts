@@ -109,6 +109,17 @@ test('a link made on one device is served by another member once that device is 
     const r = await B.call({ method: 'wsLinkShares', handle: bOpen.result.handle });
     return Array.isArray(r.result) && r.result.some((l: { id: string; meet?: string }) => l.id === shared.result.id && typeof l.meet === 'string');
   });
+  // The device that made the link can send it again, the same link, from the record; another member can't.
+  const sendable = async (dev: typeof A, handle: string) =>
+    ((await dev.call({ method: 'wsLinkShares', handle })).result as Array<{ id: string; sendable: boolean }>).find((l) => l.id === shared.result.id)?.sendable;
+  assert.equal(await sendable(A, aOpen.result.handle), true, 'A made it');
+  assert.equal(await sendable(B, bOpen.result.handle), false, 'B did not');
+  const again = await A.call({ method: 'wsShareLink', handle: aOpen.result.handle, id: shared.result.id });
+  assert.equal(again.ok, true, again.error?.message);
+  assert.equal(again.result.fragment, shared.result.fragment, 'the same link as before');
+  const notB = await B.call({ method: 'wsShareLink', handle: bOpen.result.handle, id: shared.result.id });
+  assert.equal(notB.result.fragment, null, 'B cannot make the guest key');
+
   // Long enough for B's next look at the record (every 15 s) to start serving it.
   await new Promise((r) => setTimeout(r, 17_000));
 
