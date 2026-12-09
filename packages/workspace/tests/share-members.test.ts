@@ -13,12 +13,11 @@ import { createRequire } from 'node:module';
 
 import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 import type { CreateRuntimeOptions } from '@workspace.sh/p2p-runtime';
-import { startSharing as start } from '@workspace.sh/share';
+import { sharingHost } from '../src/ipc/share-host.ts';
 import { startRelayServer } from '../../relay/src/node.ts';
 import { WorkspaceChild, type StartSharing } from '../src/ipc/child.ts';
 import { Workspace } from '../src/index.ts';
 import { connect } from '../src/share/guest.ts';
-import { folderFs } from '../src/share/folder.ts';
 
 const require = createRequire(import.meta.url);
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
@@ -36,8 +35,8 @@ const until = async (what: string, check: () => boolean | Promise<boolean>, ms =
 
 /** A device's app process: a WorkspaceChild that can share, and saves guests' writes to the folder. */
 function device(bootstrap: unknown, relay: string) {
-  const startSharing: StartSharing = async ({ seed, rootDid, membership, isRevoked, relay, folder, save, online }) =>
-    start({ seed, rootDid, membership, ...(isRevoked ? { isRevoked } : {}), ...(online ? { online } : {}), relay, fs: folderFs(folder), save, waitMs: 4_000 });
+  // The apps' own sharing host, so what the test proves is what the apps run.
+  const startSharing: StartSharing = sharingHost({ watch: false });
   const replies = new Map<number, { ok: boolean; result?: any; error?: { message: string } }>();
   let id = 0;
   const child: WorkspaceChild = new WorkspaceChild((line) => {
@@ -109,6 +108,27 @@ test('a link made on one device is served by another member once that device is 
     const r = await B.call({ method: 'wsLinkShares', handle: bOpen.result.handle });
     return Array.isArray(r.result) && r.result.some((l: { id: string; meet?: string }) => l.id === shared.result.id && typeof l.meet === 'string');
   });
+  // The device that made the link can send it again, the same link, from the record; another member can't.
+  const sendable = async (dev: typeof A, handle: string) =>
+    ((await dev.call({ method: 'wsLinkShares', handle })).result as Array<{ id: string; sendable: boolean }>).find((l) => l.id === shared.result.id)?.sendable;
+  assert.equal(await sendable(A, aOpen.result.handle), true, 'A made it');
+  const madeHere = async (dev: typeof A, handle: string) =>
+    ((await dev.call({ method: 'wsLinkShares', handle })).result as Array<{ id: string; madeHere: boolean }>).find((l) => l.id === shared.result.id)?.madeHere;
+  assert.equal(await madeHere(A, aOpen.result.handle), true);
+  assert.equal(await madeHere(B, bOpen.result.handle), false);
+  assert.equal(await sendable(B, bOpen.result.handle), false, 'B did not');
+  const again = await A.call({ method: 'wsShareLink', handle: aOpen.result.handle, id: shared.result.id });
+  assert.equal(again.ok, true, again.error?.message);
+  assert.equal(again.result.fragment, shared.result.fragment, 'the same link as before');
+  // The same through a second open of A's workspace, as a second screen opens it.
+  const aAgain = await A.call({ method: 'wsOpen', folder: aFolder, storage: join(base, 'a-store'), identitySeedHex: hex(A_SEED), rootSeedHex: hex(ROOT_SEED), bootstrap });
+  assert.equal(aAgain.ok, true, aAgain.error?.message);
+  assert.notEqual(aAgain.result.handle, aOpen.result.handle);
+  assert.equal(await sendable(A, aAgain.result.handle), true, 'A made it, through its second handle');
+  assert.equal((await A.call({ method: 'wsShareLink', handle: aAgain.result.handle, id: shared.result.id })).result.fragment, shared.result.fragment);
+  const notB = await B.call({ method: 'wsShareLink', handle: bOpen.result.handle, id: shared.result.id });
+  assert.equal(notB.result.fragment, null, 'B cannot make the guest key');
+
   // Long enough for B's next look at the record (every 15 s) to start serving it.
   await new Promise((r) => setTimeout(r, 17_000));
 

@@ -10,6 +10,7 @@
 //   - paths.ts  what a share covers
 // The grant and each request under it are UCAN 1.0 (./grant.ts).
 
+export { guestSeedFor, guestDidFor } from './guest-key.ts';
 export { encodeShareLink, decodeShareLink, shareUrl, ShareLinkError, type ShareLink } from './link.ts';
 export { connect, ShareUnavailable, type SharedFiles, type SharedFs, type ConnectOptions } from './guest.ts';
 export { serveShare, type ShareFs, type ServeShareOptions, type ServedShare } from './serve.ts';

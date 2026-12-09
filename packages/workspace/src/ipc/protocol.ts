@@ -187,6 +187,7 @@ export type Method =
   | 'wsClearPerson'
   | 'wsPeople'
   | 'wsLinkShares'
+  | 'wsShareLink'
   | 'wsGrantDevice'
   | 'wsFlush'
   | 'wsSync'
@@ -356,6 +357,7 @@ export type Params =
   /** Whose device each writer is, and what each person goes by. */
   | { method: 'wsPeople'; handle: string }
   | { method: 'wsLinkShares'; handle: string }
+  | { method: 'wsShareLink'; handle: string; id: string }
   /** Make a grant for another device of the person at this one. */
   | { method: 'wsGrantDevice'; handle: string; did: string }
   | { method: 'wsFlush'; handle: string }
@@ -424,6 +426,15 @@ export interface WsShareResult {
   id: string;
   /** What follows `#share=` in the web client's address. */
   fragment: string;
+}
+/**
+ * The links on now, each with whether this device made it, and whether it can
+ * send it again: one made here before guest keys were derived can't be.
+ */
+export type WsLinkSharesResult = Array<Omit<import('../types.ts').LinkShare, 'grant'> & { madeHere: boolean; sendable: boolean }>;
+/** A link this device made, made again: what follows `#share=`, or null if it can't be. */
+export interface WsShareLinkResult {
+  fragment: string | null;
 }
 export interface WsJoinCancelResult {
   /** False when no join by that id was running: it had already finished. */

@@ -97,7 +97,7 @@ export type SystemRecord =
    * A live share (workspace#1088): what a member shared, with whom, and how,
    * the latest one for an `id` counts. `madeBy` is the invocation's issuer.
    */
-  | { t: 'share'; id: string; scope: { kind: 'file' | 'folder'; path: string; also?: string[] }; access: 'view' | 'edit'; expiresAt: number | null; guest: Did; updatedAt: number; madeBy: Did; cid: string; meet?: string }
+  | { t: 'share'; id: string; scope: { kind: 'file' | 'folder'; path: string; also?: string[] }; access: 'view' | 'edit'; expiresAt: number | null; guest: Did; updatedAt: number; madeBy: Did; cid: string; meet?: string; grant?: string }
   | {
       t: 'unshare';
       id: string;
@@ -496,7 +496,7 @@ async function delegatedBy(membership: string, by: Did, did: Did, rootDid: Did):
 /** A share's fields from its invocation's arguments, or null if they are not a share. */
 function parseShare(args: Record<string, unknown> | undefined): Omit<Extract<SystemRecord, { t: 'share' }>, 't' | 'madeBy' | 'cid'> | null {
   if (!args) return null;
-  const { share, scope, access, expiresAt, guest, updatedAt, meet } = args as Record<string, unknown>;
+  const { share, scope, access, expiresAt, guest, updatedAt, meet, grant } = args as Record<string, unknown>;
   if (typeof share !== 'string' || !isDid(guest) || typeof updatedAt !== 'number') return null;
   if (access !== 'view' && access !== 'edit') return null;
   if (expiresAt !== null && typeof expiresAt !== 'number') return null;
@@ -505,6 +505,8 @@ function parseShare(args: Record<string, unknown> | undefined): Omit<Extract<Sys
   const also = Array.isArray(sc.also) && sc.also.every((p) => typeof p === 'string') ? (sc.also as string[]) : undefined;
   // Where any member waits for the guest at the relay (workspace#1088).
   const meetKey = typeof meet === 'string' && /^[0-9a-f]{64}$/.test(meet) ? meet : undefined;
+  // The guest's grant, so the device that made the link can send it again: useless without the guest's key.
+  const grantText = typeof grant === 'string' && grant.length <= 16_384 && /^[A-Za-z0-9+/]*={0,2}$/.test(grant) ? grant : undefined;
   return {
     id: share,
     scope: { kind: sc.kind, path: sc.path, ...(also ? { also } : {}) },
@@ -513,6 +515,7 @@ function parseShare(args: Record<string, unknown> | undefined): Omit<Extract<Sys
     guest,
     updatedAt,
     ...(meetKey ? { meet: meetKey } : {}),
+    ...(grantText ? { grant: grantText } : {}),
   };
 }
 
