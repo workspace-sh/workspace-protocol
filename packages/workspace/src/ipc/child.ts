@@ -607,9 +607,10 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         const seedHex = this.openedWith.get(params.handle)?.seedHex;
         const seed = seedHex === undefined ? null : hexToBytes(seedHex);
-        // Each with whether this device can send it again; the grant stays here.
+        // Each with whether this device made it, and can send it again; the grant stays here.
         return (await ws.linkShares()).map(({ grant, ...link }) => ({
           ...link,
+          madeHere: link.madeBy === ws.did,
           sendable: seed !== null && grant !== undefined && link.meet !== undefined && guestDidFor(seed, link.id) === link.guest,
         })) satisfies WsLinkSharesResult;
       }

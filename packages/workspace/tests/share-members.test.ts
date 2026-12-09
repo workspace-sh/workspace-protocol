@@ -112,6 +112,10 @@ test('a link made on one device is served by another member once that device is 
   const sendable = async (dev: typeof A, handle: string) =>
     ((await dev.call({ method: 'wsLinkShares', handle })).result as Array<{ id: string; sendable: boolean }>).find((l) => l.id === shared.result.id)?.sendable;
   assert.equal(await sendable(A, aOpen.result.handle), true, 'A made it');
+  const madeHere = async (dev: typeof A, handle: string) =>
+    ((await dev.call({ method: 'wsLinkShares', handle })).result as Array<{ id: string; madeHere: boolean }>).find((l) => l.id === shared.result.id)?.madeHere;
+  assert.equal(await madeHere(A, aOpen.result.handle), true);
+  assert.equal(await madeHere(B, bOpen.result.handle), false);
   assert.equal(await sendable(B, bOpen.result.handle), false, 'B did not');
   const again = await A.call({ method: 'wsShareLink', handle: aOpen.result.handle, id: shared.result.id });
   assert.equal(again.ok, true, again.error?.message);

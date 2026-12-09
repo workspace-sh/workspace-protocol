@@ -427,8 +427,11 @@ export interface WsShareResult {
   /** What follows `#share=` in the web client's address. */
   fragment: string;
 }
-/** The links on now, each with whether this device made it and so can send it again. */
-export type WsLinkSharesResult = Array<Omit<import('../types.ts').LinkShare, 'grant'> & { sendable: boolean }>;
+/**
+ * The links on now, each with whether this device made it, and whether it can
+ * send it again: one made here before guest keys were derived can't be.
+ */
+export type WsLinkSharesResult = Array<Omit<import('../types.ts').LinkShare, 'grant'> & { madeHere: boolean; sendable: boolean }>;
 /** A link this device made, made again: what follows `#share=`, or null if it can't be. */
 export interface WsShareLinkResult {
   fragment: string | null;
