@@ -1,0 +1,18 @@
+[package]
+name = "workspace-ops"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "What can be done in a workspace, defined once: the operations every app, the command line, MCP and App Intents offer, and what each one does"
+publish = false
+
+[dependencies]
+# preserve_order: an operation's input is described in the order it's written here.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
