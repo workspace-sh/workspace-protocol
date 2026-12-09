@@ -13,12 +13,11 @@ import { createRequire } from 'node:module';
 
 import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 import type { CreateRuntimeOptions } from '@workspace.sh/p2p-runtime';
-import { startSharing as start } from '@workspace.sh/share';
+import { sharingHost } from '../src/ipc/share-host.ts';
 import { startRelayServer } from '../../relay/src/node.ts';
 import { WorkspaceChild, type StartSharing } from '../src/ipc/child.ts';
 import { Workspace } from '../src/index.ts';
 import { connect } from '../src/share/guest.ts';
-import { folderFs } from '../src/share/folder.ts';
 
 const require = createRequire(import.meta.url);
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
@@ -36,8 +35,8 @@ const until = async (what: string, check: () => boolean | Promise<boolean>, ms =
 
 /** A device's app process: a WorkspaceChild that can share, and saves guests' writes to the folder. */
 function device(bootstrap: unknown, relay: string) {
-  const startSharing: StartSharing = async ({ seed, rootDid, membership, isRevoked, relay, folder, save, online }) =>
-    start({ seed, rootDid, membership, ...(isRevoked ? { isRevoked } : {}), ...(online ? { online } : {}), relay, fs: folderFs(folder), save, waitMs: 4_000 });
+  // The apps' own sharing host, so what the test proves is what the apps run.
+  const startSharing: StartSharing = sharingHost({ watch: false });
   const replies = new Map<number, { ok: boolean; result?: any; error?: { message: string } }>();
   let id = 0;
   const child: WorkspaceChild = new WorkspaceChild((line) => {
