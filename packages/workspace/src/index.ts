@@ -811,6 +811,8 @@ export class Workspace {
   private readonly root: Principal | null;
   /** The root keypair, for signing the grant index. Present with `root`. */
   private readonly rootKeyPair: RecordKeyPair | null;
+  /** Stops reading which devices answer for the workspace (followAnswering). */
+  private stopAnswering: (() => void) | null = null;
   private grantRefresh: ReturnType<typeof setInterval> | null = null;
   /** The sequence number of the last grant index published. */
   private grantSeq = 0;
@@ -963,6 +965,13 @@ export class Workspace {
     });
     this.askToWriteInBackground();
     this.noteReadmissions();
+    // The devices that answer for the workspace, its creator's among them, from the root-signed
+    // index on the DHT. No record in the base names them, so without this a member that opened the
+    // workspace after joining never looks for them through a relay, and never meets them where a
+    // direct connection can't be made. The device holding the root publishes the index itself.
+    if (this.rootKeyPair === null && this.runtime.replicates !== false) {
+      this.stopAnswering = followAnswering(this.runtime, this.rootDid, () => this.noteReadmissions());
+    }
 
     // Each workspace has its own runtime today, so the runtime's peers are
     // this workspace's peers.
@@ -2874,6 +2883,8 @@ export class Workspace {
 
   async close(): Promise<void> {
     this.closing.abort();
+    this.stopAnswering?.();
+    this.stopAnswering = null;
     this.offDelivery?.();
     if (this.requestHolder?.on) {
       this.requestHolder.on = false;
@@ -3007,12 +3018,14 @@ const answeringOf = new WeakMap<P2PRuntime, Uint8Array[]>();
 const ANSWERING_REFRESH_MS = 15_000;
 
 /**
- * While a device joins, read which devices answer for the workspace from the
- * root-signed index on the DHT, and give them to the runtime to meet through
- * a relay: a joining device knows no member yet, and on a network that
- * defeats hole-punching it reaches none directly. Returns a stop.
+ * Read which devices answer for the workspace from the root-signed index on
+ * the DHT, to meet them through a relay. While a device joins it knows no
+ * member yet, so they are given to the runtime as they are; once it has the
+ * workspace open, `onRead` merges them into its members, since no record in
+ * the base names the creator's devices. On a network that defeats
+ * hole-punching, a device reaches none directly. Returns a stop.
  */
-function followAnswering(runtime: P2PRuntime, rootDid: Did): () => void {
+function followAnswering(runtime: P2PRuntime, rootDid: Did, onRead?: () => void): () => void {
   if (!runtime.getSignedRecord || !runtime.setRelayPeers) return () => {};
   let stopped = false;
   const read = async () => {
@@ -3021,7 +3034,9 @@ function followAnswering(runtime: P2PRuntime, rootDid: Did): () => void {
       if (stopped || index === null) return;
       const answering = readGrantIndex(index.value).answering;
       answeringOf.set(runtime, answering);
-      runtime.setRelayPeers!(answering);
+      // An open workspace merges them into its members (noteRelayPeers); a joining one has nothing else yet.
+      if (onRead) onRead();
+      else runtime.setRelayPeers!(answering);
     } catch {
       /* read again on the next round */
     }
