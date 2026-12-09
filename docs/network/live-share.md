@@ -181,7 +181,7 @@ understands without knowing what a member is:
 | State | What the page says |
 |---|---|
 | Connected | Live: kept up to date by the sharer's devices. The count from `online` is shown as "N of the sharer's devices online". |
-| No member reached | None of the sharer's devices are online right now. Showing the copy saved in this browser, from when it was last read. Edits wait here and are sent when one is back. |
+| No member reached | None of the sharer's devices are online right now. Showing the copy saved in this browser, from when it was last read; nothing can be changed until one is back. A document this browser has never read says so, rather than that it is gone. |
 | `revoked` | The person who shared this has turned the link off. |
 | `expired` | This link has expired. |
 
