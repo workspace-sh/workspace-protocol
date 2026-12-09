@@ -7,9 +7,11 @@
 // ucan-boundary, and the relay client from p2p-runtime. A share is live only
 // while this runs; nothing is copied anywhere else.
 //
-// The relay pairs two connections per meeting, so each share keeps one
+// The relay pairs two connections per meeting, so each share keeps a
 // connection waiting there under the meeting key it shares with its guest,
-// and opens the next as soon as one ends or the relay lets a wait go.
+// and opens the next as soon as one is taken, ends, or the relay lets a wait
+// go. Its guest may have the link open in several windows at once, each
+// served on its own (up to WINDOWS).
 
 import b4a from 'b4a';
 import sodium from 'sodium-universal';
@@ -28,6 +30,9 @@ import {
   type ShareFs,
   type ShareLink,
 } from '@workspace.sh/workspace/share';
+
+/** How many connections one link is served to at once from this device: its guest's windows. */
+export const WINDOWS = 8;
 
 export interface SharingOptions {
   /** This device's identity seed: 32 bytes. */
@@ -136,12 +141,12 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   const principal = await principalFromSeed(opts.seed);
   const did = principal.did();
   const rootDid = opts.rootDid ?? did;
-  const live = new Set<{ scope: ShareScope; served: ServedShare | null; stop(): void; done: Promise<void> }>();
+  const live = new Set<{ scope: ShareScope; served: Set<ServedShare>; stop(): void; done: Promise<void> }>();
   let closed = false;
 
   /** A file in the folder changed: every share covering it tells its guest. */
   function changed(path: string): void {
-    for (const entry of live) entry.served?.changed(path);
+    for (const entry of live) for (const served of entry.served) served.changed(path);
   }
 
   function moved(from: string, to: string): void {
@@ -150,7 +155,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       if (next === null) continue;
       // The next connection serves it where it is; the one open now follows it.
       entry.scope = next;
-      entry.served?.moved(from, to);
+      for (const served of entry.served) served.moved(from, to);
     }
   }
 
@@ -202,7 +207,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     };
     const entry = {
       scope,
-      served: null as ServedShare | null,
+      served: new Set<ServedShare>(),
       stop() {
         on = false;
         try {
@@ -253,10 +258,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           written: changed,
           ...(opts.online ? { online: opts.online } : {}),
         });
-        entry.served = served;
-        await served.ended;
-        entry.served = null;
+        await keepServing(entry.served, served);
       }
+      await Promise.all([...entry.served].map((served) => served.ended));
       live.delete(entry);
     })();
     live.add(entry);
@@ -281,7 +285,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         on = false;
         tellingUntil = Math.min(spec.expiresAt ?? Infinity, now() + TELL_REVOKED_MS);
         // The guest is told; the link keeps waiting, to tell the next one.
-        entry.served?.end('revoked');
+        for (const served of entry.served) served.end('revoked');
       },
     };
   }
@@ -302,7 +306,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     };
     const entry = {
       scope: new ShareScope(recorded.paths),
-      served: null as ServedShare | null,
+      served: new Set<ServedShare>(),
       stop() {
         on = false;
         try {
@@ -310,7 +314,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         } catch {
           /* already closed */
         }
-        entry.served?.end('offline');
+        for (const served of entry.served) served.end('offline');
       },
       done: Promise.resolve(),
     };
@@ -350,10 +354,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           written: changed,
           ...(opts.online ? { online: opts.online } : {}),
         });
-        entry.served = served;
-        await served.ended;
-        entry.served = null;
+        await keepServing(entry.served, served);
       }
+      await Promise.all([...entry.served].map((served) => served.ended));
       live.delete(entry);
     })();
     live.add(entry);
@@ -371,10 +374,20 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       const ending = [...live].map((entry) => {
         entry.stop();
         // To the guest, the sharer went offline.
-        entry.served?.end('offline');
+        for (const served of entry.served) served.end('offline');
         return entry.done;
       });
       await Promise.all(ending);
     },
   };
+}
+
+/**
+ * One more connection to a link, served alongside the others: wait again at
+ * once, unless WINDOWS are open, then until one of them ends.
+ */
+async function keepServing(open: Set<ServedShare>, served: ServedShare): Promise<void> {
+  open.add(served);
+  void served.ended.finally(() => open.delete(served));
+  if (open.size >= WINDOWS) await Promise.race([...open].map((s) => s.ended));
 }
