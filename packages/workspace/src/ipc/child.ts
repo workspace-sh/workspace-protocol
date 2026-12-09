@@ -392,6 +392,8 @@ export class WorkspaceChild {
           const info = this.track(already.ws);
           already.handles.add(info.handle);
           this.openedKeyOf.set(info.handle, key);
+          // Every handle on it knows what it was opened with, not only the first: links made here are found through any.
+          this.openedWith.set(info.handle, { folder: params.folder.replace(/\/+$/, ''), seedHex: params.identitySeedHex });
           return info;
         }
         let opening = this.opening.get(key);

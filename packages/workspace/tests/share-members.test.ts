@@ -120,6 +120,12 @@ test('a link made on one device is served by another member once that device is 
   const again = await A.call({ method: 'wsShareLink', handle: aOpen.result.handle, id: shared.result.id });
   assert.equal(again.ok, true, again.error?.message);
   assert.equal(again.result.fragment, shared.result.fragment, 'the same link as before');
+  // The same through a second open of A's workspace, as a second screen opens it.
+  const aAgain = await A.call({ method: 'wsOpen', folder: aFolder, storage: join(base, 'a-store'), identitySeedHex: hex(A_SEED), rootSeedHex: hex(ROOT_SEED), bootstrap });
+  assert.equal(aAgain.ok, true, aAgain.error?.message);
+  assert.notEqual(aAgain.result.handle, aOpen.result.handle);
+  assert.equal(await sendable(A, aAgain.result.handle), true, 'A made it, through its second handle');
+  assert.equal((await A.call({ method: 'wsShareLink', handle: aAgain.result.handle, id: shared.result.id })).result.fragment, shared.result.fragment);
   const notB = await B.call({ method: 'wsShareLink', handle: bOpen.result.handle, id: shared.result.id });
   assert.equal(notB.result.fragment, null, 'B cannot make the guest key');
 
