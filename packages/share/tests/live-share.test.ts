@@ -12,7 +12,8 @@ import Protomux from 'protomux';
 import { startRelayServer } from '../../relay/src/node.ts';
 import { connect, ShareUnavailable, decodeShareLink, type ClosedReason } from '@workspace.sh/workspace/share';
 import { folderFs } from '@workspace.sh/workspace/share/folder';
-import { meet } from '@workspace.sh/p2p-runtime/relay';
+import { meetAt } from '@workspace.sh/p2p-runtime/relay';
+import b4a from 'b4a';
 import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
 
 import { startSharing, type Sharing } from '../src/host.ts';
@@ -193,19 +194,6 @@ test('a link turned off says so when opened again; one nobody serves is offline'
   b.revoke();
 });
 
-test('a link already open is refused to a second guest, in words saying so', async () => {
-  const s = await sharing();
-  const share = await s.share({ paths: ['notes'], access: 'view', expiresAt: null });
-  const first = await connect(share.fragment, opts);
-  await assert.rejects(
-    connect(share.fragment, opts),
-    (e: unknown) => e instanceof ShareUnavailable && e.reason === 'in-use' && /already open somewhere else/.test(e.message),
-  );
-  assert.match((await first.fs.readText('notes/plan.md')) ?? '', /^# Plan/);
-  first.close();
-  share.revoke();
-});
-
 test('a staging file stays with the guest: renaming it saves the file it replaces, as an edit', async () => {
   await writeFile(join(folder, 'notes', 'staged.md'), 'before');
   const saves: { path: string; text: string; basedOn: string | null }[] = [];
@@ -240,7 +228,8 @@ test('a guest key gets the share protocol only, never replication', async () => 
   const s = await sharing();
   const share = await s.share({ paths: ['notes'], access: 'view', expiresAt: null });
   const link = decodeShareLink(share.fragment);
-  const conn = await meet({ url: link.relay, keyPair: keyPairFromSeed(link.guestSeed), remotePublicKey: link.sharer, timeoutMs: 8_000 });
+  // Where the link says its members wait for its guest.
+  const conn = await meetAt({ url: link.relay, keyPair: keyPairFromSeed(link.guestSeed), key: b4a.toString(link.meet!, 'hex'), role: 'reach', timeoutMs: 8_000 });
   assert.ok(conn);
   const mux = Protomux.from(conn);
   const opened: string[] = [];
@@ -354,6 +343,30 @@ test('a link follows its file when it moves: the open guest is told, and opening
     await assert.rejects(again.fs.readText('notes/moving.md'), /not part of this share/);
   } finally {
     again.close();
+    share.revoke();
+  }
+});
+
+test('one link open in two windows at once: both connect, and each hears the other save', async () => {
+  const s = await sharing();
+  const share = await s.share({ paths: ['notes'], access: 'edit', expiresAt: Date.now() + 60_000 });
+  const first = await connect(share.fragment, opts);
+  try {
+    // While the first window is connected, a second one opens the same link.
+    const second = await connect(share.fragment, opts);
+    try {
+      assert.equal(await second.fs.readText('notes/other.md'), 'other');
+      const heard: string[] = [];
+      first.onChanged((p) => heard.push(p));
+      await second.fs.writeText('notes/other.md', 'from the second window');
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(heard, ['notes/other.md']);
+      assert.equal(await first.fs.readText('notes/other.md'), 'from the second window');
+    } finally {
+      second.close();
+    }
+  } finally {
+    first.close();
     share.revoke();
   }
 });
