@@ -9,7 +9,8 @@ what it has read, to show while no member is online.
 
 Status: December 2026. View and edit, served by any member online
 (workspace-protocol#159), with the guest told how many of the workspace's
-devices are online (#160). Proposed below and not built yet: several
+devices are online (#160). [Forms](#forms) are a third access, for many
+people on one link. Proposed below and not built yet: several
 browser windows on one link, what the guest is told in each state, and
 sending a link again.
 
@@ -226,6 +227,210 @@ In the apps, Members lists what is shared by link, as a file or a folder,
 with its access and until when. On the device that made a link, a row
 offers Share Link; on every device it offers Turn Off.
 
+## Forms
+
+A third access, `form`, beside `view` and `edit`: a link that lets anyone
+holding it see a form's questions and add an answer, and nothing else. A form
+is a view of a `.table`, and each answer is a row. One link is for everybody:
+it can be posted where strangers find it, and many people use it at once. It
+has the same parts as the other links (the relay, Noise, a grant, a record in
+the workspace's log, any member online serving it) and no service of its own.
+
+The protocol does not read tables. The questions and the answers are opaque
+bytes here, 256 KiB at most each way. The application on the serving member's
+device makes the first and takes the second.
+
+### What the grant holds
+
+Two delegations to the link's key, each under a command that exists already,
+because a shorter command proves a longer one
+([spec § Segment Structure](https://github.com/ucan-wg/spec#segment-structure)):
+
+| Delegation | Under | Policy | Expiry |
+|---|---|---|---|
+| `/workspace/files/read/form`, see the questions | `/workspace/files/read` | `["==", ".share", <id>]` | the link's, or none |
+| `/workspace/files/edit/add`, add an answer | `/workspace/files/edit` | `["==", ".share", <id>]` | the link's, or none |
+
+So an edit grant covers adding, and a form grant covers neither reading nor
+editing the file: a member checking a request for either finds no proof for
+it. A Viewer holds `/workspace/files/read` alone. That covers the questions
+but not adding, so a Viewer can't make a form link, and one who signs the
+second delegation anyway has made a chain no member accepts. A Viewer's device
+doesn't serve form links either, as it could not save an answer.
+
+The record in the log names the table and the form view's id
+(`scope: {kind: "file", path, view}`, `access: "form"`). Neither is in the
+grant or the link.
+
+### The link
+
+`<web client>#share=<value>`, as the others, with `a: "form"`. It holds the
+relay, the link's key seed, the grant, the share's id, the expiry and the
+meeting key. It does not hold the path (`p`) or the sharing device's key (`s`)
+that a view or edit link carries. An older page refuses it, as it knows
+only `view` and `edit`.
+
+### Opening and answering
+
+A connection carries one Protomux channel, `workspace-form/v1`, and one
+request. There is no file service behind it, so there is nothing to ask for a
+file or a listing. A page connects to get the questions, leaves, and connects
+again to send the answer, since someone may type for ten minutes and a member
+serves only a few connections at a time.
+
+| From | Frame | |
+|---|---|---|
+| visitor | `hello` | the chain its key holds for what it is about to ask |
+| member | `member` | the member's own chain from the workspace's root |
+| visitor | `form` | an invocation of `/workspace/files/read/form`, `{share}` |
+| member | `form` | the questions |
+| visitor | `add` | an invocation of `/workspace/files/edit/add`, `{share, entry, digest}`, and the answer's bytes beside it |
+| member | `added` | the answer is saved |
+| member | `no` | a reason from the list below, then the connection ends |
+
+Each state, and what it follows:
+
+| State | What happens | Follows |
+|---|---|---|
+| Making a link | The member delegates the two commands from its own membership, refused if that doesn't cover them | [Delegation § Command](https://github.com/ucan-wg/delegation#command), [§ Policy](https://github.com/ucan-wg/delegation#policy); [spec § Attenuation](https://github.com/ucan-wg/spec#attenuation) |
+| Asking for the questions | The connection is made with the link's key, which signs the invocation | [Invocation § Proofs](https://github.com/ucan-wg/invocation#proofs) |
+| Becoming a visitor | The page makes a key of its own, and the link's key delegates `/workspace/files/edit/add` to it with the same policy, for minutes | [spec § Attenuation](https://github.com/ucan-wg/spec#attenuation), [Delegation § Principal Alignment](https://github.com/ucan-wg/delegation#principal-alignment) |
+| Who is serving | The member shows its chain, and the visitor checks it before sending anything typed ([Who answers](#who-answers)) | [Delegation § Token Validation](https://github.com/ucan-wg/delegation#token-validation), on receipt of a delegation |
+| Adding an answer | The connection is made with the visitor's key, which signs the invocation; the member checks the chain, the policy against the arguments, time, revocation and replay, then that `digest` is the SHA-256 of the bytes it received | [Invocation § Arguments](https://github.com/ucan-wg/invocation#arguments), [§ Proof Chains](https://github.com/ucan-wg/invocation#proof-chains); [spec § Replay Attack Prevention](https://github.com/ucan-wg/spec#replay-attack-prevention) |
+| Trying again after a lost answer | The same `entry` in a new invocation, with a new nonce. The application says it has that entry already, and the visitor is told `added` | [Invocation § Nonce](https://github.com/ucan-wg/invocation#nonce): the invocation is new, the work is not |
+| Expired | Refused by the member's clock, whatever the visitor's says | [spec § Time Bounds](https://github.com/ucan-wg/spec#time-bounds) |
+| Turned off | `/ucan/revoke` of both delegations, in the log; refused from the next check on, in the middle of a connection too | [Revocation § Store](https://github.com/ucan-wg/revocation#store) |
+| The one who made it is removed | Their membership is revoked, and the link's chain runs through it, so the link stops | [Revocation § Scope](https://github.com/ucan-wg/revocation#scope) |
+| Closed | The application says the form takes no more answers. The link stays on, and its next visitor is told the same | not UCAN's: a condition outside the policy language is part of execution ([Delegation § Semantic Conditions](https://github.com/ucan-wg/delegation#semantic-conditions)) |
+
+**One hop, and only here.** A view or edit link's request must be signed by the
+link's own key. A form's answer must be signed by a key the link's key
+delegated to directly: never by the link's key, which everybody holds, and
+never by a key further on. UCAN has no field that limits passing a delegation
+on, and leaves such limits to the specification using it
+([Delegation § Token Validation](https://github.com/ucan-wg/delegation#token-validation),
+"Additional constraints MAY be placed"). This is ours: every proof in a form
+request is one the workspace's record holds, byte for byte, or the one
+delegation from the link's key to the key this connection proved, saying
+exactly the command and policy above. Anything else is refused before its
+policy is read.
+
+**Each answer has its own signer.** The application is given the visitor's DID
+with the answer. A page that keeps its key can show later that it is the same
+visitor, which is what changing or deleting an answer will need.
+
+Reasons a visitor can be given, and no others: `expired`, `revoked`, `closed`,
+`clock` (its clock is minutes out), `refused` (not a request this link allows),
+`invalid` and `changed` (from the application: the answer doesn't fit the form,
+or the questions are different now), `unavailable`. The application's words
+never reach a visitor, only one of these.
+
+### What a visitor can and can't learn
+
+Never sent: a row, or how many there are; another file, or that it exists; the
+table's path or name; the view's id; anything of another visitor's; how many
+devices are online; that an entry was already there. `changed`, `moved` and
+`online` are not part of this protocol. Renaming or moving the table changes
+the record and not the link.
+
+A proof chain names everyone it passes through, so a visitor does learn some
+DIDs, and this can't be avoided while UCAN's chains are the proof:
+
+- the workspace's root, and the member who made the link (and, if that device
+  got its access from another of the person's devices, that one);
+- the member serving the connection, and its chain.
+
+A DID is a key, not a name. The root's DID is also the workspace's public
+address (`workspace://v1/<id>`): whoever has it can find the workspace's
+devices on the DHT, ask to join if the workspace answers such requests, and
+open a connection that its gate then refuses. Posting a form link posts that
+address. Over many connections, the members seen serving also put a floor
+under how many there are.
+
+### Who answers
+
+Anyone who knows a meeting key can wait under it at the relay: the relay's
+operator, and everybody holding a form link. So the serving member proves
+itself before the visitor sends anything typed. It shows its own chain from
+the workspace's root, and the visitor checks, with the same check a member
+makes of a chain, that:
+
+- it starts at the root DID in the link's own grant;
+- it ends at the key the Noise handshake proved is on the other end;
+- it grants `/workspace/files/edit`, with no arguments.
+
+The last is why the command is not `/workspace/files/edit/add`. Everybody
+holding the link holds that, and could show the link's own grant as if it were
+a membership. Every grant a link carries has a policy on `.share`, and a
+policy on an argument that isn't there refuses, so no link's grant, of this
+share or any other, an edit link's included, passes as a membership.
+
+**A removed member can still pose as one.** A membership has no expiry, and the
+visitor has no revocation list, so someone removed from the workspace who has
+the link can wait at the relay, show a chain that checks, and take the answers
+of the visitors they are paired with. What the specifications offer:
+
+- Expiry is what they prefer, for this reason: it needs no information from
+  anyone else ([Revocation § Approach](https://github.com/ucan-wg/revocation#approach)).
+  Memberships that expire and are renewed would close this to the length of
+  one period. Workspace's don't today.
+- An agent may pass on revocations about other subjects
+  ([Revocation § Store](https://github.com/ucan-wg/revocation#store)), so an
+  honest member could give visitors the ones it holds. A visitor paired with
+  the removed member first would still not have them, and it would tell
+  strangers who was removed. Not built.
+
+Turning the link off doesn't stop them either, as the page has no way to hear
+of it but from a member. A new link that they don't have does.
+
+### Limits
+
+A member serving a public link meets strangers, so for each link, on each
+device:
+
+| What | Limit |
+|---|---|
+| Connections at once | 4: one that is always the link's own, and up to 3 from a pool of 4 that all the device's form links share |
+| New connections | 5 a second, after a burst of 40 |
+| Requests on a connection | 1 |
+| Received on a connection | 512 KiB, then it is dropped |
+| Time | 10 s to finish the handshake, 10 s to say hello, 30 s more to ask, 90 s in all |
+| The questions, an answer | 256 KiB each |
+| The application's answer | waited for 30 s |
+
+Visitors beyond these wait their turn at the relay, whose own limit is 16
+waiting under one key, and the page tries again. A flood can keep a link's
+places busy and slow it for everyone using that link. It can't take another
+link's place, nor the view and edit links' or the workspace's own
+connections, which don't draw on these.
+
+What these don't bound is how many answers someone adds over a day. The
+application knows the count, and closes the form.
+
+### From the apps
+
+`wsShareForm` makes a link to a form view and answers as `wsShare` does. An
+application that can answer for forms says so with `wsShareForms`, and from
+then on its device serves the workspace's form links, its own and other
+members'. It then gets two events, each answered once:
+
+| Event | Answer |
+|---|---|
+| `shareForm`: the questions of this view of this table | `wsShareFormAnswer`: the bytes, `closed`, or neither if it can't say |
+| `shareAdd`: add this answer (`entryId`, the bytes, the visitor's DID) | `wsShareAddAnswer`: `added`, `already`, `closed`, `invalid`, `changed` or `unavailable` |
+
+Two members can be asked to add the same entry, when a visitor's first try was
+saved and its answer lost. So a row made from an answer is named by its
+`entryId` and by nothing made up on the device, and two devices then write the
+same row. An entry that is there but came from another visitor is `invalid`,
+not `already`.
+
+A rename reported with `wsShareMoved` is recorded for form links, so every
+member follows it.
+
+Members on an older version don't have form links in their records, so they
+don't serve them, as a view of the table or at all.
+
 ## What a guest key cannot reach
 
 A share connection is never handed to the workspace's gate or to
@@ -249,8 +454,8 @@ meeting key is not one any member's device waits under.
   is not followed.
 - An embedded table is covered, but not the other `.table` files its
   relations name beside it.
-- One person per link, by design: several people on one file each get a
-  link of their own, and all of them are served at once. One person may
+- One person per view or edit link, by design: several people on one file
+  each get a link of their own, and all of them are served at once. One person may
   have their link open in several windows (see above).
 - Holding a share open while no member is online (a Lighthouse could,
   later).

@@ -123,6 +123,8 @@ grant covers, signed by the device using it, carrying the chain as proofs:
 | `/workspace/files/read` | `{path}` | Viewer, Collaborator, Manager, Admin |
 | `/workspace/files/edit` | `{path}` | Collaborator, Admin |
 | `/workspace/files/edit/join` | `{base, writerKey, blobs?}` | Collaborator, Admin |
+| `/workspace/files/read/form` | `{share}` | a form link |
+| `/workspace/files/edit/add` | `{share, entry, digest}` | a form link, through the visitor's own key |
 | `/workspace/files/share` | `{path, access}` | Collaborator, Admin |
 | `/workspace/manage/members/add`, `/remove`, `/role`, `/invite` | `{did, role?}` | Manager, Admin |
 | `/workspace/manage/settings/relays` | `{allow, only?}` | Manager, Admin |
@@ -138,6 +140,23 @@ multi-writer design): a writer's `join` is a `/workspace/edit/join`
 invocation, and membership, role and settings records are invocations too,
 checked in `apply`, so every device computes the same roles at the same point
 in the log.
+
+A live share's link is a grant too, to a key made for the link, with a policy
+naming the share instead of a path
+([`live-share.md`](../network/live-share.md)):
+
+| Link | Commands | Policy | Who can make it |
+|---|---|---|---|
+| View | `/workspace/files/read` | `["==", ".share", <id>]` | Collaborator, Admin |
+| Edit | `/workspace/files/read`, `/workspace/files/edit` | the same | Collaborator, Admin |
+| Form | `/workspace/files/read/form`, `/workspace/files/edit/add` | the same | Collaborator, Admin |
+
+The form link's two commands sit under the first two
+([UCAN spec § Segment Structure](https://github.com/ucan-wg/spec#segment-structure)),
+so an edit grant covers adding, and a form grant covers neither reading nor
+editing a file. A Viewer holds `/workspace/files/read` alone, which covers the
+first of the two and not the second, and can't make a form link. Nor can a
+Manager, for the same reason.
 
 ### Content keys
 
