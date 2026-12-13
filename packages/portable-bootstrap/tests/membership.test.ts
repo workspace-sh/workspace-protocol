@@ -11,8 +11,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
-import { delegate, chainContainer, principalFromSeed, readChain, replayStore } from '@workspace.sh/ucan-boundary';
+import { delegate, chainContainer, invocationContainer, invoke, principalFromSeed, readChain, replayStore } from '@workspace.sh/ucan-boundary';
 import {
+  CONNECT,
   CONNECT_TTL,
   createEnvelope,
   presentMembership,
@@ -189,4 +190,29 @@ test('bad remote key: a wrong-length public key is rejected, not thrown', async 
   const verdict = await gate(new Uint8Array(5), new Uint8Array([0x40]));
   assert.equal(verdict.ok, false);
   assert.match(verdict.reason!, /bad remote key/);
+});
+
+test('a live share’s link is not a membership: its key can’t connect, whatever it names', async () => {
+  const { root, acceptor, gate } = await fixture();
+  const link = await person(6);
+  const grant = await delegate({
+    issuer: root.principal,
+    audience: link.principal.did(),
+    subject: root.principal.did(),
+    cmd: '/workspace/files/read',
+    policy: [['==', '.share', 's1']],
+    expiration: null,
+  });
+  const inv = await invoke({
+    issuer: link.principal,
+    audience: acceptor.principal.did(),
+    subject: root.principal.did(),
+    cmd: CONNECT,
+    args: { share: 's1' },
+    proofs: [grant],
+    ttl: CONNECT_TTL,
+  });
+  const verdict = await gate(link.kp.publicKey, invocationContainer(inv));
+  assert.equal(verdict.ok, false);
+  assert.match(verdict.reason!, /takes no arguments/);
 });
