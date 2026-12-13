@@ -3,7 +3,7 @@
 // and optional bytes.
 //
 //   guest  → sharer   { t: 'hello', id }            + the grant
-//   sharer → guest    { t: 'ready', access, expiresAt }
+//   sharer → guest    { t: 'ready', access, expiresAt }   + the member's own chain
 //   guest  → sharer   { t: 'req', n, op, ...args }   + bytes for a write
 //   sharer → guest    { t: 'res', n, error?, result? } + bytes for a read
 //   sharer → guest    { t: 'changed', path }

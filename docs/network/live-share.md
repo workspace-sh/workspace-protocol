@@ -73,9 +73,12 @@ devices already fall back to:
    one is taken, ends, or the relay lets a wait go.
 3. The browser opens a WebSocket under the same key (`/v1/reach`), and the
    relay pairs it with one member that is waiting.
-4. Both run Noise (`@hyperswarm/secret-stream`) end to end over the pipe,
-   and each checks the other is the key it expected. The relay passes bytes
-   it cannot read.
+4. Both run Noise (`@hyperswarm/secret-stream`) end to end over the pipe, so
+   each learns the other's key. The sharing device checks that its guest is
+   the link's key. The guest of a link with a meeting key can't know which
+   member will answer, so a key alone tells it nothing: the member shows that
+   it is one ([Who answers](#who-answers)). The relay passes bytes it cannot
+   read.
 
 ## The share protocol
 
@@ -85,7 +88,7 @@ and optional bytes:
 | From | Frame | |
 |---|---|---|
 | guest | `hello` | the share's id, and the grant |
-| sharer | `ready` | the access the grant gives, its expiry |
+| sharer | `ready` | the access the grant gives, its expiry, and the device's own chain from the workspace's root |
 | guest | `req` | `list`, `size`, `stamp`, `read` (a range), `write` (a piece of the edit, or with `part: "base"` a piece of what it was made to), `mkdir`, `rename`, `remove` |
 | sharer | `res` | the answer, with bytes for a read |
 | sharer | `changed` | a covered file changed |
@@ -383,6 +386,28 @@ of the visitors they are paired with. What the specifications offer:
 Turning the link off doesn't stop them either, as the page has no way to hear
 of it but from a member. A new link that they don't have does.
 
+Someone who only waits under the key, with no chain to show, gets nothing a
+visitor typed, but can still be in the way: the visitors paired with them have
+to try again, or are told the form is closed when it isn't.
+
+**View and edit links have the same gap, and it is open by default.** Their
+guest takes whichever device answers, so the relay's operator could answer in
+a member's place, show files of its own making and take what the guest
+writes. (The person a view or edit link was sent to can also wait under its
+key, but only they open it.) The member now shows its chain with `ready`:
+for `/workspace/files/read` on a view link, `/workspace/files/edit` on an
+edit link. `connect(link, { requireMember: true })` checks it, as above,
+before the link counts as open. It is off by default, because a member on an
+older version shows nothing and would be refused. Turning it on needs:
+
+- every member that serves links to be updated, as the guest can't choose
+  which it is paired with;
+- edit links to be served by members who can edit. A Viewer's device serves
+  them today, and has no chain to show for it.
+
+A link made before meeting keys reaches the sharing device under that
+device's own key, which is proof already.
+
 ### Limits
 
 A member serving a public link meets strangers, so for each link, on each
@@ -402,7 +427,9 @@ Visitors beyond these wait their turn at the relay, whose own limit is 16
 waiting under one key, and the page tries again. A flood can keep a link's
 places busy and slow it for everyone using that link. It can't take another
 link's place, nor the view and edit links' or the workspace's own
-connections, which don't draw on these.
+connections, which don't draw on these. The relay counts connections too, by
+address where it runs as a plain process (16 by default): a member serving
+many links through such a relay needs that raised.
 
 What these don't bound is how many answers someone adds over a day. The
 application knows the count, and closes the form.
@@ -428,8 +455,10 @@ not `already`.
 A rename reported with `wsShareMoved` is recorded for form links, so every
 member follows it.
 
-Members on an older version don't have form links in their records, so they
-don't serve them, as a view of the table or at all.
+Members on an older version refuse a form link's record, as it has an access
+they don't know, so they don't serve it, as a view of the table or at all. A
+device updated later doesn't go back over the records it has refused: it
+learns of the links made after that.
 
 ## What a guest key cannot reach
 

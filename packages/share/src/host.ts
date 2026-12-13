@@ -24,6 +24,7 @@ import {
   ShareScope,
   MAX_CONNECTION_BYTES,
   SHARE_EDIT,
+  SHARE_READ,
   encodeFormLink,
   encodeShareLink,
   formChecker,
@@ -224,6 +225,17 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   const live = new Set<{ scope: ShareScope; served: Set<ServedShare>; stop(): void; done: Promise<void> }>();
   let closed = false;
 
+  /** This device's chain as a member that may do what an `access` link gives: what a guest checks to know who answered. */
+  async function proofFor(access: Access): Promise<{ proof?: Uint8Array }> {
+    const proof = await memberProof({
+      did,
+      rootDid,
+      cmd: access === 'edit' ? SHARE_EDIT : SHARE_READ,
+      ...(opts.membership ? { membership: await opts.membership() } : {}),
+    }).catch(() => null);
+    return proof === null ? {} : { proof };
+  }
+
   /** A file in the folder changed: every share covering it tells its guest. */
   function changed(path: string): void {
     for (const entry of live) for (const served of entry.served) served.changed(path);
@@ -325,8 +337,10 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           continue;
         }
         backoff = 1000;
+        const proof = await proofFor(spec.access);
         const served = serveShare({
           connection: conn,
+          ...proof,
           fs: opts.fs,
           id,
           paths: entry.scope.paths,
@@ -420,8 +434,10 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           continue;
         }
         backoff = 1000;
+        const proof = await proofFor(recorded.access);
         const served = serveShare({
           connection: conn,
+          ...proof,
           fs: opts.fs,
           id: recorded.id,
           paths: entry.scope.paths,
