@@ -132,7 +132,8 @@ function heartbeat(ws: RelaySocket, opts: { intervalMs?: number; silenceMs?: num
 /** A byte stream over a paired WebSocket, for NoiseSecretStream to run over. */
 class SocketStream extends Duplex {
   private readonly ws: RelaySocket;
-  constructor(ws: RelaySocket, beat: Heartbeat) {
+  private received = 0;
+  constructor(ws: RelaySocket, beat: Heartbeat, maxBytes = Infinity) {
     super();
     this.ws = ws;
     // A relay that stopped answering is a path that has gone: end the
@@ -143,7 +144,10 @@ class SocketStream extends Duplex {
       if (ev.data === 'pong') return beat.pong();
       if (typeof ev.data === 'string') return this.destroy(new Error('relay sent text after pairing'));
       beat.pong();
-      this.push(b4a.from(ev.data as ArrayBuffer));
+      const bytes = b4a.from(ev.data as ArrayBuffer);
+      this.received += bytes.length;
+      if (this.received > maxBytes) return this.destroy(new Error('the other device sent more than this connection takes'));
+      this.push(bytes);
     };
     // The relay closed the socket: the other device left, the relay ended the
     // meeting, or the path went. Nothing more can cross it either way, so the
@@ -286,6 +290,15 @@ export interface MeetAtOptions {
   /** The device the other end must be, when known (a server knows its visitor). */
   expect?: Uint8Array;
   timeoutMs?: number;
+  /**
+   * How long the other end has to finish the handshake once paired. Without
+   * it, `timeoutMs` covers the wait and the handshake together.
+   */
+  handshakeMs?: number;
+  /** Called when the relay has paired this device, before the handshake: its wait is over. */
+  onPaired?: () => void;
+  /** The most bytes the other end may send, over the whole connection: past it, the connection is dropped. */
+  maxBytes?: number;
   socket?: RelaySocketFactory;
   heartbeat?: { intervalMs?: number; silenceMs?: number };
 }
@@ -318,8 +331,13 @@ export function meetAt(opts: MeetAtOptions): Promise<RelayedConnection | null> {
       }
       resolve(conn);
     };
-    const timer = setTimeout(() => finish(null), opts.timeoutMs ?? 75_000);
-    if (typeof (timer as { unref?: () => void }).unref === 'function') (timer as { unref: () => void }).unref();
+    let timer: ReturnType<typeof setTimeout>;
+    const giveUpIn = (ms: number) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish(null), ms);
+      if (typeof (timer as { unref?: () => void }).unref === 'function') (timer as { unref: () => void }).unref();
+    };
+    giveUpIn(opts.timeoutMs ?? 75_000);
     const startBeat = () => {
       beat = heartbeat(ws, opts.heartbeat);
       beat.onDead = () => finish(null);
@@ -339,7 +357,9 @@ export function meetAt(opts: MeetAtOptions): Promise<RelayedConnection | null> {
       if (ev.data === 'pong') return beat?.pong();
       if (ev.data !== 'paired') return finish(null);
       const pairedBeat = beat ?? startBeat();
-      const raw = new SocketStream(ws, pairedBeat);
+      if (opts.handshakeMs !== undefined) giveUpIn(opts.handshakeMs);
+      opts.onPaired?.();
+      const raw = new SocketStream(ws, pairedBeat, opts.maxBytes);
       const conn = new NoiseSecretStream(opts.role === 'serve', raw, { keyPair: opts.keyPair }) as RelayedConnection;
       conn.relayed = true;
       conn.relayUrl = opts.url;

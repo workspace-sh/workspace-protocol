@@ -15,6 +15,10 @@
       "types": "./src/relay.ts",
       "default": "./src/relay.ts"
     },
+    "./hash": {
+      "types": "./src/hash.ts",
+      "default": "./src/hash.ts"
+    },
     "./did": {
       "types": "./src/did.ts",
       "default": "./src/did.ts"

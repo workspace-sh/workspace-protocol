@@ -13,6 +13,7 @@ import {
   generatePrincipal,
   invocationContainer,
   invoke,
+  readChains,
   readDelegation,
   replayStore,
   revoke,
@@ -243,4 +244,24 @@ test('a membership of several commands: one chain each, and the one that grants 
   // An admin's one delegation covers everything.
   const admin = await readChains(chainContainer([await delegate({ issuer: root, audience: member.did(), subject: root.did(), cmd: '/workspace' })]));
   assert.ok(chainFor(admin, '/workspace/members/add'));
+});
+
+test('accept: a delegation the caller could never take is refused before anything is checked', async () => {
+  const { root, member, other } = await people();
+  const proof = await membership(root, member);
+  const inv = await connect(member, root, other.did(), [proof]);
+  const check = (accept: (c: { audience: unknown; cmd: unknown }) => boolean, container = invocationContainer(inv)) =>
+    checkInvocation(container, { audience: other.did(), subject: root.did(), cmd: '/workspace/connect', accept });
+  const asked: unknown[] = [];
+  assert.equal((await check((c) => asked.push([c.audience, c.cmd]) > 0)).ok, true);
+  assert.deepEqual(asked, [[member.did(), '/workspace']]);
+  // It only refuses: letting a chain that doesn't check through changes nothing.
+  assert.equal((await check(() => true, invocationContainer(await connect(other, other, other.did(), [])))).ok, false);
+
+  // One extra delegation among good ones is enough to refuse the container.
+  const extra = await delegate({ issuer: other, audience: member.did(), subject: other.did(), cmd: '/x' });
+  const refused = await check((c) => c.cmd !== '/x', containerEncode([inv.bytes, proof.bytes, extra.bytes], 'bytes'));
+  assert.deepEqual(refused, { ok: false, error: 'a delegation this caller does not accept' });
+  await assert.rejects(readChains(containerEncode([proof.bytes], 'bytes'), { accept: () => false }), /does not accept/);
+  assert.equal((await readChains(containerEncode([proof.bytes], 'bytes'), { accept: () => true })).length, 1);
 });
