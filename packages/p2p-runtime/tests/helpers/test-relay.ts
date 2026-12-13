@@ -1,5 +1,5 @@
 // A minimal relay speaking protocol v1, for tests: pairs two sockets on
-// /v1/pair/<64 hex>, sends `paired` to both, forwards binary frames, and
+// /v1/pair/<64 hex> (or one /v1/serve with one /v1/reach), sends `paired` to both, forwards binary frames, and
 // closes the other side with 4000 when one leaves. It answers `ping` with
 // `pong`, unless told to stop, as a relay that has gone away would. The real relay, with its
 // limits, lives in workspace-sh/workspace-protocol (packages/relay).
@@ -29,7 +29,7 @@ export async function startTestRelay(): Promise<TestRelay> {
   const server = createServer((_req, res) => res.writeHead(404).end());
   const wss = new WebSocketServer({ noServer: true });
   server.on('upgrade', (req, socket, head) => {
-    const m = /^\/v1\/pair\/([0-9a-f]{64})$/.exec(req.url ?? '');
+    const m = /^\/v1\/(?:pair|serve|reach)\/([0-9a-f]{64})$/.exec(req.url ?? '');
     const list = m ? (meetings.get(m[1]!) ?? []) : [];
     if (!m || list.length >= 2) {
       socket.end('HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\n\r\n');

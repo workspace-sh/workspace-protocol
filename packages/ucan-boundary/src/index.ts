@@ -681,9 +681,43 @@ function kindOf(bytes: Uint8Array): 'dlg' | 'inv' | null {
   }
 }
 
+/** What a delegation says, as it travels: nothing about it has been checked yet, not its signature nor the shape of its policy. */
+export interface DelegationClaims {
+  readonly issuer: unknown;
+  readonly audience: unknown;
+  readonly subject: unknown;
+  readonly cmd: unknown;
+  readonly policy: unknown;
+  readonly bytes: Uint8Array;
+}
+
+/**
+ * Whether a caller could ever accept a delegation that says this. Asked of
+ * every delegation in a container before any of them is checked or its policy
+ * evaluated, so one that isn't a proof this caller knows costs nothing more.
+ * It only refuses: a delegation let through is checked as it always is.
+ */
+export type AcceptDelegation = (claims: DelegationClaims) => boolean;
+
+/** Throws unless `accept` takes every delegation among `tokens`. */
+function screen(tokens: readonly Uint8Array[], accept: AcceptDelegation | undefined): void {
+  if (accept === undefined) return;
+  for (const bytes of tokens) {
+    const { spec, payload } = decodeEnvelope({ envelope: bytes }) as unknown as { spec: string; payload: Record<string, unknown> };
+    if (spec !== 'dlg') continue;
+    if (!accept({ issuer: payload.iss, audience: payload.aud, subject: payload.sub ?? null, cmd: payload.cmd, policy: payload.pol, bytes })) {
+      throw new Error('a delegation this caller does not accept');
+    }
+  }
+}
+
 /** The one invocation in a container, and its delegations by CID. */
-async function unpack(container: Uint8Array | string): Promise<{ invocation: Uint8Array; delegations: Map<string, Delegation> }> {
+async function unpack(
+  container: Uint8Array | string,
+  accept?: AcceptDelegation,
+): Promise<{ invocation: Uint8Array; delegations: Map<string, Delegation> }> {
   const tokens = containerDecode(container);
+  screen(tokens, accept);
   const invocations = tokens.filter((t) => kindOf(t) === 'inv');
   if (invocations.length !== 1) throw new Error(`a container must hold one invocation, it holds ${invocations.length}`);
   const delegations = new Map<string, Delegation>();
@@ -726,6 +760,8 @@ export interface CheckInvocationOptions {
   readonly isRevoked?: IsRevoked;
   /** It must expire within this many seconds. */
   readonly maxTtl?: number;
+  /** Refuses a container holding a delegation this caller could never accept, before anything in it is checked. */
+  readonly accept?: AcceptDelegation;
 }
 
 export type InvocationCheck =
@@ -747,7 +783,7 @@ export type InvocationCheck =
  */
 export async function checkInvocation(container: Uint8Array | string, opts: CheckInvocationOptions): Promise<InvocationCheck> {
   try {
-    const { invocation, delegations } = await unpack(container);
+    const { invocation, delegations } = await unpack(container, opts.accept);
     const now = opts.now ?? Math.floor(Date.now() / 1000);
     const inv = await Invocation.from({
       bytes: invocation,
@@ -968,8 +1004,10 @@ export async function checkChain(chain: readonly Delegated[], opts: CheckChainOp
  * delegation above it: the one to its issuer, about the same subject, whose
  * command covers its own. A member holds one chain per command its role carries.
  */
-export async function readChains(container: Uint8Array | string): Promise<Delegated[][]> {
-  const all = await Promise.all(containerDecode(container).map(readDelegation));
+export async function readChains(container: Uint8Array | string, opts: { accept?: AcceptDelegation } = {}): Promise<Delegated[][]> {
+  const tokens = containerDecode(container);
+  screen(tokens, opts.accept);
+  const all = await Promise.all(tokens.map(readDelegation));
   if (all.length === 0) throw new Error('an empty membership');
   const issuers = new Set<string>(all.map((d) => parseDid(d.issuer).did));
   const leaves = all.filter((d) => !issuers.has(d.audience) || parseDid(d.issuer).did === d.audience);

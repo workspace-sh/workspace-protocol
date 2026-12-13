@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 // @ts-ignore -- no types
 import hypercoreCrypto from 'hypercore-crypto';
 
-import { meetingKey, meet, MEETING_EPOCH_MS, type KeyPair } from '../src/relay.ts';
+import { meetingKey, meet, meetAt, MEETING_EPOCH_MS, type KeyPair } from '../src/relay.ts';
 import { startTestRelay } from './helpers/test-relay.ts';
 
 const kp = (): KeyPair => hypercoreCrypto.keyPair();
@@ -146,4 +146,38 @@ test('when one device leaves, the other connection ends too', async (t) => {
   const closed = new Promise<void>((r) => cb.once('close', () => r()));
   ca.destroy();
   await Promise.race([closed, new Promise((_, no) => setTimeout(() => no(new Error('still open')), 2000))]);
+});
+
+test('a device waiting under a shared key hears when it is paired, and drops one that stalls or sends too much', async (t) => {
+  const relay = await startTestRelay();
+  t.after(() => relay.close());
+  const serve = (key: string, over: { handshakeMs?: number; maxBytes?: number }) => {
+    let paired = false;
+    const conn = meetAt({ url: relay.url, keyPair: kp(), key, role: 'serve', timeoutMs: 20_000, onPaired: () => (paired = true), ...over });
+    return { conn, paired: () => paired };
+  };
+
+  // Paired, then silent: given up after handshakeMs, long before the wait would end.
+  const stalled = serve('ab'.repeat(32), { handshakeMs: 300 });
+  const silent = new WebSocket(`${relay.url}/v1/reach/${'ab'.repeat(32)}`);
+  await new Promise((r) => (silent.onopen = r));
+  const started = Date.now();
+  assert.equal(await stalled.conn, null);
+  assert.equal(stalled.paired(), true);
+  assert.ok(Date.now() - started < 5_000);
+  silent.close();
+
+  const small = serve('cd'.repeat(32), { maxBytes: 4_096 });
+  const visitor = await meetAt({ url: relay.url, keyPair: kp(), key: 'cd'.repeat(32), role: 'reach', timeoutMs: 5_000 });
+  const conn = await small.conn;
+  let got = 0;
+  conn.on('data', (d: Uint8Array) => (got += d.length));
+  conn.on('error', () => {});
+  visitor.on('error', () => {});
+  const gone = new Promise((r) => conn.once('close', r));
+  visitor.write(new Uint8Array(1_000));
+  visitor.write(new Uint8Array(8_000));
+  await gone;
+  assert.ok(got <= 1_000, 'nothing past the limit is handed on');
+  visitor.destroy();
 });
