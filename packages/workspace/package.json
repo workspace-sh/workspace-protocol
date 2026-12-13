@@ -39,6 +39,10 @@
       "types": "./src/share/guest.ts",
       "default": "./src/share/guest.ts"
     },
+    "./share/form": {
+      "types": "./src/share/form.ts",
+      "default": "./src/share/form.ts"
+    },
     "./share/folder": {
       "types": "./src/share/folder.ts",
       "default": "./src/share/folder.ts"

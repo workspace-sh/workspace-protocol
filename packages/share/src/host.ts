@@ -22,11 +22,22 @@ const publicKeyOf = (did: Did) => publicKeyFromDid(did as Parameters<typeof publ
 import { containerDecode, principalFromSeed, readDelegation, revoke, type Did, type IsRevoked } from '@workspace.sh/ucan-boundary';
 import {
   ShareScope,
+  MAX_CONNECTION_BYTES,
+  SHARE_EDIT,
+  encodeFormLink,
   encodeShareLink,
+  formChecker,
   guestSeedFor,
+  issueFormGrant,
   issueGuestGrant,
+  memberProof,
+  serveForm,
   serveShare,
   type Access,
+  type FormHost,
+  type FormLink,
+  type FormTimings,
+  type ServedForm,
   type ServedShare,
   type ShareFs,
   type ShareLink,
@@ -61,8 +72,53 @@ export interface SharingOptions {
   waitMs?: number;
   /** How many of the workspace's devices are online now, this one included: told to each guest. */
   online?(): number;
+  /** What answers for forms: the protocol doesn't read tables. Without it, form links aren't served here. */
+  forms?: FormHost;
+  /** How long a visitor to a form has for each step, for tests. */
+  formTimings?: Partial<FormTimings>;
   socket?: RelaySocketFactory;
   now?: () => number;
+}
+
+/** How many connections one form link is served to at once from this device. */
+export const FORM_CONNECTIONS = 4;
+/**
+ * How many connections this device's form links share, beyond one that is
+ * always each link's own: a flood on one takes these, and leaves the others theirs.
+ */
+export const FORM_POOL = 4;
+/** New connections to one form link: this many at once, then FORM_RATE a second. */
+export const FORM_BURST = 40;
+export const FORM_RATE = 5;
+
+/** A form link, as the workspace records it. */
+export interface RecordedForm {
+  id: string;
+  /** The link's key. */
+  guest: Did;
+  /** The table, relative to the folder. */
+  path: string;
+  /** The form view's id. */
+  view: string;
+  expiresAt: number | null;
+  meet: string;
+  grant: Uint8Array;
+}
+
+export interface MadeForm extends RecordedForm {
+  readonly link: FormLink;
+  /** The value that follows `#share=` in the web client's address. */
+  readonly fragment: string;
+}
+
+/** A form link being served from here. */
+export interface ServingForm {
+  /** The table is at `path` now. */
+  moved(path: string): void;
+  /** It was turned off: visitors are told so, until it would have expired, or for a week. */
+  revoked(): void;
+  /** Stop serving it here: visitors look for another member. */
+  stop(): void;
 }
 
 export interface NewShare {
@@ -123,6 +179,21 @@ export interface Sharing {
    * it, or made it before guest keys were derived.
    */
   linkAgain(recorded: RecordedShare & { grant: Uint8Array }): string | null;
+  /**
+   * Make a link to a form: what to record, and what to send. It isn't served
+   * until `serveForm`. Throws FormGrantError when this device's membership
+   * can't give what the link needs (a Viewer's, or a Manager's).
+   */
+  makeForm(spec: { path: string; view: string; expiresAt: number | null }): Promise<MadeForm>;
+  /**
+   * Serve a form link on record, this device's or another member's. Null where
+   * it can't be: nothing here answers for forms, or this device may not edit.
+   */
+  serveForm(recorded: RecordedForm): Promise<ServingForm | null>;
+  /** The value of a form link this device made, made again from its record: null when it didn't. */
+  formAgain(recorded: RecordedForm): string | null;
+  /** The `/ucan/revoke` of each delegation this device made in a form link's grant, as UCAN containers. */
+  formRevocations(recorded: Pick<RecordedForm, 'guest' | 'grant'>): Promise<Uint8Array[]>;
   /** A file in the folder changed; every share covering it tells its guest. */
   changed(path: string): void;
   /**
@@ -166,6 +237,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       entry.scope = next;
       for (const served of entry.served) served.moved(from, to);
     }
+    for (const form of forms) form.follow(from, to);
   }
 
   async function share(spec: NewShare): Promise<Share> {
@@ -283,10 +355,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       guest,
       grant,
       async revocations() {
-        const mine = (await Promise.all(containerDecode(grant).map(readDelegation))).filter(
-          (d) => d.audience === guest && d.issuer === did,
-        );
-        return Promise.all(mine.map((d) => revoke({ issuer: principal, path: [d] })));
+        return revocationsOf(grant, guest);
       },
       get on() {
         return on && !closed && !expired();
@@ -390,11 +459,193 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     });
   }
 
+  const formFragment = (recorded: RecordedForm, guestSeed: Uint8Array): { link: FormLink; fragment: string } => {
+    const link: FormLink = {
+      relay: opts.relay,
+      guestSeed,
+      grant: recorded.grant,
+      id: recorded.id,
+      expiresAt: recorded.expiresAt,
+      meet: b4a.from(recorded.meet, 'hex') as Uint8Array,
+    };
+    return { link, fragment: encodeFormLink(link) };
+  };
+
+  async function makeForm(spec: { path: string; view: string; expiresAt: number | null }): Promise<MadeForm> {
+    if (closed) throw new Error('sharing has stopped');
+    const id = b4a.toString(random(16), 'hex');
+    const guestSeed = guestSeedFor(opts.seed, id);
+    const guest = didFromPublicKey(keyPairFromSeed(guestSeed).publicKey) as Did;
+    const grant = await issueFormGrant({
+      member: principal,
+      ...(opts.membership ? { membership: await opts.membership() } : {}),
+      rootDid,
+      guest,
+      share: id,
+      expiresAt: spec.expiresAt,
+    });
+    const recorded: RecordedForm = {
+      id,
+      guest,
+      path: new ShareScope([spec.path]).paths[0]!,
+      view: spec.view,
+      expiresAt: spec.expiresAt,
+      meet: b4a.toString(random(32), 'hex'),
+      grant,
+    };
+    return { ...recorded, ...formFragment(recorded, guestSeed) };
+  }
+
+  function formAgain(recorded: RecordedForm): string | null {
+    const guestSeed = guestSeedFor(opts.seed, recorded.id);
+    if (didFromPublicKey(keyPairFromSeed(guestSeed).publicKey) !== recorded.guest) return null;
+    return formFragment(recorded, guestSeed).fragment;
+  }
+
+  /** The delegations this device made to a link's key, each revoked. */
+  async function revocationsOf(grant: Uint8Array, guest: Did): Promise<Uint8Array[]> {
+    const mine = (await Promise.all(containerDecode(grant).map(readDelegation))).filter((d) => d.audience === guest && d.issuer === did);
+    return Promise.all(mine.map((d) => revoke({ issuer: principal, path: [d] })));
+  }
+
+  const forms = new Set<ServingForm & { follow(from: string, to: string): void; done: Promise<void> }>();
+  const pool = new FormPool();
+
+  async function serveFormLink(recorded: RecordedForm): Promise<ServingForm | null> {
+    const host = opts.forms;
+    if (closed || !host) return null;
+    // What every visitor is shown first: without it none would go on.
+    const proof = async () => memberProof({ did, rootDid, cmd: SHARE_EDIT, ...(opts.membership ? { membership: await opts.membership() } : {}) });
+    if ((await proof()) === null) return null;
+    // One for the link, so a request copied from one connection is refused on the next.
+    const checker = await formChecker(
+      { rootDid, share: recorded.id, guest: recorded.guest, grant: recorded.grant, expiresAt: recorded.expiresAt },
+      opts.isRevoked ? { isRevoked: opts.isRevoked } : {},
+    );
+    let path = recorded.path;
+    let on = true;
+    let stopped = false;
+    let tellingUntil = 0;
+    const served = new Set<ServedForm>();
+    const waits = new Set<RelaySocket>();
+    const halt = new Halt();
+    const answered = () => !stopped && !closed && (recorded.expiresAt === null || now() < recorded.expiresAt) && (on || now() < tellingUntil);
+
+    const places = pool.link();
+    const rate = new Rate(FORM_BURST, FORM_RATE);
+
+    /** Wait at the relay for one visitor and serve them. Resolves as soon as one is paired, so the next wait starts then. */
+    const next = (release: () => void): Promise<'paired' | 'nobody'> =>
+      new Promise((resolve) => {
+        let socket: RelaySocket | null = null;
+        void meetAt({
+          url: opts.relay,
+          keyPair,
+          key: recorded.meet,
+          role: 'serve',
+          timeoutMs: opts.waitMs ?? 70_000,
+          handshakeMs: 10_000,
+          maxBytes: MAX_CONNECTION_BYTES,
+          onPaired: () => {
+            if (socket) waits.delete(socket);
+            resolve('paired');
+          },
+          socket: (url) => {
+            socket = opts.socket ? opts.socket(url) : new (globalThis as unknown as { WebSocket: new (u: string) => RelaySocket }).WebSocket(url);
+            waits.add(socket);
+            return socket;
+          },
+        })
+          .then(async (conn) => {
+            if (!conn) return;
+            const shown = stopped || closed ? null : await proof();
+            if (shown === null || stopped || closed) return void conn.destroy();
+            const one = serveForm({
+              connection: conn,
+              checker,
+              at: () => ({ path, view: recorded.view }),
+              proof: shown,
+              host,
+              isOn: () => on,
+              ...(opts.formTimings ? { timings: opts.formTimings } : {}),
+              now,
+            });
+            served.add(one);
+            await one.ended;
+            served.delete(one);
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (socket) waits.delete(socket);
+            release();
+            resolve('nobody');
+          });
+      });
+
+    const serving = {
+      moved(to: string) {
+        path = to;
+      },
+      follow(from: string, to: string) {
+        path = new ShareScope([path]).moved(from, to)?.paths[0] ?? path;
+      },
+      revoked() {
+        if (!on) return;
+        on = false;
+        tellingUntil = Math.min(recorded.expiresAt ?? Infinity, now() + TELL_REVOKED_MS);
+        for (const one of served) one.end('revoked');
+      },
+      stop() {
+        stopped = true;
+        halt.now();
+        places.close();
+        for (const socket of waits) {
+          try {
+            socket.close(1000);
+          } catch {
+            /* already closed */
+          }
+        }
+        for (const one of served) one.end('unavailable');
+      },
+      done: Promise.resolve(),
+    };
+    serving.done = (async () => {
+      let backoff = 1000;
+      while (answered()) {
+        const release = await places.take();
+        if (release === null) break;
+        await halt.sleep(rate.wait(now()));
+        if (!answered()) {
+          release();
+          break;
+        }
+        const started = now();
+        if ((await next(release)) === 'paired') {
+          rate.spend(now());
+          backoff = 1000;
+        } else if (now() - started < 1000 && answered()) {
+          // A relay that turned the wait down at once is down or refusing.
+          await halt.sleep(backoff);
+          backoff = Math.min(backoff * 2, 30_000);
+        }
+      }
+      await Promise.all([...served].map((one) => one.ended));
+      forms.delete(serving);
+    })();
+    forms.add(serving);
+    return serving;
+  }
+
   return {
     did,
     share,
     serve,
     linkAgain,
+    makeForm,
+    serveForm: serveFormLink,
+    formAgain,
+    formRevocations: ({ guest, grant }) => revocationsOf(grant, guest),
     changed,
     moved,
     async close() {
@@ -405,6 +656,10 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         for (const served of entry.served) served.end('offline');
         return entry.done;
       });
+      for (const form of [...forms]) {
+        form.stop();
+        ending.push(form.done);
+      }
       await Promise.all(ending);
     },
   };
@@ -418,4 +673,101 @@ async function keepServing(open: Set<ServedShare>, served: ServedShare): Promise
   open.add(served);
   void served.ended.finally(() => open.delete(served));
   if (open.size >= WINDOWS) await Promise.race([...open].map((s) => s.ended));
+}
+
+/** The places this device's form links are served in: one that is each link's own, and FORM_POOL shared between them. */
+class FormPool {
+  private shared = 0;
+  private readonly waiting = new Set<() => void>();
+
+  private freed(): void {
+    for (const look of [...this.waiting]) look();
+  }
+
+  link(): { take(): Promise<(() => void) | null>; close(): void } {
+    let own = false;
+    let open = 0;
+    let closed = false;
+    const tryTake = (): (() => void) | null => {
+      const mine = !own;
+      if (open >= FORM_CONNECTIONS || (!mine && this.shared >= FORM_POOL)) return null;
+      open++;
+      if (mine) own = true;
+      else this.shared++;
+      let held = true;
+      return () => {
+        if (!held) return;
+        held = false;
+        open--;
+        if (mine) own = false;
+        else this.shared--;
+        this.freed();
+      };
+    };
+    return {
+      take: () =>
+        new Promise((resolve) => {
+          const look = () => {
+            const release = closed ? null : tryTake();
+            if (release === null && !closed) return false;
+            this.waiting.delete(look);
+            resolve(release);
+            return true;
+          };
+          if (!look()) this.waiting.add(look);
+        }),
+      close: () => {
+        closed = true;
+        this.freed();
+      },
+    };
+  }
+}
+
+/** A token bucket: `burst` at once, then `rate` a second. */
+class Rate {
+  private tokens: number;
+  private at: number | null = null;
+  private readonly burst: number;
+  private readonly rate: number;
+  constructor(burst: number, rate: number) {
+    this.burst = burst;
+    this.rate = rate;
+    this.tokens = burst;
+  }
+  private fill(now: number): void {
+    if (this.at !== null) this.tokens = Math.min(this.burst, this.tokens + (Math.max(0, now - this.at) / 1000) * this.rate);
+    this.at = now;
+  }
+  /** How long until there is one to spend, in milliseconds. */
+  wait(now: number): number {
+    this.fill(now);
+    return this.tokens >= 1 ? 0 : Math.ceil(((1 - this.tokens) / this.rate) * 1000);
+  }
+  spend(now: number): void {
+    this.fill(now);
+    this.tokens--;
+  }
+}
+
+/** Sleeps that all end when told to. */
+class Halt {
+  private halted = false;
+  private readonly wakes = new Set<() => void>();
+  sleep(ms: number): Promise<void> {
+    if (ms <= 0 || this.halted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        this.wakes.delete(wake);
+        resolve();
+      };
+      const timer = setTimeout(wake, ms);
+      this.wakes.add(wake);
+    });
+  }
+  now(): void {
+    this.halted = true;
+    for (const wake of [...this.wakes]) wake();
+  }
 }
