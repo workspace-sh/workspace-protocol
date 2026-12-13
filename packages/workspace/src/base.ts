@@ -29,6 +29,7 @@
 // takes), SYSTEM for the JSON records above. The base is encrypted with
 // K0_org as a whole, so nothing here seals anything.
 
+import { cleanPath } from './share/paths.ts';
 import b4a from 'b4a';
 import type { RelayDescription } from './relays.ts';
 
@@ -96,8 +97,11 @@ export type SystemRecord =
   /**
    * A live share (workspace#1088): what a member shared, with whom, and how,
    * the latest one for an `id` counts. `madeBy` is the invocation's issuer.
+   * A form's (`access: 'form'`) names the table and, in `view`, the form; it
+   * always has `meet` and `grant`, and what a later record changes is where
+   * the table is.
    */
-  | { t: 'share'; id: string; scope: { kind: 'file' | 'folder'; path: string; also?: string[] }; access: 'view' | 'edit'; expiresAt: number | null; guest: Did; updatedAt: number; madeBy: Did; cid: string; meet?: string; grant?: string }
+  | { t: 'share'; id: string; scope: { kind: 'file' | 'folder'; path: string; also?: string[]; view?: string }; access: 'view' | 'edit' | 'form'; expiresAt: number | null; guest: Did; updatedAt: number; madeBy: Did; cid: string; meet?: string; grant?: string }
   | {
       t: 'unshare';
       id: string;
@@ -445,6 +449,19 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const a = await authorisedOnce(v, SHARE);
         const share = parseShare(a?.args);
         if (a === null || share === null) continue;
+        const last = [...records].reverse().find((r) => (r.t === 'share' || r.t === 'unshare') && r.id === share.id);
+        if (share.access === 'form' || (last?.t === 'share' && last.access === 'form')) {
+          // A form link is public and stays what it was made as. Any member may say where its table
+          // went; nobody turns it back on, or turns it into another kind of link.
+          if (last === undefined) {
+            // First recorded by whoever made it: a device that missed that record doesn't take a later one for it.
+            if (await grantedBy(share.grant!, a.issuer, share.guest)) await record({ t: 'share', ...share, madeBy: a.issuer, cid: a.cid });
+          }
+          else if (last.t === 'share' && sameForm(last, share) && last.scope.path !== share.scope.path) {
+            await record({ ...last, scope: { ...last.scope, path: share.scope.path }, updatedAt: share.updatedAt, cid: a.cid });
+          }
+          continue;
+        }
         await record({ t: 'share', ...share, madeBy: a.issuer, cid: a.cid });
       } else if (v.t === 'unshare' && !node.optimistic) {
         const a = await authorisedOnce(v, SHARE);
@@ -493,12 +510,46 @@ async function delegatedBy(membership: string, by: Did, did: Did, rootDid: Did):
   }
 }
 
+type ShareFields = Omit<Extract<SystemRecord, { t: 'share' }>, 't' | 'madeBy' | 'cid'>;
+
+/** Whether two records are of one form link, wherever its table is. */
+function sameForm(a: ShareFields, b: ShareFields): boolean {
+  return (
+    a.access === 'form' &&
+    b.access === 'form' &&
+    a.scope.view === b.scope.view &&
+    a.guest === b.guest &&
+    a.expiresAt === b.expiresAt &&
+    a.meet === b.meet &&
+    a.grant === b.grant
+  );
+}
+
+/** Whether a link's grant (base64) is delegations from `by` to the link's key. Its members check the rest when they serve it. */
+async function grantedBy(grant: string, by: Did, guest: Did): Promise<boolean> {
+  try {
+    const chains = await readChains(b4a.from(grant, 'base64'));
+    return chains.every((chain) => chain.at(-1)!.audience === guest && chain.at(-1)!.issuer === by);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a form's path is one file inside the workspace, written one way: an app is handed it as it is. */
+function isTablePath(path: string): boolean {
+  try {
+    return path !== '' && cleanPath(path) === path;
+  } catch {
+    return false;
+  }
+}
+
 /** A share's fields from its invocation's arguments, or null if they are not a share. */
-function parseShare(args: Record<string, unknown> | undefined): Omit<Extract<SystemRecord, { t: 'share' }>, 't' | 'madeBy' | 'cid'> | null {
+function parseShare(args: Record<string, unknown> | undefined): ShareFields | null {
   if (!args) return null;
   const { share, scope, access, expiresAt, guest, updatedAt, meet, grant } = args as Record<string, unknown>;
   if (typeof share !== 'string' || !isDid(guest) || typeof updatedAt !== 'number') return null;
-  if (access !== 'view' && access !== 'edit') return null;
+  if (access !== 'view' && access !== 'edit' && access !== 'form') return null;
   if (expiresAt !== null && typeof expiresAt !== 'number') return null;
   const sc = scope as { kind?: unknown; path?: unknown; also?: unknown } | null;
   if (!sc || (sc.kind !== 'file' && sc.kind !== 'folder') || typeof sc.path !== 'string') return null;
@@ -507,6 +558,13 @@ function parseShare(args: Record<string, unknown> | undefined): Omit<Extract<Sys
   const meetKey = typeof meet === 'string' && /^[0-9a-f]{64}$/.test(meet) ? meet : undefined;
   // The guest's grant, so the device that made the link can send it again: useless without the guest's key.
   const grantText = typeof grant === 'string' && grant.length <= 16_384 && /^[A-Za-z0-9+/]*={0,2}$/.test(grant) ? grant : undefined;
+  if (access === 'form') {
+    const view = (sc as { view?: unknown }).view;
+    // Every member serves it from the record alone, so one without all of this is not a form link.
+    if (sc.kind !== 'file' || !isTablePath(sc.path) || typeof view !== 'string' || view === '' || view.length > 256) return null;
+    if (meetKey === undefined || grantText === undefined) return null;
+    return { id: share, scope: { kind: 'file', path: sc.path, view }, access, expiresAt, guest, updatedAt, meet: meetKey, grant: grantText };
+  }
   return {
     id: share,
     scope: { kind: sc.kind, path: sc.path, ...(also ? { also } : {}) },

@@ -522,7 +522,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       { rootDid, share: recorded.id, guest: recorded.guest, grant: recorded.grant, expiresAt: recorded.expiresAt },
       opts.isRevoked ? { isRevoked: opts.isRevoked } : {},
     );
-    let path = recorded.path;
+    let path = new ShareScope([recorded.path]).paths[0]!;
     let on = true;
     let stopped = false;
     let tellingUntil = 0;
@@ -584,7 +584,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
 
     const serving = {
       moved(to: string) {
-        path = to;
+        path = new ShareScope([to]).paths[0]!;
       },
       follow(from: string, to: string) {
         path = new ShareScope([path]).moved(from, to)?.paths[0] ?? path;
