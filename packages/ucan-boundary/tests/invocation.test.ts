@@ -4,6 +4,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { encode as encodeEnvelope, sign as signEnvelope } from 'iso-ucan/envelope';
+import { CID } from 'multiformats/cid';
+
 import {
   checkInvocation,
   checkRevocation,
@@ -264,4 +267,72 @@ test('accept: a delegation the caller could never take is refused before anythin
   assert.deepEqual(refused, { ok: false, error: 'a delegation this caller does not accept' });
   await assert.rejects(readChains(containerEncode([proof.bytes], 'bytes'), { accept: () => false }), /does not accept/);
   assert.equal((await readChains(containerEncode([proof.bytes], 'bytes'), { accept: () => true })).length, 1);
+});
+
+/**
+ * An invocation as a stranger could write it: signed, its proofs not checked
+ * first as `invoke` does.
+ */
+async function unchecked(issuer: Principal, payload: { aud: Did; sub: Did; cmd: string; args?: Record<string, unknown>; prf: Awaited<ReturnType<typeof delegate>>[] }): Promise<Uint8Array> {
+  const { signature, signaturePayload } = await signEnvelope({
+    spec: 'inv',
+    signer: issuer._signer,
+    payload: {
+      iss: issuer.did(),
+      sub: payload.sub,
+      aud: payload.aud,
+      cmd: payload.cmd,
+      args: payload.args ?? {},
+      nonce: crypto.getRandomValues(new Uint8Array(12)),
+      exp: now() + 30,
+      prf: payload.prf.map((d) => CID.parse(d.cid)),
+    },
+  } as never);
+  return containerEncode([encodeEnvelope({ signature, signaturePayload }), ...payload.prf.map((d) => d.bytes)], 'bytes');
+}
+
+// Evaluating a policy can be made slow, so who may have one evaluated matters.
+// The policy here is one no arguments satisfy: the error says whether it was.
+const NEVER = [['==', '.never', 1]];
+const EVALUATED = /invalid arguments/;
+
+test('a stranger’s policy is never evaluated: their chain is refused for where it starts', async () => {
+  const { root, other, guest } = await people();
+  const own = await delegate({ issuer: other, audience: other.did(), subject: other.did(), cmd: '/workspace', policy: NEVER, expiration: null });
+  for (const sub of [root.did(), other.did()]) {
+    const result = await checkInvocation(await unchecked(other, { aud: guest.did(), sub, cmd: '/workspace/connect', prf: [own] }), {
+      audience: guest.did(),
+      subject: root.did(),
+      cmd: '/workspace/connect',
+    });
+    assert.ok(!result.ok);
+    assert.doesNotMatch(result.error, EVALUATED);
+    assert.match(result.error, sub === root.did() ? /was not issued by/ : /is about/);
+  }
+});
+
+test('a policy added below someone’s real delegation is not evaluated for a command that delegation doesn’t cover', async () => {
+  const { root, guest, other } = await people();
+  const read = await delegate({ issuer: root, audience: guest.did(), subject: root.did(), cmd: '/workspace/files/read/form', expiration: null });
+  const hop = await delegate({ issuer: guest, audience: guest.did(), subject: root.did(), cmd: '/workspace', policy: NEVER, expiration: null });
+  const result = await checkInvocation(await unchecked(guest, { aud: other.did(), sub: root.did(), cmd: '/workspace/files/read/connect', prf: [read, hop] }), {
+    audience: other.did(),
+    subject: root.did(),
+    cmd: '/workspace/files/read/connect',
+  });
+  assert.ok(!result.ok);
+  assert.match(result.error, /does not cover/);
+});
+
+test('noArgs: a delegation narrowed by an argument can’t be used for a command that takes none', async () => {
+  const { root, guest, other } = await people();
+  const link = await delegate({ issuer: root, audience: guest.did(), subject: root.did(), cmd: '/workspace/files/read', policy: [['==', '.share', 's1']], expiration: null });
+  const cmd = '/workspace/files/read/connect';
+  const opts = { audience: other.did(), subject: root.did(), cmd, noArgs: true };
+  const named = await checkInvocation(await unchecked(guest, { aud: other.did(), sub: root.did(), cmd, args: { share: 's1' }, prf: [link] }), opts);
+  assert.ok(!named.ok);
+  assert.match(named.error, /takes no arguments/);
+  const bare = await checkInvocation(await unchecked(guest, { aud: other.did(), sub: root.did(), cmd, prf: [link] }), opts);
+  assert.ok(!bare.ok);
+  assert.match(bare.error, EVALUATED);
 });

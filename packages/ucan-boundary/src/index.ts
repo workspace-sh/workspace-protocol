@@ -762,6 +762,13 @@ export interface CheckInvocationOptions {
   readonly maxTtl?: number;
   /** Refuses a container holding a delegation this caller could never accept, before anything in it is checked. */
   readonly accept?: AcceptDelegation;
+  /**
+   * The command takes no arguments, so one that has any is refused. A
+   * delegation narrowed by a policy on an argument (a live share's, on
+   * `.share`) then can't be used for it: the argument that would satisfy the
+   * policy isn't allowed, and without it the policy refuses.
+   */
+  readonly noArgs?: boolean;
 }
 
 export type InvocationCheck =
@@ -776,6 +783,35 @@ export type InvocationCheck =
   | { ok: false; error: string };
 
 /**
+ * Why an invocation's proofs can't be a chain from the subject to its issuer for
+ * the command, or null if they can: who issued each, to whom, about what. Asked
+ * before the library evaluates a policy. It evaluates each as it walks, so a
+ * chain from someone else's root would have its policies, which may be written
+ * to be slow (a `like` with many `*`), run before it was refused. With this
+ * asked first, and every signature checked before any policy, the only policies
+ * run are ones signed by somebody the subject's own chain reached.
+ */
+function misaligned(invocation: Uint8Array, delegations: ReadonlyMap<string, Delegation>, opts: CheckInvocationOptions): string | null {
+  const { subject, cmd } = opts;
+  const { payload } = decodeEnvelope({ envelope: invocation }) as unknown as { payload: { iss: string; sub: string; cmd: string; args: object; prf: CID[] } };
+  if (payload.sub !== subject) return `the invocation is about ${payload.sub}, not ${subject}`;
+  if (payload.cmd !== cmd) return `the invocation is ${payload.cmd}, not ${cmd}`;
+  if (opts.noArgs && Object.keys(payload.args).length > 0) return `${cmd} takes no arguments, and the invocation has ${Object.keys(payload.args).join(', ')}`;
+  const issuer = parseDid(payload.iss).did;
+  if (issuer === subject) return null;
+  let holder: string = subject;
+  for (const cid of payload.prf) {
+    const d = delegations.get(cid.toString());
+    if (d === undefined) return `proof ${cid.toString()} is not in the container`;
+    if (parseDid(d.iss.toString()).did !== holder) return `proof ${cid.toString()} breaks the chain: it was not issued by ${holder}`;
+    if ((d.sub ?? null) !== null && d.sub !== subject) return `proof ${cid.toString()} is about another subject`;
+    if (!commandCovers(d.cmd, cmd)) return `proof ${cid.toString()} is for ${d.cmd}, which does not cover ${cmd}`;
+    holder = parseDid(d.aud).did;
+  }
+  return holder === issuer ? null : `the proofs do not reach the issuer, ${issuer}`;
+}
+
+/**
  * Check a container holding one invocation and its proofs: everything UCAN
  * Invocation 1.0 asks (signatures, the chain's alignment, command coverage,
  * each policy against the args, time bounds, revocation, replay), then that it
@@ -784,6 +820,8 @@ export type InvocationCheck =
 export async function checkInvocation(container: Uint8Array | string, opts: CheckInvocationOptions): Promise<InvocationCheck> {
   try {
     const { invocation, delegations } = await unpack(container, opts.accept);
+    const wrong = misaligned(invocation, delegations, opts);
+    if (wrong !== null) return { ok: false, error: wrong };
     const now = opts.now ?? Math.floor(Date.now() / 1000);
     const inv = await Invocation.from({
       bytes: invocation,
@@ -801,8 +839,6 @@ export async function checkInvocation(container: Uint8Array | string, opts: Chec
     } as unknown as Parameters<typeof Invocation.from>[0]);
     const proofs = inv.delegations.map(delegated);
     const result = invoked(inv, proofs);
-    if (result.subject !== opts.subject) return { ok: false, error: `the invocation is about ${result.subject}, not ${opts.subject}` };
-    if (result.cmd !== opts.cmd) return { ok: false, error: `the invocation is ${result.cmd}, not ${opts.cmd}` };
     // The library checks a powerline proof's subject against the invocation's; the root of a chain must be the subject itself.
     const holders = proofs.length === 0 ? [result.issuer] : [proofs[0]!.issuer, ...proofs.map((p) => p.audience)];
     return { ok: true, invocation: result, holders, proofs: proofs.map((p) => p.cid) };

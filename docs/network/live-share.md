@@ -466,7 +466,12 @@ A share connection is never handed to the workspace's gate or to
 replication. The only channel the sharing device opens on it is the share
 protocol: a guest that opens `hypercore/alpha`, or a workspace's auth or
 request channel, gets no answer. The guest's key is not a member, and its
-meeting key is not one any member's device waits under.
+meeting key is not one any member's device waits under. Nor does the
+workspace's gate admit it on a connection of its own: connecting takes no
+arguments, and the grant's policy refuses without `share`
+([`permissions-model.md`](../permissions/permissions-model.md) § Topic-layer).
+The key can't pass its grant on either: a request holding a delegation the
+link's key signed is refused before it is checked.
 
 ## How a share ends
 
