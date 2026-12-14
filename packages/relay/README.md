@@ -52,6 +52,7 @@ Limits, set by environment variable (Cloudflare: `[vars]` or `--var`):
 | Variable | Default |
 |---|---|
 | `RELAY_WAIT_MS` | 60000 (one minute) |
+| `RELAY_SERVE_WAIT_MS` | 1800000 (30 minutes: a device serving a key, while it keeps its heartbeat) |
 | `RELAY_MAX_WAITING` | 16 (devices waiting to serve one key at once, and as many to reach it) |
 | `RELAY_MAX_FRAME_BYTES` | 1 MiB |
 | `RELAY_MAX_MEETING_BYTES` | 512 MiB |
@@ -85,8 +86,14 @@ does not trust. That holds only if devices do their part:
 - **The relay stores nothing it relays.** The Cloudflare adapter keeps
   per-connection counters in memory and in the socket attachment, and, for
   a served key, which of its meetings are waiting and since when. That entry
-  goes when the meeting pairs or ends, and in any case after twice the wait
+  goes when the meeting pairs or ends, and in any case soon after the wait
   limit.
+- **What the Cloudflare adapter counts.** Sums for each day, kept 31 days, and
+  since it began: connections by how they ended, how many met, how long, and
+  how many bytes. While a connection is open it also has an entry under a
+  random name, saying only what it is for (a device pairing, a device serving
+  a key, or a visitor) and whether it met the other side. The entry goes when
+  the connection closes. No key, address or device is in any of these.
 
 ## Known gaps
 

@@ -4,6 +4,8 @@
 export interface DayTotals {
   outcomes: Partial<Record<string, number>>;
   met: number;
+  /** Visitors who met a device. Absent from days kept before the relay counted them. */
+  visits?: number;
   waitedMs: number;
   connectedMs: number;
   bytes: number;
@@ -14,6 +16,7 @@ export function sumTotals(days: DayTotals[]): DayTotals {
   for (const d of days) {
     for (const [k, n] of Object.entries(d.outcomes)) t.outcomes[k] = (t.outcomes[k] ?? 0) + (n ?? 0);
     t.met += d.met;
+    if (d.visits !== undefined) t.visits = (t.visits ?? 0) + d.visits;
     t.waitedMs += d.waitedMs;
     t.connectedMs += d.connectedMs;
     t.bytes += d.bytes;
@@ -94,6 +97,15 @@ export function glance(t: DayTotals): Block[] {
       word: meetings > 0 ? 'Working' : 'Idle',
       meaning: 'Times two devices that could not reach each other directly were connected through the relay.',
     },
+    ...(t.visits === undefined
+      ? []
+      : [{
+          label: 'Share link visits',
+          value: t.visits.toLocaleString('en-GB'),
+          state: (t.visits > 0 ? 'good' : 'idle') as State,
+          word: t.visits > 0 ? 'Opened' : 'None',
+          meaning: 'Times a share link was opened in a browser and a device answered. These are part of the devices connected.',
+        }]),
     {
       label: 'Time connected',
       value: duration(t.connectedMs / 2),
@@ -132,12 +144,13 @@ export function glance(t: DayTotals): Block[] {
   ];
 }
 
-/** Devices connected to the relay at one moment. */
+/** Connections open at the relay at one moment, by what they are for (the relay's own counts). */
 export interface Active {
-  /** Connected to another device through it. */
-  met: number;
-  /** Waiting for another device, or for a visitor to a link. */
-  waiting: number;
+  devices: number;
+  devicesWaiting: number;
+  visitors: number;
+  visitorsWaiting: number;
+  linksReady: number;
 }
 
 export interface AllTime {
@@ -149,20 +162,35 @@ export interface AllTime {
 const count = (n: number) => n.toLocaleString('en-GB');
 
 export function nowBlocks(a: Active): Block[] {
+  const pairs = Math.ceil(a.devices / 2);
   return [
     {
-      label: 'Active connections',
-      value: count(a.met + a.waiting),
-      state: a.met + a.waiting > 0 ? 'good' : 'idle',
-      word: a.met + a.waiting > 0 ? 'Open' : 'None',
-      meaning: 'Connections open to the relay right now. One device can have several: one for each link it answers, and one for each device it is trying to reach.',
+      label: 'Between devices',
+      value: count(pairs),
+      state: pairs > 0 ? 'good' : 'idle',
+      word: pairs > 0 ? 'Connected' : 'None',
+      meaning: "Pairs of your workspaces' devices talking through the relay. Devices that reach each other directly don't use it, so they aren't counted here.",
     },
     {
-      label: 'In use',
-      value: count(a.met),
-      state: a.met > 0 ? 'good' : 'idle',
-      word: a.met > 0 ? 'Connected' : 'Idle',
-      meaning: `How many of those are passing data to the other side. The other ${count(a.waiting)} are waiting for a device or a visitor.`,
+      label: 'On share links',
+      value: count(a.visitors),
+      state: a.visitors > 0 ? 'good' : 'idle',
+      word: a.visitors > 0 ? 'Visiting' : 'Nobody',
+      meaning: 'Share links open in a browser. Someone with two tabs open counts twice.',
+    },
+    {
+      label: 'Links ready',
+      value: count(a.linksReady),
+      state: a.linksReady > 0 ? 'good' : 'idle',
+      word: a.linksReady > 0 ? 'Answering' : 'None',
+      meaning: 'Devices standing by to answer a share link, counted once for each link. Two devices ready for the same link count as two.',
+    },
+    {
+      label: 'Looking for someone',
+      value: count(a.devicesWaiting + a.visitorsWaiting),
+      state: a.visitorsWaiting > 0 ? 'watch' : 'normal',
+      word: a.visitorsWaiting > 0 ? `${count(a.visitorsWaiting)} on a link` : 'Waiting',
+      meaning: 'Devices trying one that is offline, and visitors whose link nobody is answering.',
     },
   ];
 }
@@ -170,8 +198,8 @@ export function nowBlocks(a: Active): Block[] {
 export function allTimeBlocks(t: DayTotals): Block[] {
   const ended = Object.values(t.outcomes).reduce<number>((n, k) => n + (k ?? 0), 0);
   return [
-    { label: 'Connections', value: count(ended), state: 'normal', word: 'Ended', meaning: 'Every connection made to the relay and since closed. Most are a link or device waiting, then asking again.' },
-    { label: 'Devices connected', value: count(Math.floor(t.met / 2)), state: 'normal', word: 'Total', meaning: 'Times two devices, or a visitor and a device, were connected through the relay.' },
+    { label: 'Connections', value: count(ended), state: 'normal', word: 'Total', meaning: 'Every connection made to the relay and since closed. Most are a device waiting, then asking again.' },
+    { label: 'Two sides met', value: count(Math.floor(t.met / 2)), state: 'normal', word: 'Times', meaning: 'How often two devices, or a visitor and a device, were connected through the relay.' },
     { label: 'Time connected', value: duration(t.connectedMs / 2), state: 'normal', word: 'Total', meaning: 'How long those stayed open, added together.' },
     { label: 'Data relayed', value: bytesText(t.bytes), state: 'normal', word: 'Encrypted', meaning: 'Everything passed between them. The relay cannot read it.' },
   ];

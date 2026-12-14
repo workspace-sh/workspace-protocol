@@ -38,8 +38,12 @@ function showCurrency(): void {
 
 function draw(): void {
   if (failure !== undefined) main.innerHTML = problem(data?.email, failure);
-  else if (data) main.innerHTML = view(data, period, plan);
-  else return;
+  else if (data) {
+    // Parts the reader has opened stay open when a switch redraws the page.
+    const open = [...main.querySelectorAll<HTMLDetailsElement>('details[id][open]')].map((d) => d.id);
+    main.innerHTML = view(data, period, plan);
+    for (const id of open) document.getElementById(id)?.setAttribute('open', '');
+  } else return;
   showCurrency();
 }
 
