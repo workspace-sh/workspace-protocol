@@ -390,20 +390,20 @@ Someone who only waits under the key, with no chain to show, gets nothing a
 visitor typed, but can still be in the way: the visitors paired with them have
 to try again, or are told the form is closed when it isn't.
 
-**View and edit links have the same gap, and it is open by default.** Their
-guest takes whichever device answers, so the relay's operator could answer in
-a member's place, show files of its own making and take what the guest
-writes. (The person a view or edit link was sent to can also wait under its
-key, but only they open it.) The member now shows its chain with `ready`:
-for `/workspace/files/read` on a view link, `/workspace/files/edit` on an
-edit link. `connect(link, { requireMember: true })` checks it, as above,
-before the link counts as open. It is off by default, because a member on an
-older version shows nothing and would be refused. Turning it on needs:
+**View and edit links are checked the same way.** Their guest takes only a
+device that proves it is a member: the member shows its chain with `ready`,
+for `/workspace/files/read` on a view link and `/workspace/files/edit` on an
+edit link, and `connect` checks it before the link counts as open. Without
+the check, the relay's operator could answer in a member's place, show files
+of its own making and take what the guest writes. (The person a view or edit
+link was sent to can also wait under its key, but only they open it.)
+`connect(link, { requireMember: false })` turns the check off, for tests.
 
-- every member that serves links to be updated, as the guest can't choose
-  which it is paired with;
-- edit links to be served by members who can edit. A Viewer's device serves
-  them today, and has no chain to show for it.
+A device answers only the links its membership lets it prove: a Viewer's
+serves view links and not edit links, as every guest would refuse it. It asks
+its membership again every minute, so a Viewer made a Collaborator starts
+answering edit links. A member on a version from before the check shows
+nothing, and its guests refuse it.
 
 A link made before meeting keys reaches the sharing device under that
 device's own key, which is proof already.

@@ -208,10 +208,8 @@ would hold the encrypted logs without the key to read them, have no authority
 of its own, and be something anyone can run. Until one exists, a change reaches
 a device only while another device that has it is online.
 
-Two known gaps: the runtime does not run in a browser or on Windows (both are
-stubs), and a view or edit link's page can check that the device answering is a
-member, but does not unless told to (see
-[live share](./docs/network/live-share.md)).
+One known gap: the runtime does not run in a browser or on Windows (both are
+stubs).
 
 ## Documentation
 

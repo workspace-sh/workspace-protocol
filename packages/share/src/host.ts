@@ -213,6 +213,12 @@ const random = (n: number) => {
   return out as Uint8Array;
 };
 
+/** Wait up to `ms`, less if `still` turns false first. */
+async function rest(ms: number, still: () => boolean): Promise<void> {
+  const until = Date.now() + ms;
+  while (still() && Date.now() < until) await new Promise((r) => setTimeout(r, Math.min(1000, until - Date.now())));
+}
+
 /** How long a turned-off link is still answered, to say it was turned off. */
 const TELL_REVOKED_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -225,16 +231,23 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   const live = new Set<{ scope: ShareScope; served: Set<ServedShare>; stop(): void; done: Promise<void> }>();
   let closed = false;
 
-  /** This device's chain as a member that may do what an `access` link gives: what a guest checks to know who answered. */
-  async function proofFor(access: Access): Promise<{ proof?: Uint8Array }> {
-    const proof = await memberProof({
+  /**
+   * This device's chain as a member that may do what an `access` link gives:
+   * what a guest checks to know who answered. Null when its membership doesn't
+   * give it (a Viewer's, for an edit link), and then it doesn't answer the
+   * link at all, as every guest would refuse it.
+   */
+  async function proofFor(access: Access): Promise<Uint8Array | null> {
+    return memberProof({
       did,
       rootDid,
       cmd: access === 'edit' ? SHARE_EDIT : SHARE_READ,
       ...(opts.membership ? { membership: await opts.membership() } : {}),
     }).catch(() => null);
-    return proof === null ? {} : { proof };
   }
+
+  /** How long a device that can't answer a link waits before asking its membership again. */
+  const UNPROVEN_WAIT_MS = 60_000;
 
   /** A file in the folder changed: every share covering it tells its guest. */
   function changed(path: string): void {
@@ -316,6 +329,12 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     entry.done = (async () => {
       let backoff = 1000;
       while (answered()) {
+        // A device that can't prove it may give what the link gives doesn't wait for its guest.
+        const proof = await proofFor(spec.access);
+        if (proof === null) {
+          await rest(UNPROVEN_WAIT_MS, answered);
+          continue;
+        }
         const started = now();
         const conn = await meetAt({
           url: opts.relay,
@@ -337,10 +356,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           continue;
         }
         backoff = 1000;
-        const proof = await proofFor(spec.access);
         const served = serveShare({
           connection: conn,
-          ...proof,
+          proof,
           fs: opts.fs,
           id,
           paths: entry.scope.paths,
@@ -415,6 +433,12 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     entry.done = (async () => {
       let backoff = 1000;
       while (answered()) {
+        // A device that can't prove it may give what the link gives doesn't wait for its guest.
+        const proof = await proofFor(recorded.access);
+        if (proof === null) {
+          await rest(UNPROVEN_WAIT_MS, answered);
+          continue;
+        }
         const started = now();
         const conn = await meetAt({
           url: opts.relay,
@@ -434,10 +458,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           continue;
         }
         backoff = 1000;
-        const proof = await proofFor(recorded.access);
         const served = serveShare({
           connection: conn,
-          ...proof,
+          proof,
           fs: opts.fs,
           id: recorded.id,
           paths: entry.scope.paths,
