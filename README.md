@@ -1,282 +1,237 @@
 # Workspace Protocol
 
-The specification, still in flight, and reference implementation of
-Workspace's peer-to-peer data and permissions layer: a `.workspace`
-portable bundle format, a `workspace://` URI scheme for discovery, and
-the permissions layer that sits underneath.
+The specification and reference implementation of Workspace's peer-to-peer
+layer: how a folder of documents syncs between people's devices without a
+server holding it, who may read and change it, and how it is addressed.
 
-It began as a research spike (this repository was `workspace-p2p-spike`)
-asking whether Hypercore would do. The answer was yes; the work since
-has been designing and implementing the layers above it. Some of it is
-still exploration, and says so (the documents marked as spikes).
+Built on [Hypercore, Autobase and Hyperswarm](https://github.com/holepunchto)
+for data and connections, and [UCAN 1.0](https://github.com/ucan-wg/spec) for
+permissions.
 
----
+**Pre-alpha.** The code works and is tested, but it has had no security
+review, the packages are not published, and formats and wire protocols change
+without notice.
 
-## The two concepts that matter
+## The two ideas that matter
 
-### `.workspace` — the folder is the unit
+### The folder is the unit
 
-A `.workspace` is a folder (or an archive of one) that contains a
-collection of files plus the metadata needed to sync them and enforce
-access between peers. The folder *is* the workspace. Sharing is a
-file-system operation: copy it to a USB stick, AirDrop it, drop it on
-a NAS, attach it to an email.
+A `.workspace` is a normal folder. Documents sit in it as plain files that any
+editor opens. A hidden `.workspace/` directory inside holds what sync needs:
+a manifest signed by the workspace's root key, a sealed envelope for each
+invited device, and the encrypted logs. Copying the folder copies the
+workspace, history included.
 
-What's on disk is already safe to share — public files appear in
-plaintext, tier-gated content lives only as encrypted bytes inside
-`.workspace/`, and per-recipient bootstrap envelopes are sealed to
-their intended DIDs. Copy-paste sharing does not leak. No "export"
-step is needed for safety.
+The documents themselves are not encrypted on disk: whoever is handed a copy of
+the folder can read them. Only a device with an envelope can open the logs.
 
-### `workspace://` — the URI
+### `workspace://` is the address
 
-The same workspace, addressable by URL. Encodes the bootstrap metadata
-(workspace ID, root DID, Hyperswarm topic, attestation) compactly
-enough to embed in a chat message, a QR code, or a webpage. Tap it on
-any platform that has the Workspace app installed; the app opens,
-validates the attestation, asks the user to confirm, joins the swarm.
+```
+workspace://v1/<id>                   the workspace
+workspace://v1/<id>#invite=<code>     an invite to it
+```
 
-This is the magnet-link analogue: tiny, URL-shareable, leaks nothing
-sensitive, the actual content lives in the swarm.
+The id is the workspace's root public key. The plain address grants nothing: a
+device opening it needs a grant already made for it, or asks to join. An invite
+link is a secret, and lets in whoever holds it.
 
-Together, the folder form and the URI form are the two ways a
-workspace gets distributed and discovered. They carry the same
-underlying metadata; one is a file, one is a URL; both lead to the
-same place.
+## What it does
 
-See [`docs/format/workspace-format.md`](./docs/format/workspace-format.md) for the
-full format spec.
+**Sync.** Each writing device appends to its own log, and Autobase orders all
+of them the same way on every device, including work done offline. Every entry
+records which device wrote it. Entries are bytes to these packages; the
+application decides what they mean.
 
----
+**Documents, tables and files.** In the Workspace app, a document entry holds
+the whole document. When two devices edit it without seeing each other's
+change, the later one in the agreed order takes the path and the other is kept
+beside it as a conflict copy. A `.table` entry holds only what changed, and
+every device replays those changes in order. Images and other files, up to
+256 MiB, go in a separate encrypted log on the device that adds them, with a
+reference in the main log.
+
+**Permissions.** Every grant is a UCAN delegation that chains back to the
+workspace's root key. Admitting a member, changing a role, becoming a writer or
+making a share link is a signed invocation, and every device checks it against
+that chain before applying it. A member is a Collaborator, who reads and
+writes, or a Viewer, who reads (`editor` and `viewer` in the code).
+
+**Joining.** A device gets in by an invite link (one use and seven days unless
+set otherwise), by asking (both people compare a six-digit code and an admin
+accepts), or by its ID. A member checks each connection before replicating
+anything over it.
+
+**Removal.** Revoking a member ends its connections as each device learns of
+it, and its later writes are refused. What it already received stays with it.
+
+**Encryption.** Connections are encrypted end to end with Noise. The document
+and file logs are encrypted wherever they are kept, with one key for the whole
+workspace, which each envelope seals to one device.
+
+**Share links.** A live share opens a file or folder in a browser, to view or
+to edit, with no account and no membership. Any member device online serves it
+through a relay. No server keeps a copy, and the link works only while a member
+is online. Each link is for one person. A form link is for many: they see a
+form's questions and add an answer, and nothing else of the table. The browser
+side is a library here; the page itself is not in this repository.
+
+**The relay.** Two devices that can't connect directly, or a browser and a
+device, meet at a relay that passes encrypted bytes it can't read. It runs as a
+plain Node process or on Cloudflare Workers, and anyone can run one.
+
+**Actions.** Small sandboxed functions kept in a Markdown, JSON Canvas or
+`.table` document. An action reaches the network or a file only through its
+host, within what it declares and the device has granted. The engine is in Rust.
+
+## What it doesn't hide
+
+This is about owning data, not about anonymity. Peers, the DHT and any relay
+see IP addresses and when devices are online. Anyone with a workspace's address
+can find its devices on the network, though not read from them. See the
+[threat model](./docs/security/threat-model.md).
 
 ## Quick start
 
-Three escalating ways to see this working, smallest first.
-
-### 1. Verify the install (no network)
+Needs Node 22.6 or later, and npm.
 
 ```sh
 git clone https://github.com/workspace-sh/workspace-protocol.git
 cd workspace-protocol
 npm install
 npm run typecheck
-npm run test
+npm test -w @workspace.sh/workspace
 ```
 
-All tests pass in-process — cryptographic primitives, UCAN delegation
-chains, bundle round-trip, and Hypercore replication through a direct
-duplex pipe. No network, no external dependencies.
+`npm test` runs every package. The tests for `@workspace.sh/actions` also need
+the Rust engine's [Node binding](./crates/actions-node/README.md) built first.
 
-### 2. Run the small-org demo (still no network)
+Two demos that stay on the local machine:
 
 ```sh
-npm -w @workspace.sh/p2p-spike-node run demo:acme
+# Three members and an outsider, over in-process pipes
+npm run demo:acme -w @workspace.sh/p2p-spike-node
+
+# Create, invite, open and sync with the SDK, over a private DHT
+npm run demo:workspace -w @workspace.sh/p2p-spike-node
 ```
 
-Three "Acme" members — Alice, Bob, Carol — share a workspace. Alice
-creates a `.workspace/` bundle with envelopes for Bob and Carol; the
-data log carries content sealed under `K0_org`. Bob and Carol unwrap
-their envelopes and decrypt. Eve (no envelope, no key) cannot. Runs
-in one process via direct pipes — ~20ms end-to-end, deterministic,
-doesn't touch the network.
-
-### 3. Run the same demo over a real swarm, isolated in a container
-
-For exercising the actual Hyperswarm transport without touching the
-host network:
-
-```sh
-# One-time: install a container runtime (Colima is fully FOSS)
-brew install colima docker
-
-# Per session: start the runtime
-colima start
-
-# Per run: build + run the demo. Brings up the bootstrap first
-# (via compose dependency), runs acme against it, auto-exits when
-# acme finishes.
-docker compose up --build --abort-on-container-exit acme
-
-# Per session: stop the runtime when you're done with all containers
-colima stop
-```
-
-The bootstrap and peer process each run in their own container on a
-private bridge network. Nothing leaves the bridge. Hard memory + CPU
-caps protect against runaway processes. See
-[`docker/README.md`](./docker/README.md) for the runtime options —
-Colima recommended (fully FOSS); OrbStack and Docker Desktop work
-identically with the same compose file.
-
-### Building against the SDK
-
-The app codes against `@workspace.sh/workspace` — one object over the
-proven primitives:
+### Using the SDK
 
 ```ts
 import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 import { Workspace } from '@workspace.sh/workspace';
 
-const ws = await Workspace.create({ createRuntime, folder: 'Acme.workspace', name: 'Acme' });
-await ws.invite(bobDid);
+// The device that makes the workspace. Seeds are 32 random bytes the app keeps.
+const ws = await Workspace.create({
+  createRuntime, folder: 'Acme.workspace', storage: 'store-a', rootSeed, identitySeed,
+});
 await ws.write(new TextEncoder().encode('hello'));
-ws.on('change', render);
+await ws.invite(otherDid);
 
-// on another device, after receiving the folder:
-const ws2 = await Workspace.open({ createRuntime, folder: 'Acme.workspace', identitySeed });
+// Another device, given a copy of the folder.
+const other = await Workspace.open({
+  createRuntime, folder: 'Acme.workspace', storage: 'store-b', identitySeed: otherSeed,
+});
+other.on('change', async () => console.log(await other.entries()));
 ```
 
-`npm -w @workspace.sh/p2p-spike-node run demo:workspace` runs this
-end-to-end over a private swarm — the same flow as the hand-wired
-`acme-org-live` demo, in ~10 lines.
-
-### Other test paths
-
-- `npm -w @workspace.sh/p2p-spike-node run smoke` — verifies the live
-  Hyperswarm DHT works (needs internet)
-- `npm -w @workspace.sh/p2p-spike-node run demo:end-to-end` — bundle +
-  topic + replication over the live public DHT
-- `npm -w @workspace.sh/p2p-spike-node run demo:bootstrap` +
-  `demo:acme:live` — same as the container demo but on the bare host
-- `npm -w @workspace.sh/p2p-spike-node run demo:key-delivery` /
-  `demo:topic-auth` — the #9 / #10 flows in isolation
-
-See [`apps/node/README.md`](./apps/node/README.md) for the full
-testing-mode matrix.
-
-npm-only — Bun doesn't compose cleanly with `react-native-macos`.
-
----
-
-## Status
-
-| | |
-|---|---|
-| Node runtime — Hypercore + Hyperswarm | done |
-| IPC layer — JSON-RPC over stdio | done |
-| macOS TurboModule — NSTask spawning | done |
-| Permissions layer — wrap primitive | implemented |
-| Permissions layer — UCAN delegation boundary | implemented |
-| Permissions layer — root attestation | implemented |
-| Permissions layer — bootstrap envelopes | implemented |
-| Permissions layer — transparent log encryption (`encryptedLog`) | implemented |
-| Workspace SDK facade (`@workspace.sh/workspace`) | v1 implemented (single-writer; Autobase + doc model pending) |
-| Live key delivery log ([#9](https://github.com/workspace-sh/workspace-protocol/issues/9)) | implemented (polish pending) |
-| Topic-layer authentication ([#10](https://github.com/workspace-sh/workspace-protocol/issues/10)) | implemented (topic rotation pending) |
-| `workspace://` URI scheme + `.workspace` format + discovery | designed (specs locked); see [`docs/`](./docs/) |
-| Autobase wrapper ([#11](https://github.com/workspace-sh/workspace-protocol/issues/11)) | pending |
-| `.workspace` folder + archive shape ([#24](https://github.com/workspace-sh/workspace-protocol/issues/24)) | designed; implementation pending |
-| DNS / `.well-known` discovery ([#25](https://github.com/workspace-sh/workspace-protocol/issues/25)) | designed; implementation pending |
-| Layered peer discovery (local / LAN / WAN) | designed; only WAN implemented |
-| Lighthouse — trusted always-on node | concept; post-spike, separate repo |
-| Mobile path ([#6](https://github.com/workspace-sh/workspace-protocol/issues/6)) | separate workstream |
-
-Permissions epic: [#5](https://github.com/workspace-sh/workspace-protocol/issues/5).
-Active development on [`feat/permissions-layer`](https://github.com/workspace-sh/workspace-protocol/tree/feat/permissions-layer)
-(PR #22). 65 tests green across three packages; typecheck clean.
-
----
+Without a `bootstrap` option, both devices use the public Hyperswarm DHT.
 
 ## How the layers fit
 
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│  .workspace folder / workspace:// URI                               │  ← Portable / discoverable
-├─────────────────────────────────────────────────────────────────────┤
-│  Bootstrap envelopes + bundled manifest + root attestation          │  ← @workspace.sh/portable-bootstrap
-├─────────────────────────────────────────────────────────────────────┤
-│  UCAN 1.0 delegations (issue, validate, serialise) via iso-ucan     │  ← @workspace.sh/ucan-boundary
-├─────────────────────────────────────────────────────────────────────┤
-│  Wrap primitive + root attestation + did:key encode/decode          │  ← @workspace.sh/p2p-runtime (crypto)
-├─────────────────────────────────────────────────────────────────────┤
-│  Hypercore logs + Hyperswarm topics + NSTask IPC                    │  ← @workspace.sh/p2p-runtime (sync)
-└─────────────────────────────────────────────────────────────────────┘
-```
+| Layer | Package |
+|---|---|
+| Sharing application: holds share links open and serves them | `@workspace.sh/share` |
+| Workspace: create, join, write, members, live shares | `@workspace.sh/workspace` |
+| Manifest, envelopes, grants, invites, revocations | `@workspace.sh/portable-bootstrap` |
+| UCAN delegations, invocations and revocation | `@workspace.sh/ucan-boundary` |
+| Logs, swarm, relay client, encryption, `did:key` | `@workspace.sh/p2p-runtime` |
 
-Each layer composes on the one below. Files in `.workspace/` are
-self-contained at rest; the URI form is a pointer the app resolves.
-The cryptographic substrate is the same regardless of how the
-workspace was distributed.
-
----
+The relay stands apart: devices and browsers connect to it, and it depends on
+none of these.
 
 ## Repository layout
 
 ```
-.
-├── README.md                            ← you are here
-├── FINDINGS.md                          ← spike outcomes + extraction checklist
-├── docs/
-│   ├── workspace-format.md              ← .workspace on-disk format spec
-│   ├── uri-scheme.md                    ← workspace:// URI scheme
-│   ├── discovery.md                     ← DNS TXT + .well-known/workspace
-│   ├── discovery-layers.md              ← local-first / LAN / WAN peer discovery
-│   ├── lighthouse.md                    ← trusted always-on node concept
-│   ├── identity-recovery.md             ← device linking, recovery, key rotation
-│   ├── permissions-model.md             ← UCAN + Hypercore protocol design
-│   ├── threat-model.md                  ← what Workspace protects (and doesn't)
-│   ├── risks.md                         ← where this could fail and what we're doing
-│   ├── ucan-prior-research.md           ← UCAN library notes from earlier spike
-│   └── adr/                             ← architecture decision records
-│       ├── 0001-ucan-library.md         ← superseded: UCAN 1.0 via iso-ucan
-│       └── 0002-autobase-merge-strategy.md ← per-format LWW over Autobase
-├── packages/
-│   ├── p2p-runtime/                     ← @workspace.sh/p2p-runtime
-│   │   └── src/
-│   │       ├── types.ts                 ← P2PRuntime, Log, Did, TopicId, LogKey
-│   │       ├── runtime.{node,ios,android,macos,web,windows}.ts
-│   │       ├── did.ts                   ← did:key encode/decode (ed25519)
-│   │       ├── wrap.ts                  ← X25519 ECDH sealed envelopes
-│   │       └── attestation.ts           ← root attestation sign/verify
-│   ├── ucan-boundary/                   ← @workspace.sh/ucan-boundary
-│   │   └── src/index.ts                 ← every UCAN library call lives here
-│   ├── portable-bootstrap/              ← @workspace.sh/portable-bootstrap
-│   │   └── src/
-│   │       ├── index.ts                 ← createBundle / consumeBundle / createEnvelope
-│   │       ├── folder.ts                ← writeBundleFolder / readBundleFolder
-│   │       ├── key-delivery.ts          ← publishDelivery / scanDeliveries (#9)
-│   │       └── membership.ts            ← verifyMembership (#10)
-│   ├── workspace/                       ← @workspace.sh/workspace (app-facing SDK)
-│   │   └── src/
-│   │       ├── index.ts                 ← Workspace.create / open / invite / write
-│   │       └── share/                   ← live share: link, guest connect, file service
-│   ├── relay/                           ← @workspace.sh/relay, the blind relay (an application)
-│   └── share/                           ← @workspace.sh/share, the sharing side of live share (an application)
-└── apps/
-    ├── node/                            ← smoke harness over real Hyperswarm
-    ├── macos/native/                    ← P2PRuntimeModule (Obj-C++ TurboModule)
-    └── macos-probe/                     ← Swift probe validating the NSTask path
+packages/
+  p2p-runtime/         Hypercore, Autobase and Hyperswarm behind one interface
+  ucan-boundary/       every call to the UCAN library
+  portable-bootstrap/  what goes in .workspace/, and how access is delivered
+  workspace/           the SDK, and the live share library (src/share/)
+  share/               the sharing side of live share, also a command line
+  relay/               the blind relay, for Node and Cloudflare Workers
+  actions/             runs actions on a host
+  ops/                 a private page showing what a relay operator's Cloudflare
+                       services carried and cost
+crates/
+  actions/             the actions engine
+  actions-http/        its HTTP client and rules
+  actions-node/        its Node binding
+  actions-ffi/         its C interface, with a Swift wrapper
+apps/
+  node/                the demos
+  macos/native/        the React Native macOS module that starts the Node child
+  macos-probe/         a Swift check of the same path
+docs/                  the specification
+docker/, scripts/, spikes/   container files, the pre-commit hook, experiments
 ```
 
----
+## Status
+
+| Built | |
+|---|---|
+| Runtime | Node directly; macOS through a Node child process; iOS and Android through a Bare worklet |
+| Sync | Many writers, offline edits, files, a portable copy of the logs in the folder |
+| Access | Roles on the whole workspace, invites, requests to join, linked devices, revocation |
+| Sharing | View, edit and form links, served by members who are online |
+| Relay | Node and Cloudflare Workers, with no authentication of who uses it |
+| Actions | The engine, its Node, C and Swift bindings, and the host package |
+
+| Designed, not built in this repository | Where |
+|---|---|
+| Merging inside a document: Markdown by block, canvas by node | [ADR 0002](./docs/adr/0002-autobase-merge-strategy.md) |
+| Roles on a folder or file, and on `.table` rows and columns; transferring ownership | [Roles and sharing](./docs/permissions/roles-and-sharing.md) |
+| SDK calls to make someone an Admin or Manager (their grants are already honoured) | [Roles and sharing](./docs/permissions/roles-and-sharing.md) |
+| Changing the workspace key or topic when someone is removed | [Permissions model](./docs/permissions/permissions-model.md) |
+| Recovering an identity after losing every device | [Identity recovery](./docs/permissions/identity-recovery.md) |
+| Opening a place inside a workspace from its address, and relay hints in it | [URI scheme](./docs/format/uri-scheme.md) |
+| The archive form of a workspace, and its policy file | [Workspace format](./docs/format/workspace-format.md) |
+| Finding peers on a local network without the DHT | [Discovery layers](./docs/network/discovery-layers.md) |
+| Finding a workspace by domain name | [Discovery](./docs/network/discovery.md) |
+| Actions that belong to a whole workspace | [Actions](./docs/actions/README.md) |
+| Lighthouse | [Lighthouse](./docs/lighthouse/README.md) |
+
+A **Lighthouse** is an always-on peer that a workspace's owner chooses to
+invite, so the workspace can be reached while everyone's devices are asleep. It
+would hold the encrypted logs without the key to read them, have no authority
+of its own, and be something anyone can run. Until one exists, a change reaches
+a device only while another device that has it is online.
+
+Two known gaps: the runtime does not run in a browser or on Windows (both are
+stubs), and a view or edit link's page can check that the device answering is a
+member, but does not unless told to (see
+[live share](./docs/network/live-share.md)).
 
 ## Documentation
 
-The design lives in [`docs/`](./docs/README.md), one folder per subject,
-each with its own index:
+[`docs/`](./docs/README.md) is the specification, with an index per subject:
+[principles](./docs/principles.md), [format](./docs/format/README.md),
+[sync](./docs/sync/README.md), [network](./docs/network/README.md),
+[permissions](./docs/permissions/README.md),
+[security](./docs/security/README.md),
+[Lighthouse](./docs/lighthouse/README.md),
+[actions](./docs/actions/README.md) and
+[decisions](./docs/adr/README.md).
 
-- [Format](./docs/format/README.md): the `.workspace` on-disk shape and the `workspace://` URI scheme
-- [Sync](./docs/sync/README.md): blocks, merging, multi-writer, many workspaces in one runtime
-- [Network](./docs/network/README.md): discovery, network conditions and live share
-- [Lighthouse](./docs/lighthouse/README.md): always-on peers a workspace opts into
-- [Permissions and identity](./docs/permissions/README.md): UCAN, joining, recovery, prior art
-- [Security](./docs/security/README.md): the threat model and risks
-- [Workspace actions](./docs/actions/README.md): sandboxed functions in documents and workspaces (a spike within the spec)
-- [Decisions](./docs/adr/README.md): architecture decision records
+The `.table` format has its own repository,
+[`table-file-format`](https://github.com/workspace-sh/table-file-format).
 
-Start with [`format/workspace-format.md`](./docs/format/workspace-format.md)
-for what's being built, then [`security/threat-model.md`](./docs/security/threat-model.md)
-for the contract that bounds it, [`format/uri-scheme.md`](./docs/format/uri-scheme.md)
-for addressing, [`permissions/permissions-model.md`](./docs/permissions/permissions-model.md)
-for the protocol underneath, and [`security/risks.md`](./docs/security/risks.md)
-for where it could fall down.
+## Contributing
 
----
+[`AGENTS.md`](./AGENTS.md) has the rules for anyone changing this repository:
+it is public, so no secrets and no personal information.
 
-## Related repositories
+## Licence
 
-- [`workspace-sh/workspace`](https://github.com/workspace-sh/workspace)
-  — the consuming app
-- [`workspace-sh/table-file-format`](https://github.com/workspace-sh/table-file-format)
-  — the `.table` file format spec; see PR #26 for the
-  permissions-side view
+[Apache-2.0](./LICENSE).
