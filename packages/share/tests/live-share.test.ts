@@ -158,17 +158,22 @@ test('a sharer that goes away closes with "offline"', async () => {
   assert.equal(await reason, 'offline');
 });
 
-test('a sharer that drops off the network: the guest tries again, then says "offline"', async () => {
+test('a sharer that drops off the network: the guest says so, and goes on trying until it leaves', async () => {
   // A relay of its own, so cutting it cuts only this share's path.
   const own = await startRelayServer({ limits: { waitMs: 3_000 }, maxPerAddress: 1000 });
   const s = await startSharing({ seed, relay: own.url, fs: folderFs(folder), waitMs: 4_000 });
   sharings.push(s);
   const share = await s.share({ paths: ['notes'], access: 'view', expiresAt: null });
   const files = await connect(share.fragment, opts);
-  const reason = closedWith(files);
+  let closed: ClosedReason | null = null;
+  files.onClosed((reason) => (closed = reason));
+  const dropped = new Promise<boolean>((resolve) => files.onConnected(resolve));
   await own.close();
-  assert.equal(await reason, 'offline');
-  await assert.rejects(files.fs.readText('notes/other.md'), /offline/);
+  assert.equal(await dropped, false);
+  // Long enough for a try to fail: only the sharer's own word ends a share.
+  await new Promise((r) => setTimeout(r, 1_500));
+  assert.equal(closed, null);
+  files.close();
 });
 
 test('a link turned off says so when opened again; one nobody serves is offline', async () => {
