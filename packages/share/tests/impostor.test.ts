@@ -17,7 +17,7 @@ import { containerDecode, containerEncode, principalFromSeed, readDelegation, ty
 import { connect, decodeShareLink, ShareUnavailable } from '@workspace.sh/workspace/share';
 import { SHARE_PROTOCOL, frame, unframe } from '../../workspace/src/share/wire.ts';
 
-import { startSharing } from '../src/host.ts';
+import { startSharing, type RecordedShare } from '../src/host.ts';
 
 const relay = await startRelayServer({ limits: { waitMs: 3_000 }, maxPerAddress: 1000 });
 after(() => relay.close());
@@ -62,14 +62,14 @@ async function sharing(role: 'editor' | 'viewer' = 'editor') {
   return s;
 }
 
-test('a stranger who knows the meeting key is taken for a member, unless the guest asks for proof', async () => {
+test('a stranger who knows the meeting key is refused, unless the guest stops asking for proof', async () => {
   const s = await sharing();
   const share = await s.share({ paths: ['plan.md'], access: 'view', expiresAt: null });
   await s.close();
 
-  // What a link's guest does today: it takes whoever answers.
+  // A guest that turns the check off takes whoever answers.
   const first = pose(share.meet);
-  const files = await connect(share.fragment, { timeoutMs: 5_000 });
+  const files = await connect(share.fragment, { timeoutMs: 5_000, requireMember: false });
   assert.equal(await files.fs.readText('plan.md'), 'forged');
   files.close();
   (await first).close();
@@ -82,16 +82,16 @@ test('a stranger who knows the meeting key is taken for a member, unless the gue
     ['the chain of the member who made the link', containerEncode(members.map((d) => d.bytes), 'bytes')],
   ] as [string, Uint8Array | null][]) {
     const posing = pose(share.meet, undefined, proof);
-    await assert.rejects(connect(share.fragment, { timeoutMs: 5_000, requireMember: true }), offline, name);
+    await assert.rejects(connect(share.fragment, { timeoutMs: 5_000 }), offline, name);
     (await posing).close();
   }
 });
 
-test('a member proves itself to a guest that asks, for a view link and an edit link', async () => {
+test('a member proves itself to a guest, for a view link and an edit link', async () => {
   const s = await sharing();
   for (const access of ['view', 'edit'] as const) {
     const share = await s.share({ paths: ['plan.md'], access, expiresAt: null });
-    const files = await connect(share.fragment, { timeoutMs: 5_000, requireMember: true });
+    const files = await connect(share.fragment, { timeoutMs: 5_000 });
     assert.equal(await files.fs.readText('plan.md'), 'real');
     files.close();
     share.revoke();
@@ -100,5 +100,38 @@ test('a member proves itself to a guest that asks, for a view link and an edit l
   const root = await startSharing({ seed: ROOT, relay: relay.url, fs: nothing });
   after(() => root.close());
   const share = await root.share({ paths: ['plan.md'], access: 'edit', expiresAt: null });
-  (await connect(share.fragment, { timeoutMs: 5_000, requireMember: true })).close();
+  (await connect(share.fragment, { timeoutMs: 5_000 })).close();
+});
+
+test('a Viewer’s device answers a view link it serves, and not an edit link', async () => {
+  const maker = await sharing('editor');
+  const view = await maker.share({ paths: ['plan.md'], access: 'view', expiresAt: null });
+  const edit = await maker.share({ paths: ['plan.md'], access: 'edit', expiresAt: null });
+  await maker.close();
+
+  const VIEWER = new Uint8Array(32).fill(8);
+  const { ucan } = await createEnvelope({ did: didFromSeed(VIEWER), resource: 'workspace://v1/test', key: new Uint8Array(32).fill(9), role: 'viewer' }, await principalFromSeed(ROOT));
+  const viewer = await startSharing({ seed: VIEWER, rootDid, membership: () => ucan, relay: relay.url, fs: { ...nothing, size: async () => 4, readRange: async () => new Uint8Array(b4a.from('real')) } });
+  after(() => viewer.close());
+  const record = (s: typeof view): RecordedShare => ({ id: s.id, meet: s.meet, guest: s.guest, access: s.link.access, paths: ['plan.md'], expiresAt: null });
+  viewer.serve(record(view));
+  viewer.serve(record(edit));
+
+  const files = await connect(view.fragment, { timeoutMs: 5_000 });
+  assert.equal(await files.fs.readText('plan.md'), 'real');
+  files.close();
+  await assert.rejects(connect(edit.fragment, { timeoutMs: 3_000 }), offline);
+
+  // With a Collaborator's device serving it too, the edit link's guest reaches
+  // that one: the Viewer's isn't waiting in its way to be refused.
+  const EDITOR = new Uint8Array(32).fill(6);
+  const other = await createEnvelope({ did: didFromSeed(EDITOR), resource: 'workspace://v1/test', key: new Uint8Array(32).fill(9), role: 'editor' }, await principalFromSeed(ROOT));
+  const editor = await startSharing({ seed: EDITOR, rootDid, membership: () => other.ucan, relay: relay.url, fs: { ...nothing, size: async () => 4, readRange: async () => new Uint8Array(b4a.from('real')) } });
+  after(() => editor.close());
+  editor.serve(record(edit));
+  for (let i = 0; i < 5; i++) {
+    const opened = await connect(edit.fragment, { timeoutMs: 5_000 });
+    assert.equal(await opened.fs.readText('plan.md'), 'real');
+    opened.close();
+  }
 });
