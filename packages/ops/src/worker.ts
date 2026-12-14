@@ -22,6 +22,21 @@ export interface Env {
   TOTALS?: DurableObjectNamespace;
 }
 
+/**
+ * How many devices are connected to the relay now, and its totals since it
+ * began. A relay that doesn't count these yet, or fails, leaves them out.
+ */
+async function relayNow(env: Env): Promise<Pick<Data, 'active' | 'allTime'>> {
+  if (!env.TOTALS) return {};
+  try {
+    const stub = env.TOTALS.get(env.TOTALS.idFromName('all')) as unknown as { now(): Promise<Required<Pick<Data, 'active' | 'allTime'>>> };
+    const { active, allTime } = await stub.now();
+    return { active, allTime };
+  } catch {
+    return {};
+  }
+}
+
 /** Reads the relay's kept days; none when the binding is missing or fails. */
 async function relayDays(env: Env): Promise<{ day: string; totals: DayTotals }[]> {
   if (!env.TOTALS) return [];
@@ -34,7 +49,7 @@ async function relayDays(env: Env): Promise<{ day: string; totals: DayTotals }[]
 }
 
 /** How long the reader's browser reuses an answer before asking again. */
-export const REUSE_SECONDS = 300;
+export const REUSE_SECONDS = 30;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -65,8 +80,8 @@ export async function usage(env: Env, email: string, now: Date, fetchImpl: typeo
   } catch (error) {
     return json({ email, error: esc(String(error instanceof Error ? error.message : error)) }, 502);
   }
-  const relay = (await relayDays(env)).filter((d) => d.day >= start);
-  const data: Data = { email, now: now.toISOString(), days, relay };
+  const [relay, live] = await Promise.all([relayDays(env), relayNow(env)]);
+  const data: Data = { email, now: now.toISOString(), days, relay, ...live };
   return json(data);
 }
 

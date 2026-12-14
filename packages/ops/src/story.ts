@@ -131,3 +131,48 @@ export function glance(t: DayTotals): Block[] {
     },
   ];
 }
+
+/** Devices connected to the relay at one moment. */
+export interface Active {
+  /** Connected to another device through it. */
+  met: number;
+  /** Waiting for another device, or for a visitor to a link. */
+  waiting: number;
+}
+
+export interface AllTime {
+  /** The first day counted, YYYY-MM-DD. */
+  since: string;
+  totals: DayTotals;
+}
+
+const count = (n: number) => n.toLocaleString('en-GB');
+
+export function nowBlocks(a: Active): Block[] {
+  return [
+    {
+      label: 'Active connections',
+      value: count(a.met + a.waiting),
+      state: a.met + a.waiting > 0 ? 'good' : 'idle',
+      word: a.met + a.waiting > 0 ? 'Open' : 'None',
+      meaning: 'Connections open to the relay right now. One device can have several: one for each link it answers, and one for each device it is trying to reach.',
+    },
+    {
+      label: 'In use',
+      value: count(a.met),
+      state: a.met > 0 ? 'good' : 'idle',
+      word: a.met > 0 ? 'Connected' : 'Idle',
+      meaning: `How many of those are passing data to the other side. The other ${count(a.waiting)} are waiting for a device or a visitor.`,
+    },
+  ];
+}
+
+export function allTimeBlocks(t: DayTotals): Block[] {
+  const ended = Object.values(t.outcomes).reduce<number>((n, k) => n + (k ?? 0), 0);
+  return [
+    { label: 'Connections', value: count(ended), state: 'normal', word: 'Ended', meaning: 'Every connection made to the relay and since closed. Most are a link or device waiting, then asking again.' },
+    { label: 'Devices connected', value: count(Math.floor(t.met / 2)), state: 'normal', word: 'Total', meaning: 'Times two devices, or a visitor and a device, were connected through the relay.' },
+    { label: 'Time connected', value: duration(t.connectedMs / 2), state: 'normal', word: 'Total', meaning: 'How long those stayed open, added together.' },
+    { label: 'Data relayed', value: bytesText(t.bytes), state: 'normal', word: 'Encrypted', meaning: 'Everything passed between them. The relay cannot read it.' },
+  ];
+}
