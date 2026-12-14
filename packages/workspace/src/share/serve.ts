@@ -43,6 +43,8 @@ export interface ShareFs {
 }
 
 export interface ServeShareOptions {
+  /** This device's chain as a member (member.ts), for a guest that checks who answered it. */
+  proof?: Uint8Array;
   /** The guest's connection: a Noise stream to exactly the guest's key. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   connection: any;
@@ -260,7 +262,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       const delay = expiresAt - now();
       if (delay < 2 ** 31) expiryTimer = setTimeout(() => end('expired'), delay);
     }
-    send({ t: 'ready', access, expiresAt, paths: scope.paths });
+    send({ t: 'ready', access, expiresAt, paths: scope.paths }, opts.proof);
     const tellOnline = () => {
       if (finished || !opts.online) return;
       const n = opts.online();

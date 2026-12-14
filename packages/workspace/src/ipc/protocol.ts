@@ -22,6 +22,7 @@ export type Response =
   | { id: number; ok: true; result: unknown }
   | { id: number; ok: false; error: { message: string } };
 
+import type { FormAdded } from '../share/form-wire.ts';
 import type { SyncFilesInput, TrackedFile } from '../files-types.ts';
 import type { Admission, AskStage, JoinStage, RequestEnded } from '../types.ts';
 
@@ -38,7 +39,41 @@ export type Event =
   | RequestEndedEvent
   | AskProgressEvent
   | AskCodeEvent
-  | ShareSaveEvent;
+  | ShareSaveEvent
+  | ShareFormEvent
+  | ShareAddEvent;
+
+/**
+ * A visitor to a form link wants its questions (docs/network/live-share.md,
+ * "Forms"). The app answers with `wsShareFormAnswer` and this `formId`, within
+ * 30 seconds. `path` is the table, absolute; `view` the form view's id.
+ */
+export interface ShareFormEvent {
+  event: 'shareForm';
+  handle: string;
+  formId: number;
+  path: string;
+  view: string;
+}
+
+/**
+ * A visitor to a form link answered it. The app saves the answer, then answers
+ * with `wsShareAddAnswer` and this `addId`, within 30 seconds. The same
+ * `entryId` can come again, to this device or another member's, when the
+ * visitor didn't hear that it was saved: what is made from it is named by it.
+ */
+export interface ShareAddEvent {
+  event: 'shareAdd';
+  handle: string;
+  addId: number;
+  path: string;
+  view: string;
+  entryId: string;
+  /** What the visitor's page sent, 256 KiB at most. It comes from a stranger. */
+  bytesHex: Hex;
+  /** The visitor's DID, whose key signed it. */
+  by: string;
+}
 /**
  * A guest of a live share saved a shared file (`wsShare`). The app saves it as
  * its own edit, the way it saves any (`writeDocument` with `basedOn`), then
@@ -202,7 +237,13 @@ export type Method =
   | 'wsShareRevoke'
   | 'wsShareSaved'
   | 'wsShareChanged'
-  | 'wsShareMoved';
+  | 'wsShareMoved'
+  | 'wsShareForm'
+  | 'wsShareForms'
+  | 'wsShareFormAnswer'
+  | 'wsShareAddAnswer';
+
+export type { FormAdded };
 
 export interface BootstrapNode {
   host: string;
@@ -407,7 +448,27 @@ export type Params =
    * What was at `from` is at `to` now (both absolute): renamed, moved, or made
    * a TextBundle. Every link covering it follows it, and its guest is told.
    */
-  | { method: 'wsShareMoved'; from: string; to: string };
+  | { method: 'wsShareMoved'; from: string; to: string }
+  /**
+   * Make a link to a form: anyone with it sees the questions of form view
+   * `view` of the table at `path` (absolute), and can add an answer
+   * (docs/network/live-share.md, "Forms"). Refused where this device can't
+   * edit. Listed, sent again and turned off as other links are.
+   */
+  | { method: 'wsShareForm'; handle: string; folder: string; identitySeedHex: Hex; path: string; view: string; expiresAt: number | null }
+  /**
+   * Whether this app answers `shareForm` and `shareAdd`. While it does, this
+   * device serves the workspace's form links, its own and other members'.
+   */
+  | { method: 'wsShareForms'; handle: string; folder: string; identitySeedHex: Hex; on: boolean }
+  /** The app's answer to a `shareForm` event: the questions, 256 KiB at most; `closed` when the form takes no answers; neither when it can't say. */
+  | { method: 'wsShareFormAnswer'; formId: number; bytesHex?: Hex; closed?: boolean }
+  /**
+   * The app's answer to a `shareAdd` event. `already`: this entry was added
+   * before, by the same visitor. `invalid`: it doesn't fit the form, or the
+   * entry is another visitor's. `changed`: the questions are different now.
+   */
+  | { method: 'wsShareAddAnswer'; addId: number; result: FormAdded };
 
 // Per-method response result shapes.
 export interface WsInfoResult {

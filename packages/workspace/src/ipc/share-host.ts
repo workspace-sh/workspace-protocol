@@ -22,7 +22,7 @@ import type { StartSharing } from './child.ts';
  */
 export function sharingHost(opts: { socket?: RelaySocketFactory; watch?: boolean } = {}): StartSharing {
   const { socket, watch: watching = true } = opts;
-  return async ({ seed, rootDid, membership, isRevoked, relay, folder, save, online }) => {
+  return async ({ seed, rootDid, membership, isRevoked, relay, folder, save, online, forms }) => {
     const sharing = await start({
       ...(online ? { online } : {}),
       seed,
@@ -32,6 +32,7 @@ export function sharingHost(opts: { socket?: RelaySocketFactory; watch?: boolean
       relay,
       fs: folderFs(folder),
       save,
+      ...(forms ? { forms } : {}),
       ...(socket ? { socket } : {}),
     });
     const watcher = watching
@@ -45,6 +46,10 @@ export function sharingHost(opts: { socket?: RelaySocketFactory; watch?: boolean
       share: (spec) => sharing.share(spec),
       serve: (recorded) => sharing.serve(recorded),
       linkAgain: (recorded) => sharing.linkAgain(recorded),
+      makeForm: (spec) => sharing.makeForm(spec),
+      serveForm: (recorded) => sharing.serveForm(recorded),
+      formAgain: (recorded) => sharing.formAgain(recorded),
+      formRevocations: (recorded) => sharing.formRevocations(recorded),
       changed: (path) => sharing.changed(path),
       moved: (from, to) => sharing.moved(from, to),
       async close() {

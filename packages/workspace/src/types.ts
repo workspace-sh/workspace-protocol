@@ -39,7 +39,10 @@ export interface LinkShare {
   readonly id: string;
   readonly path: string;
   readonly kind: 'file' | 'folder';
-  readonly access: 'view' | 'edit';
+  /** `form`: anyone with the link can answer form `view` of the table at `path`, and see nothing else of it. */
+  readonly access: 'view' | 'edit' | 'form';
+  /** The form view's id, for a form link. */
+  readonly view?: string;
   readonly expiresAt: number | null;
   /** The guest's key: who the link was made for. */
   readonly guest: string;

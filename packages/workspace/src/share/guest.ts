@@ -19,10 +19,12 @@ import b4a from 'b4a';
 import Protomux from 'protomux';
 import c from 'compact-encoding';
 import { meet, meetAt, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
-import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
+import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
+import type { Did } from '@workspace.sh/ucan-boundary';
 
-import { guestRequest } from './grant.ts';
+import { SHARE_EDIT, SHARE_READ, guestRequest, readGuestGrant } from './grant.ts';
 import { decodeShareLink, type ShareLink } from './link.ts';
+import { checkMember } from './member.ts';
 import { CHUNK, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
 
 /** The files a share holds, in the shape of the .table library's TableFs. */
@@ -78,6 +80,15 @@ export interface ConnectOptions {
   timeoutMs?: number;
   /** How long to look for it again after the connection drops. */
   reconnectMs?: number;
+  /**
+   * Only take a device that proves it is a member of the link's workspace
+   * (member.ts). Without this, whoever knows the link's meeting key, the
+   * relay's operator say, can answer in a member's place, show the guest files
+   * of its own making and take what it writes. Off by default: members on a
+   * version from before this prove nothing, and would be refused
+   * (docs/network/live-share.md, "Who answers").
+   */
+  requireMember?: boolean;
   socket?: RelaySocketFactory;
   now?: () => number;
 }
@@ -130,6 +141,17 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   // version, and keeps both when another was saved in between.
   const seen = new Map<string, Uint8Array>();
 
+  /** Whether the device on the other end proved it is a member that may do what this link gives. */
+  async function isMember(key: Uint8Array, proof: Uint8Array): Promise<boolean> {
+    try {
+      const { rootDid, access: given } = await readGuestGrant(link.grant, link.guestSeed);
+      const cmd = given === 'edit' ? SHARE_EDIT : SHARE_READ;
+      return (await checkMember(proof, { peer: didFromPublicKey(key) as Did, rootDid, cmd, now: now() })).ok;
+    } catch {
+      return false;
+    }
+  }
+
   /** Meet the sharing device and present the grant; resolves once it is ready. */
   async function open(timeoutMs: number): Promise<Session> {
     let full = false;
@@ -167,47 +189,62 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
         pending: new Map(),
         send: (header, data) => message.send(frame(header, data)),
       };
-      const message = channel.addMessage({
-        encoding: c.raw,
-        onmessage: (bytes: Uint8Array) => {
-          let header: Header;
-          let data: Uint8Array;
-          try {
-            ({ header, data } = unframe(bytes));
-          } catch {
-            return conn.destroy();
-          }
-          if (header.t === 'ready') {
+      // What arrives while the device's proof is being checked waits for it.
+      let held: Uint8Array[] | null = null;
+      const receive = (bytes: Uint8Array) => {
+        if (held) return void held.push(b4a.from(bytes));
+        let header: Header;
+        let data: Uint8Array;
+        try {
+          ({ header, data } = unframe(bytes));
+        } catch {
+          return conn.destroy();
+        }
+        if (header.t === 'ready' && !ready) {
+          const begin = () => {
             ready = true;
             if (header.access === 'view' || header.access === 'edit') access = header.access;
-            return resolve(session);
-          }
-          if (header.t === 'closed') {
-            told = (['offline', 'expired', 'revoked'] as const).find((r) => r === header.reason) ?? 'revoked';
-            return;
-          }
-          if (header.t === 'online' && typeof header.n === 'number') {
-            online = header.n;
-            for (const listener of onlineListeners) listener(header.n);
-            return;
-          }
-          if (header.t === 'changed' && typeof header.path === 'string') {
-            for (const listener of changedListeners) listener(header.path);
-            return;
-          }
-          if (header.t === 'moved' && typeof header.from === 'string' && typeof header.to === 'string') {
-            for (const listener of movedListeners) listener(header.from, header.to);
-            return;
-          }
-          if (header.t === 'res' && typeof header.n === 'number') {
-            const waiting = session.pending.get(header.n);
-            if (!waiting) return;
-            session.pending.delete(header.n);
-            if (typeof header.error === 'string') waiting.reject(new Error(header.error));
-            else waiting.resolve({ result: header.result, data: new Uint8Array(data) });
-          }
-        },
-      });
+            resolve(session);
+          };
+          // A link with no meeting key is met under the sharing device's own, which proves it.
+          if (!opts.requireMember || !link.meet) return begin();
+          const since: Uint8Array[] = (held = []);
+          void isMember(conn.remotePublicKey, new Uint8Array(data)).then((ok) => {
+            held = null;
+            if (!ok) return conn.destroy();
+            begin();
+            for (const later of since) receive(later);
+          });
+          return;
+        }
+        // Nothing but a refusal comes before `ready`, and a device that hasn't proved itself isn't believed on files.
+        if (!ready && header.t !== 'closed') return;
+        if (header.t === 'closed') {
+          told = (['offline', 'expired', 'revoked'] as const).find((r) => r === header.reason) ?? 'revoked';
+          return;
+        }
+        if (header.t === 'online' && typeof header.n === 'number') {
+          online = header.n;
+          for (const listener of onlineListeners) listener(header.n);
+          return;
+        }
+        if (header.t === 'changed' && typeof header.path === 'string') {
+          for (const listener of changedListeners) listener(header.path);
+          return;
+        }
+        if (header.t === 'moved' && typeof header.from === 'string' && typeof header.to === 'string') {
+          for (const listener of movedListeners) listener(header.from, header.to);
+          return;
+        }
+        if (header.t === 'res' && typeof header.n === 'number') {
+          const waiting = session.pending.get(header.n);
+          if (!waiting) return;
+          session.pending.delete(header.n);
+          if (typeof header.error === 'string') waiting.reject(new Error(header.error));
+          else waiting.resolve({ result: header.result, data: new Uint8Array(data) });
+        }
+      };
+      const message = channel.addMessage({ encoding: c.raw, onmessage: receive });
       conn.once('close', () => {
         for (const waiting of session.pending.values()) waiting.reject(new Error(WORDS[told ?? 'offline']));
         session.pending.clear();

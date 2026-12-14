@@ -64,15 +64,37 @@ export function encodeShareLink(link: ShareLink): string {
 }
 
 /** A whole URL for a share, on the web client at `base`. */
-export function shareUrl(base: string, link: ShareLink): string {
-  return `${base.replace(/#.*$/, '')}#share=${encodeShareLink(link)}`;
+export function shareUrl(base: string, link: ShareLink | FormLink): string {
+  return `${base.replace(/#.*$/, '')}#share=${'paths' in link ? encodeShareLink(link) : encodeFormLink(link)}`;
 }
 
 /**
- * Read a share link: the value after `#share=`, or a fragment or whole URL
- * holding one.
+ * A form link (docs/network/live-share.md, "Forms"): the same value, with
+ * access `form`. It opens for anybody, so it doesn't say what the form is in,
+ * or which device made it.
  */
-export function decodeShareLink(text: string): ShareLink {
+export interface FormLink {
+  relay: string;
+  /** The link's key seed: 32 bytes. Everybody holding the link has it. */
+  guestSeed: Uint8Array;
+  /** A UCAN container: the member's chain, and what the link's key may do (./form-grant.ts). */
+  grant: Uint8Array;
+  /** The share's id. */
+  id: string;
+  /** When the link stops working, in milliseconds since epoch, or null for never. */
+  expiresAt: number | null;
+  /** Where members serving it wait at the relay: 32 bytes. */
+  meet: Uint8Array;
+}
+
+/** The value that follows `#share=`, for a form. */
+export function encodeFormLink(link: FormLink): string {
+  const body = { v: 1, r: link.relay, g: b64url(link.guestSeed), t: b64url(link.grant), i: link.id, a: 'form', e: link.expiresAt, m: b64url(link.meet) };
+  return b64url(b4a.from(JSON.stringify(body), 'utf8'));
+}
+
+/** The JSON a link carries: the value after `#share=`, or a fragment or whole URL holding one. */
+function bodyOf(text: string): Record<string, unknown> {
   let value = text.trim();
   const hash = value.indexOf('#');
   if (hash !== -1) value = value.slice(hash + 1);
@@ -84,7 +106,39 @@ export function decodeShareLink(text: string): ShareLink {
   } catch {
     throw new ShareLinkError('this is not a share link');
   }
-  if (body.v !== 1) throw new ShareLinkError('this is not a share link');
+  if (typeof body !== 'object' || body === null || body.v !== 1) throw new ShareLinkError('this is not a share link');
+  return body;
+}
+
+/** Whether a link opens a form (`openForm`) rather than files (`connect`). False for anything that isn't a link. */
+export function isFormLink(text: string): boolean {
+  try {
+    return bodyOf(text).a === 'form';
+  } catch {
+    return false;
+  }
+}
+
+/** Read a form link: the value after `#share=`, or a fragment or whole URL holding one. */
+export function decodeFormLink(text: string): FormLink {
+  const body = bodyOf(text);
+  if (body.a !== 'form') throw new ShareLinkError('this link does not open a form');
+  if (typeof body.r !== 'string' || !/^wss?:\/\//.test(body.r)) throw new ShareLinkError("the link's relay is not readable");
+  const guestSeed = fromB64url(body.g, 'key');
+  const meet = fromB64url(body.m, 'meeting key');
+  if (guestSeed.length !== 32 || meet.length !== 32) throw new ShareLinkError("the link's keys are not readable");
+  if (typeof body.i !== 'string' || body.i === '') throw new ShareLinkError("the link's share is not readable");
+  if (body.e !== null && typeof body.e !== 'number') throw new ShareLinkError("the link's expiry is not readable");
+  return { relay: body.r, guestSeed, grant: fromB64url(body.t, 'grant'), id: body.i, expiresAt: body.e, meet };
+}
+
+/**
+ * Read a share link: the value after `#share=`, or a fragment or whole URL
+ * holding one.
+ */
+export function decodeShareLink(text: string): ShareLink {
+  const body = bodyOf(text);
+  if (body.a === 'form') throw new ShareLinkError('this link opens a form, not files');
   const relay = body.r;
   if (typeof relay !== 'string' || !/^wss?:\/\//.test(relay)) throw new ShareLinkError("the link's relay is not readable");
   const sharer = fromB64url(body.s, 'sharer');

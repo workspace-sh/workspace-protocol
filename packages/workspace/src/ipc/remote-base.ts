@@ -23,6 +23,8 @@
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
 import type { Transport } from '@workspace.sh/p2p-runtime/ipc/contract';
+import type { Did } from '@workspace.sh/p2p-runtime';
+import type { FormHost } from '../share/form-wire.ts';
 import type { AskStage, JoinStage, RequestEnded } from '../types.ts';
 import type {
   AskCodeEvent,
@@ -33,6 +35,8 @@ import type {
   RequestEvent,
   WorkingTreeEvent,
   ShareSaveEvent,
+  ShareFormEvent,
+  ShareAddEvent,
   WsShareResult,
   WsLinkSharesResult,
   WsShareLinkResult,
@@ -112,6 +116,8 @@ export class RemoteWorkspace {
   private statusListeners = new Set<(status: WsStatusResult) => void>();
   private requestListeners = new Set<(request: WireRequest) => void>();
   private requestEndedListeners = new Set<(id: string, reason: RequestEnded) => void>();
+  /** What this app answers for forms (`answerForms`). */
+  private formHost: FormHost | null = null;
   /** How this app saves a live share guest's write (`onShareSave`). */
   private shareSaver: ((path: string, bytes: Uint8Array, basedOn: Uint8Array | null) => Promise<void>) | null = null;
 
@@ -609,6 +615,51 @@ export class RemoteWorkspace {
     await this.rpc(error === undefined ? { method: 'wsShareSaved', saveId: evt.saveId } : { method: 'wsShareSaved', saveId: evt.saveId, error });
   }
 
+  /**
+   * Make a link to form view `view` of the table at `path` (absolute): anyone
+   * with it sees the form's questions and can add an answer, and nothing else
+   * (docs/network/live-share.md, "Forms"). It works while a member whose app
+   * answers for forms is online. `folder` and `identitySeedHex` are this
+   * workspace's, as it was opened with. Rejects where this device can't edit.
+   */
+  async shareForm(opts: { folder: string; identitySeedHex: Hex; path: string; view: string; expiresAt: number | null }): Promise<WsShareResult> {
+    return (await this.rpc({ method: 'wsShareForm', handle: this.handle, ...opts })) as WsShareResult;
+  }
+
+  /**
+   * Answer for this workspace's forms: from now on this device serves its form
+   * links, whichever member made them. `host` is given absolute paths. What it
+   * throws is not told to a visitor, who hears that the form can't be reached.
+   * Returns a stop.
+   */
+  async answerForms(opts: { folder: string; identitySeedHex: Hex }, host: FormHost): Promise<() => Promise<void>> {
+    this.formHost = host;
+    await this.rpc({ method: 'wsShareForms', handle: this.handle, ...opts, on: true });
+    return async () => {
+      if (this.formHost !== host) return;
+      this.formHost = null;
+      await this.rpc({ method: 'wsShareForms', handle: this.handle, ...opts, on: false });
+    };
+  }
+
+  private async answerShareForm(evt: ShareFormEvent): Promise<void> {
+    const answer = await Promise.resolve()
+      .then(() => this.formHost?.form(evt.path, evt.view) ?? null)
+      .catch(() => null);
+    await this.rpc({
+      method: 'wsShareFormAnswer',
+      formId: evt.formId,
+      ...(answer === 'closed' ? { closed: true } : answer === null ? {} : { bytesHex: bytesToHex(answer) }),
+    });
+  }
+
+  private async answerShareAdd(evt: ShareAddEvent): Promise<void> {
+    const result = await Promise.resolve()
+      .then(() => this.formHost?.add(evt.path, evt.view, { id: evt.entryId, bytes: hexToBytes(evt.bytesHex), by: evt.by as Did }) ?? 'unavailable')
+      .catch(() => 'unavailable' as const);
+    await this.rpc({ method: 'wsShareAddAnswer', addId: evt.addId, result });
+  }
+
   /** Sync once with whoever is online, then report. See `Workspace.syncOnce`. */
   async sync(opts: { timeoutMs: number }): Promise<WsSyncResult> {
     return (await this.rpc({ method: 'wsSync', handle: this.handle, timeoutMs: opts.timeoutMs })) as WsSyncResult;
@@ -634,9 +685,17 @@ export class RemoteWorkspace {
   private handleMessage(msg: unknown): void {
     if (!msg || typeof msg !== 'object') return;
     if ('event' in msg) {
-      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent | RequestEvent | RequestEndedEvent | ShareSaveEvent;
+      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent | RequestEvent | RequestEndedEvent | ShareSaveEvent | ShareFormEvent | ShareAddEvent;
       if (evt.event === 'shareSave' && evt.handle === this.handle) {
         void this.answerShareSave(evt).catch(() => {});
+        return;
+      }
+      if (evt.event === 'shareForm' && evt.handle === this.handle) {
+        void this.answerShareForm(evt).catch(() => {});
+        return;
+      }
+      if (evt.event === 'shareAdd' && evt.handle === this.handle) {
+        void this.answerShareAdd(evt).catch(() => {});
         return;
       }
       if (evt.event === 'status' && evt.handle === this.handle) {

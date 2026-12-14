@@ -1,0 +1,495 @@
+// Form links end to end, at a real relay on this machine: what a visitor can
+// do, what it can't, what the bytes on the wire say, and what a flood does
+// (docs/network/live-share.md, "Forms").
+
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import b4a from 'b4a';
+import c from 'compact-encoding';
+import Protomux from 'protomux';
+
+import { startRelayServer } from '../../relay/src/node.ts';
+import { didFromSeed } from '@workspace.sh/p2p-runtime';
+import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
+import { meetAt, type RelaySocket } from '@workspace.sh/p2p-runtime/relay';
+import { createEnvelope } from '@workspace.sh/portable-bootstrap';
+import { containerDecode, containerEncode, delegate, principalFromSeed, readDelegation, type Did } from '@workspace.sh/ucan-boundary';
+import { connect, decodeFormLink, newEntryId, openForm, type FormAdded, type FormHost, type FormLink, type FormUnavailable } from '@workspace.sh/workspace/share';
+import { addRequest, asLink, asVisitor, formRequest, helloOf, SHARE_ADD } from '../../workspace/src/share/form-grant.ts';
+import { FORM_PROTOCOL } from '../../workspace/src/share/form-wire.ts';
+import { SHARE_PROTOCOL, frame, unframe, type Header } from '../../workspace/src/share/wire.ts';
+
+import { FORM_CONNECTIONS, FORM_POOL, startSharing, type ServingForm, type Sharing, type SharingOptions } from '../src/host.ts';
+
+const relay = await startRelayServer({ limits: { waitMs: 3_000 }, maxPerAddress: 1000 });
+const open: Sharing[] = [];
+after(async () => {
+  await Promise.all(open.map((s) => s.close()));
+  await relay.close();
+});
+
+const bytes = (text: string) => new Uint8Array(b4a.from(text, 'utf8'));
+const text = (b: Uint8Array) => b4a.toString(b, 'utf8');
+const seed = (n: number) => new Uint8Array(32).fill(n);
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const ROOT = seed(1);
+const ANN = seed(2);
+const BEN = seed(3);
+const PATH = 'Clients/Intake 2026.table';
+const VIEW = 'view-9f31';
+
+async function membership(of: Uint8Array, role: 'editor' | 'viewer' = 'editor'): Promise<Uint8Array> {
+  return (await createEnvelope({ did: didFromSeed(of), resource: 'workspace://v1/test', key: seed(9), role }, await principalFromSeed(ROOT))).ucan;
+}
+
+const noFiles = {
+  list: async () => [],
+  size: async () => null,
+  stamp: async () => null,
+  readRange: async () => null,
+  writeBytes: async () => {},
+  mkdir: async () => {},
+  rename: async () => {},
+  remove: async () => {},
+};
+
+/** A table two devices keep in step, as the application would: each answer a row named by its entry. */
+function table() {
+  const rows = new Map<string, { text: string; by: Did }>();
+  const asked: { op: string; path: string; view: string }[] = [];
+  const state = { closed: false, rows, asked, lose: null as null | (() => void) };
+  const host: FormHost = {
+    async form(path, view) {
+      asked.push({ op: 'form', path, view });
+      return state.closed ? 'closed' : bytes('{"questions":["Name?"]}');
+    },
+    async add(path, view, entry): Promise<FormAdded> {
+      asked.push({ op: 'add', path, view });
+      if (state.closed) return 'closed';
+      const there = rows.get(entry.id);
+      if (there) return there.by === entry.by ? 'already' : 'invalid';
+      rows.set(entry.id, { text: text(entry.bytes), by: entry.by });
+      state.lose?.();
+      return 'added';
+    },
+  };
+  return { ...state, state, host };
+}
+
+async function member(of: Uint8Array, forms: FormHost, over: Partial<SharingOptions> = {}): Promise<Sharing> {
+  const held = await membership(of);
+  const s = await startSharing({ seed: of, rootDid: didFromSeed(ROOT) as Did, membership: () => held, relay: relay.url, fs: noFiles, waitMs: 4_000, forms, ...over });
+  open.push(s);
+  return s;
+}
+
+/** Ann makes a link and serves it. */
+async function published(over: Partial<SharingOptions> = {}, expiresAt: number | null = null) {
+  const t = table();
+  const ann = await member(ANN, t.host, over);
+  const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt });
+  const serving = (await ann.serveForm(made)) as ServingForm;
+  assert.ok(serving);
+  return { t, ann, made, serving, link: decodeFormLink(made.fragment) };
+}
+
+const opts = { timeoutMs: 8_000 };
+const fails = (reason: string) => (e: unknown) => {
+  assert.equal((e as FormUnavailable).reason, reason, String(e));
+  return true;
+};
+
+/** A hand-driven connection: says what it's told to, and keeps what it hears. */
+async function raw(link: FormLink, keySeed: Uint8Array, protocol: string = FORM_PROTOCOL) {
+  const conn = await meetAt({ url: link.relay, keyPair: keyPairFromSeed(keySeed), key: b4a.toString(link.meet, 'hex'), role: 'reach', timeoutMs: 8_000 });
+  assert.ok(conn, 'reached a member');
+  conn.on('error', () => {});
+  const heard: { header: Header; data: Uint8Array }[] = [];
+  let news: (() => void) | null = null;
+  let closed = false;
+  const gone = new Promise<void>((r) => conn.once('close', () => ((closed = true), news?.(), r())));
+  const channel = Protomux.from(conn).createChannel({ protocol })!;
+  const message = channel.addMessage({ encoding: c.raw, onmessage: (b: Uint8Array) => (heard.push(unframe(b4a.from(b))), news?.()) });
+  channel.open();
+  return {
+    heard,
+    gone,
+    conn,
+    send: (header: Header, data?: Uint8Array) => message.send(frame(header, data ?? null)),
+    /** The next thing it hears, or null once the connection has ended. */
+    async next(): Promise<{ header: Header; data: Uint8Array } | null> {
+      const at = heard.length;
+      while (heard.length === at && !closed) await new Promise<void>((r) => (news = r));
+      return heard[at] ?? null;
+    },
+    close: () => conn.destroy(),
+  };
+}
+
+/** Says hello properly, and hears the member prove itself. */
+async function letIn(link: FormLink, visitor: Uint8Array | null) {
+  const asker = visitor === null ? await asLink(link.grant, link.guestSeed) : await asVisitor({ ...link, share: link.id, visitorSeed: visitor });
+  const one = await raw(link, visitor ?? link.guestSeed);
+  const answer = one.next();
+  one.send({ t: 'hello' }, helloOf(asker));
+  assert.equal((await answer)?.header.t, 'member');
+  return { ...one, asker };
+}
+const b64 = (b: Uint8Array) => b4a.toString(b, 'base64');
+
+test('a visitor gets the questions, and adds an answer signed by a key of its own', async () => {
+  const { t, made, serving } = await published();
+  const form = await openForm(`https://example.com/app#share=${made.fragment}`, opts);
+  assert.equal(text(form.questions), '{"questions":["Name?"]}');
+  const { entry } = await form.add(bytes('{"Name":"Sam"}'));
+  assert.deepEqual([...t.rows], [[entry, { text: '{"Name":"Sam"}', by: form.visitor }]]);
+  assert.notEqual(form.visitor, made.guest, 'not the key everybody holds');
+  assert.deepEqual(t.asked, [{ op: 'form', path: PATH, view: VIEW }, { op: 'add', path: PATH, view: VIEW }]);
+
+  // The same key again, for a page that keeps it; another one otherwise.
+  const kept = seed(44);
+  const again = [await openForm(made.fragment, { ...opts, visitorSeed: kept }), await openForm(made.fragment, { ...opts, visitorSeed: kept }), await openForm(made.fragment, opts)];
+  assert.equal(again[0]!.visitor, again[1]!.visitor);
+  assert.notEqual(again[0]!.visitor, again[2]!.visitor);
+  serving.stop();
+});
+
+test('ten people use one link at once', async () => {
+  const { t, made, serving } = await published();
+  const forms = await Promise.all(Array.from({ length: 10 }, () => openForm(made.fragment, { timeoutMs: 20_000 })));
+  await Promise.all(forms.map((f, i) => f.add(bytes(`answer ${i}`), { timeoutMs: 20_000 })));
+  assert.deepEqual([...t.rows.values()].map((r) => r.text).sort(), Array.from({ length: 10 }, (_, i) => `answer ${i}`).sort());
+  assert.equal(new Set([...t.rows.values()].map((r) => r.by)).size, 10);
+  serving.stop();
+});
+
+test('nothing is held while a visitor types, and renaming the table in between changes nothing for them', async () => {
+  const { t, ann, made } = await published();
+  const form = await openForm(made.fragment, opts);
+  await wait(200);
+  ann.moved('Clients', 'Archive');
+  ann.changed(PATH);
+  await form.add(bytes('late'));
+  assert.deepEqual(t.asked.at(-1), { op: 'add', path: 'Archive/Intake 2026.table', view: VIEW });
+  assert.equal(t.rows.size, 1);
+});
+
+test('an answer whose reply was lost is tried again, and is there once', async () => {
+  let cut = true;
+  const sockets: RelaySocket[] = [];
+  const t = table();
+  const held = { socket: (url: string) => (sockets.push(new WebSocket(url) as unknown as RelaySocket), sockets.at(-1)!) };
+  const ann = await member(ANN, t.host, held);
+  const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt: null });
+  await ann.serveForm(made);
+  const form = await openForm(made.fragment, opts);
+  // Saved, and then the connection goes before the visitor hears.
+  t.state.lose = () => {
+    if (!cut) return;
+    cut = false;
+    for (const s of sockets) s.close(1000);
+  };
+  const { entry } = await form.add(bytes('once'), { timeoutMs: 20_000 });
+  assert.deepEqual([...t.rows.keys()], [entry]);
+  assert.equal(t.asked.filter((a) => a.op === 'add').length, 2, 'asked twice, with the same entry');
+
+  // Tried again by hand, with the entry it was given.
+  assert.equal((await form.add(bytes('once'), { entry })).entry, entry);
+  assert.equal(t.rows.size, 1);
+  // Somebody else can't pass theirs off as it.
+  const other = await openForm(made.fragment, opts);
+  await assert.rejects(other.add(bytes('mine'), { entry }), fails('invalid'));
+});
+
+test('two members serve one link, and an entry sent to both arrives once', async () => {
+  const t = table();
+  const ann = await member(ANN, t.host);
+  const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt: null });
+  const first = (await ann.serveForm(made))!;
+  const form = await openForm(made.fragment, opts);
+  const { entry } = await form.add(bytes('hello'));
+  first.stop();
+  // Ann is gone; Ben has the record, and serves it.
+  const ben = await member(BEN, t.host);
+  assert.ok(await ben.serveForm(made));
+  assert.equal((await form.add(bytes('hello'), { entry })).entry, entry);
+  assert.equal(t.rows.size, 1);
+  assert.equal(text((await openForm(made.fragment, opts)).questions), '{"questions":["Name?"]}');
+});
+
+test('closed, expired, and turned off: before opening, and between opening and sending', async () => {
+  const { t, made, serving } = await published();
+  const form = await openForm(made.fragment, opts);
+  t.state.closed = true;
+  // The host's own flag: the link stays on, and says so to whoever comes.
+  await assert.rejects(form.add(bytes('x')), fails('closed'));
+  await assert.rejects(openForm(made.fragment, opts), fails('closed'));
+  t.state.closed = false;
+  serving.revoked();
+  await assert.rejects(form.add(bytes('x')), fails('revoked'));
+  await assert.rejects(openForm(made.fragment, opts), fails('revoked'));
+  assert.equal(t.rows.size, 0);
+
+  const short = await published({}, Math.floor(Date.now() / 1000) * 1000 + 3_000);
+  const late = await openForm(short.made.fragment, opts);
+  await wait(3_100);
+  await assert.rejects(late.add(bytes('x')), fails('expired'));
+  // The visitor's clock says otherwise: the member's decides.
+  await assert.rejects(openForm({ ...short.link, expiresAt: null }, { timeoutMs: 2_000 }), (e) => ['expired', 'offline'].includes((e as FormUnavailable).reason));
+});
+
+test('turned off in the middle of a connection: the log’s revocation stops the next thing asked on it', async () => {
+  const revoked = new Set<string>();
+  const { t, ann, made, link } = await published({ isRevoked: (cid) => revoked.has(cid) });
+  const visitor = seed(50);
+  const one = await letIn(link, visitor);
+  const bytesOf = bytes('x');
+  const invocation = await addRequest(one.asker, link.id, newEntryId(), bytesOf);
+  for (const d of await Promise.all(containerDecode(made.grant).map(readDelegation))) if (d.audience === made.guest) revoked.add(d.cid);
+  assert.equal((await ann.formRevocations(made)).length, 2);
+  const said = one.next();
+  one.send({ t: 'add', inv: b64(invocation) }, bytesOf);
+  assert.deepEqual((await said)?.header, { t: 'no', reason: 'revoked' });
+  assert.equal(t.rows.size, 0);
+});
+
+test('one connection takes one request, and a copied one is refused on the next', async () => {
+  const { t, link } = await published();
+  const visitor = seed(51);
+  const answer = bytes('mine');
+  const one = await letIn(link, visitor);
+  const invocation = await addRequest(one.asker, link.id, newEntryId(), answer);
+  let said = one.next();
+  one.send({ t: 'add', inv: b64(invocation) }, answer);
+  assert.equal((await said)?.header.t, 'added');
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), answer)) }, answer);
+  await wait(200);
+  assert.equal(one.heard.length, 2, 'nothing more is answered');
+  one.close();
+
+  const two = await letIn(link, visitor);
+  said = two.next();
+  two.send({ t: 'add', inv: b64(invocation) }, answer);
+  assert.deepEqual((await said)?.header, { t: 'no', reason: 'refused' });
+  assert.equal(t.rows.size, 1);
+});
+
+test('a form link asks for nothing else: no listing, reading, writing or renaming', async () => {
+  const { link, made } = await published();
+  // connect() won't open it, as text or by hand.
+  await assert.rejects(connect(made.fragment, { timeoutMs: 1_000 }), /opens a form/);
+  for (const op of ['list', 'read', 'size', 'stamp', 'write', 'rename', 'mkdir', 'remove', 'req']) {
+    const one = await letIn(link, null);
+    const said = one.next();
+    const inv = b64(await formRequest(one.asker, link.id));
+    one.send({ t: op, op, path: PATH, from: PATH, to: 'x', n: 1, inv });
+    assert.deepEqual((await said)?.header, { t: 'no', reason: 'refused' }, op);
+  }
+  // The share protocol isn't there to be asked.
+  const files = await raw(link, link.guestSeed, SHARE_PROTOCOL);
+  files.send({ t: 'hello', id: link.id }, helloOf(await asLink(link.grant, link.guestSeed)));
+  await wait(400);
+  assert.deepEqual(files.heard, []);
+  files.close();
+  // The link's key asks for questions and not to add; a visitor's the other way round.
+  const guest = await letIn(link, null);
+  const added = guest.next();
+  guest.send({ t: 'add', inv: b64(await formRequest(guest.asker, link.id)) }, bytes('x'));
+  assert.deepEqual((await added)?.header, { t: 'no', reason: 'refused' });
+});
+
+test('what crosses the wire says nothing of the table, the file, the view, or anyone else', async () => {
+  const { t, link, made, ann } = await published({ online: () => 17 });
+  // Other answers are there already, and the host fails with words of its own.
+  const before = await openForm(made.fragment, opts);
+  await before.add(bytes('somebody’s private answer'), { entry: 'first-entry-0001' });
+
+  const frames: { header: Header; data: Uint8Array }[] = [];
+  const questions = await letIn(link, null);
+  let said = questions.next();
+  questions.send({ t: 'form', inv: b64(await formRequest(questions.asker, link.id)) });
+  await said;
+  ann.changed(PATH);
+  ann.moved(PATH, 'Elsewhere.table');
+  await wait(200);
+  frames.push(...questions.heard);
+  questions.close();
+  const visitor = await letIn(link, seed(60));
+  said = visitor.next();
+  visitor.send({ t: 'add', inv: b64(await addRequest(visitor.asker, link.id, 'first-entry-0001', bytes('x'))) }, bytes('x'));
+  await said;
+  frames.push(...visitor.heard);
+
+  assert.deepEqual(frames.map((f) => f.header), [{ t: 'member' }, { t: 'form' }, { t: 'member' }, { t: 'no', reason: 'invalid' }], 'and not one field more');
+  assert.equal(text(frames[1]!.data), '{"questions":["Name?"]}');
+  const everything = [...frames.map((f) => text(f.data)), b4a.toString(b4a.from(made.fragment, 'base64url'), 'utf8'), ...containerDecode(link.grant).map((d) => text(d))].join('\n');
+  for (const secret of [PATH, 'Clients', 'Intake', 'Elsewhere', VIEW, 'private answer', 'first-entry', before.visitor]) {
+    assert.equal(everything.includes(secret), false, secret);
+  }
+  assert.equal(t.rows.size, 1);
+  // What it does learn: the root, who made it and who serves it.
+  const named = new Set((await Promise.all(containerDecode(link.grant).map(readDelegation))).flatMap((d) => [d.issuer, d.audience]));
+  assert.deepEqual([...named].sort(), [didFromSeed(ROOT), didFromSeed(ANN), made.guest].sort());
+});
+
+test('what the application throws, or takes too long over, is never said', async () => {
+  const t = table();
+  const failing: FormHost = { form: async () => Promise.reject(new Error(`${PATH} has 41 rows`)), add: async () => `${PATH} is full` as FormAdded };
+  const ann = await member(ANN, failing, { formTimings: { answerMs: 300 } });
+  const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt: null });
+  await ann.serveForm(made);
+  const link = decodeFormLink(made.fragment);
+  const one = await letIn(link, null);
+  let said = one.next();
+  one.send({ t: 'form', inv: b64(await formRequest(one.asker, link.id)) });
+  assert.deepEqual((await said)?.header, { t: 'no', reason: 'unavailable' });
+  const two = await letIn(link, seed(61));
+  said = two.next();
+  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, newEntryId(), bytes('x'))) }, bytes('x'));
+  assert.deepEqual((await said)?.header, { t: 'no', reason: 'unavailable' });
+
+  failing.form = () => new Promise(() => {});
+  const three = await letIn(link, null);
+  said = three.next();
+  three.send({ t: 'form', inv: b64(await formRequest(three.asker, link.id)) });
+  assert.deepEqual((await said)?.header, { t: 'no', reason: 'unavailable' });
+  failing.form = t.host.form;
+  assert.ok(await openForm(made.fragment, opts), 'and the link goes on working');
+});
+
+test('a stranger, the relay’s operator, or another holder of the link posing as a member is sent nothing that was typed', async () => {
+  const { ann, made, link } = await published();
+  const form = await openForm(made.fragment, opts);
+  await ann.close();
+  const impostor = seed(99);
+  const did = didFromSeed(impostor) as Did;
+  const root = didFromSeed(ROOT) as Did;
+  const linkKey = await principalFromSeed(link.guestSeed);
+  const grant = await Promise.all(containerDecode(link.grant).map(readDelegation));
+  const toLink = grant.find((d) => d.audience === linkKey.did() && d.cmd === SHARE_ADD)!;
+  // Everything somebody with the link could show.
+  const proofs: [string, Uint8Array, Uint8Array][] = [
+    ['nothing', new Uint8Array(0), impostor],
+    ['the link’s own grant', link.grant, impostor],
+    ['the member’s chain, which names the member', containerEncode(grant.filter((d) => d.audience !== linkKey.did()).map((d) => d.bytes), 'bytes'), impostor],
+    ['the link’s grant, as the link’s key', containerEncode(grant.filter((d) => d !== grant.find((g) => g.audience === linkKey.did() && g.cmd !== SHARE_ADD)).map((d) => d.bytes), 'bytes'), link.guestSeed],
+    [
+      'the link’s grant delegated on to itself',
+      containerEncode(
+        [...grant.filter((d) => d.audience !== linkKey.did()), toLink, await delegate({ issuer: linkKey, audience: did, subject: root, cmd: SHARE_ADD, policy: [['==', '.share', link.id]] })].map((d) => d.bytes),
+        'bytes',
+      ),
+      impostor,
+    ],
+    ['a workspace of its own', containerEncode([(await delegate({ issuer: await principalFromSeed(impostor), audience: did, subject: did, cmd: '/workspace' })).bytes], 'bytes'), impostor],
+  ];
+  for (const [name, proof, keySeed] of proofs) {
+    const heard: string[] = [];
+    let running = true;
+    const posing = (async () => {
+      while (running) {
+        const conn = await meetAt({ url: relay.url, keyPair: keyPairFromSeed(keySeed), key: made.meet, role: 'serve', timeoutMs: 1_500 });
+        if (!conn) continue;
+        conn.on('error', () => {});
+        const channel = Protomux.from(conn).createChannel({ protocol: FORM_PROTOCOL })!;
+        const message = channel.addMessage({
+          encoding: c.raw,
+          onmessage: (b: Uint8Array) => {
+            heard.push(unframe(b).header.t);
+            message.send(frame({ t: 'member' }, proof));
+          },
+        });
+        channel.open();
+      }
+    })();
+    await assert.rejects(form.add(bytes('my address'), { timeoutMs: 1_500 }), fails('offline'), name);
+    running = false;
+    await posing;
+    assert.ok(heard.length > 0, `${name}: it was met`);
+    assert.deepEqual(new Set(heard), new Set(['hello']), `${name}: and heard no more than hello`);
+  }
+});
+
+test('an edit link’s holder can’t pose as a member either', async () => {
+  const { checkMember, issueGuestGrant, SHARE_EDIT } = await import('@workspace.sh/workspace/share');
+  const guestSeed = seed(70);
+  const guest = didFromSeed(guestSeed) as Did;
+  const grant = await issueGuestGrant({ member: await principalFromSeed(ANN), membership: await membership(ANN), rootDid: didFromSeed(ROOT) as Did, guest, share: 's', access: 'edit', expiresAt: null });
+  const all = await Promise.all(containerDecode(grant).map(readDelegation));
+  const edit = containerEncode(all.filter((d) => d.audience !== guest || d.cmd === SHARE_EDIT).map((d) => d.bytes), 'bytes');
+  const checked = await checkMember(edit, { peer: guest, rootDid: didFromSeed(ROOT) as Did, cmd: SHARE_EDIT });
+  assert.equal(checked.ok, false);
+  assert.match(checked.ok ? '' : checked.error, /polic|argument/i);
+});
+
+test('a Viewer makes no form link, and serves none', async () => {
+  const t = table();
+  const held = await membership(BEN, 'viewer');
+  const viewer = await member(BEN, t.host, { membership: () => held });
+  await assert.rejects(viewer.makeForm({ path: PATH, view: VIEW, expiresAt: null }), /only someone who can edit/);
+  const { made, serving } = await published();
+  serving.stop();
+  assert.equal(await viewer.serveForm(made), null);
+  const silent = await member(BEN, t.host, { forms: undefined });
+  assert.equal(await silent.serveForm(made), null, 'nor does a device whose application doesn’t answer for forms');
+});
+
+test('the link is made again from its record, by the device that made it', async () => {
+  const { ann, made, serving } = await published();
+  serving.stop();
+  assert.equal(ann.formAgain(made), made.fragment);
+  const ben = await member(BEN, table().host);
+  assert.equal(ben.formAgain(made), null);
+  assert.ok(made.fragment.length < 2_600, `${made.fragment.length} characters`);
+});
+
+test('a flooded link stays slow for itself alone: others are answered, files too', async () => {
+  const t = table();
+  const ann = await member(ANN, t.host, { waitMs: 10_000 });
+  const make = async () => {
+    const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt: null });
+    await ann.serveForm(made);
+    return made;
+  };
+  const flooded = [await make(), await make(), await make()];
+  const quiet = await make();
+  const file = await ann.share({ paths: ['plan.md'], access: 'view', expiresAt: null });
+  // Connections that say nothing, as many as they can get, on three links.
+  const sockets: WebSocket[] = [];
+  let paired = 0;
+  for (const { meet } of flooded) {
+    for (let i = 0; i < 14; i++) {
+      const ws = new WebSocket(`${relay.url}/v1/reach/${meet}`);
+      ws.onmessage = (e) => void (e.data === 'paired' && paired++);
+      ws.onerror = () => {};
+      sockets.push(ws);
+    }
+  }
+  await wait(800);
+  assert.ok(paired >= 3 && paired <= 3 * FORM_CONNECTIONS, `${paired} places taken`);
+  assert.ok(paired <= 3 + FORM_POOL, 'one for each link, and the four they share');
+  const started = Date.now();
+  const form = await openForm(quiet.fragment, opts);
+  await form.add(bytes('fine'), opts);
+  const files = await connect(file.fragment, { timeoutMs: 5_000 });
+  files.close();
+  assert.ok(Date.now() - started < 3_000, `${Date.now() - started} ms`);
+  assert.equal(t.rows.size, 1);
+  for (const ws of sockets) ws.close();
+});
+
+test('a visitor that sends too much, stalls, or says nothing is let go', async () => {
+  const { link, serving } = await published({ formTimings: { helloMs: 300, requestMs: 300, leaveMs: 300 } });
+  const silent = await raw(link, link.guestSeed);
+  assert.deepEqual((await silent.next())?.header, { t: 'no', reason: 'refused' });
+  await silent.gone;
+  const idle = await letIn(link, null);
+  assert.deepEqual((await idle.next())?.header, { t: 'no', reason: 'refused' });
+  await idle.gone;
+  const loud = await raw(link, link.guestSeed);
+  const chunk = new Uint8Array(200_000);
+  for (let i = 0; i < 5; i++) loud.conn.write(chunk);
+  await loud.gone;
+  serving.stop();
+});
