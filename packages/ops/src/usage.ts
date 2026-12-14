@@ -10,11 +10,13 @@ export interface FunctionUsage {
   kind: 'worker' | 'durable-object';
   /** The script, or for a namespace the script that owns it when known. */
   name: string;
+  /** For a Durable Object, everything that woke it except messages and closes on a WebSocket, which `wsIn` has. */
   requests: number;
   errors: number;
   cpuMs: number;
   /** Durable Objects only: billed duration, at 128 MB per active object. */
   gbSeconds: number;
+  /** Messages received on WebSockets, and their closes: Cloudflare reports the two together. */
   wsIn: number;
   wsOut: number;
   /** Response bytes sent (Cloudflare reports no request bytes for Workers). */
@@ -128,7 +130,7 @@ const QUERY = `query Usage($a: String!, $s: Date!, $e: Date!) {
       sum { requests errors cpuTimeUs responseBodySize } dimensions { scriptName date }
     }
     di: durableObjectsInvocationsAdaptiveGroups(limit: 10000, filter: { date_geq: $s, date_leq: $e }) {
-      sum { requests errors responseBodySize } dimensions { scriptName namespaceId date }
+      sum { requests errors responseBodySize } dimensions { scriptName namespaceId type date }
     }
     dp: durableObjectsPeriodicGroups(limit: 10000, filter: { date_geq: $s, date_leq: $e }) {
       sum { activeTime cpuTime inboundWebsocketMsgCount outboundWebsocketMsgCount } dimensions { namespaceId date }
@@ -138,7 +140,7 @@ const QUERY = `query Usage($a: String!, $s: Date!, $e: Date!) {
 
 interface Raw {
   w: { sum: { requests: number; errors: number; cpuTimeUs: number; responseBodySize: number }; dimensions: { scriptName: string; date: string } }[];
-  di: { sum: { requests: number; errors: number; responseBodySize: number }; dimensions: { scriptName: string; namespaceId?: string; date: string } }[];
+  di: { sum: { requests: number; errors: number; responseBodySize: number }; dimensions: { scriptName: string; namespaceId?: string; type?: string; date: string } }[];
   dp: {
     sum: { activeTime: number; cpuTime: number; inboundWebsocketMsgCount: number; outboundWebsocketMsgCount: number };
     dimensions: { namespaceId: string; date: string };
@@ -150,6 +152,13 @@ interface Raw {
  * renamed worker's analytics under its first name, so both names count as one.
  */
 export const RENAMED: Record<string, string> = { 'workspace-relay': 'relay', 'workspace-ops': 'operations' };
+
+/**
+ * The type Cloudflare gives a Durable Object invocation that is a message (or
+ * a close) on a hibernating WebSocket. Analytics counts each as a whole
+ * request; billing counts messages 20 to 1, so they are kept apart.
+ */
+const WEBSOCKET_EVENT = 'hibernation';
 
 /** Turns the three analytics groups into per-day usage, keyed by namespace id in `labels`. */
 export function fromRaw(raw: Raw, labels: Record<string, string> = {}): DayUsage[] {
@@ -180,7 +189,8 @@ export function fromRaw(raw: Raw, labels: Record<string, string> = {}): DayUsage
   const only = doScripts.size === 1 ? [...doScripts][0]! : null;
   for (const r of raw.di) {
     const f = get(r.dimensions.date, 'durable-object', r.dimensions.scriptName);
-    f.requests += r.sum.requests;
+    if (r.dimensions.type === WEBSOCKET_EVENT) f.wsIn += r.sum.requests;
+    else f.requests += r.sum.requests;
     f.errors += r.sum.errors;
     f.bytesOut += r.sum.responseBodySize;
   }

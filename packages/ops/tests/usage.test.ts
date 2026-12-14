@@ -36,6 +36,33 @@ test('incoming WebSocket messages count as Durable Object requests at 20 to 1', 
   assert.equal(t.doRequests, 4339 + 400 / 20);
 });
 
+test('messages Cloudflare reports among the invocations are billed as messages too', () => {
+  const at = { scriptName: 'relay', namespaceId: 'ns1', date: '2026-12-14' };
+  const zero = { errors: 0, responseBodySize: 0 };
+  const days = fromRaw({
+    w: [],
+    di: [
+      { sum: { requests: 3000, ...zero }, dimensions: { ...at, type: 'fetch' } },
+      { sum: { requests: 1000, ...zero }, dimensions: { ...at, type: 'alarm' } },
+      { sum: { requests: 100_000, ...zero }, dimensions: { ...at, type: 'hibernation' } },
+    ],
+    dp: [],
+  });
+  assert.equal(totals(days[0]!.functions).doRequests, 4000 + 100_000 / 20);
+});
+
+test('now and all time are shown when the relay counts them, and all time from the kept days when it does not', () => {
+  const day = { outcomes: { no_peer: 1199, left: 1, peer_left: 1 }, met: 2, waitedMs: 0, connectedMs: 120_000, bytes: 5000 };
+  const base: Data = { email: 'person@example.com', now: '2026-12-14T19:00:00Z', days: [], relay: [{ day: '2026-11-20', totals: day }] };
+  const without = view(base, 'today', 'paid');
+  assert.doesNotMatch(without, /Active connections/);
+  assert.match(without, /Since 20 Nov 2026/);
+  assert.match(without, /1,201/);
+  const counted = view({ ...base, active: { met: 2, waiting: 5 }, allTime: { since: '2026-11-20', totals: { ...day, outcomes: { left: 54_321 } } } }, 'today', 'paid');
+  assert.match(counted, /Active connections<\/span>.*?<div class="value">7</);
+  assert.match(counted, /54,321/);
+});
+
 test('the paid plan charges only past what it includes', () => {
   const small = paidCost(totals(fromRaw(raw).flatMap((d) => d.functions)));
   assert.equal(small.usage, 0);

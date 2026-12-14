@@ -37,7 +37,7 @@ function showCurrency(): void {
 }
 
 function draw(): void {
-  if (failure !== undefined) main.innerHTML = problem(data?.email, period, failure);
+  if (failure !== undefined) main.innerHTML = problem(data?.email, failure);
   else if (data) main.innerHTML = view(data, period, plan);
   else return;
   showCurrency();
