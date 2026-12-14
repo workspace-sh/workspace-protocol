@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { containerDecode, containerEncode, delegate, principalFromSeed, readDelegation, replayStore } from '@workspace.sh/ucan-boundary';
+import { containerDecode, containerEncode, delegate, invocationContainer, invoke, principalFromSeed, readDelegation, replayStore } from '@workspace.sh/ucan-boundary';
 
 import { checkGuestRequest, guestRequest, issueGuestGrant, readGuestGrant, SHARE_EDIT } from '../src/share/grant.ts';
 
@@ -74,4 +74,26 @@ test('a view link cannot write; an edit link can, and a revoked guest grant stop
   const again = await guestRequest({ grant: edit.grant, guestSeed: edit.guestSeed, share: 's1', op: 'write', path: 'a.md' });
   const refused = await checkGuestRequest(again, { ...base, replayStore: replayStore(), isRevoked: (cid) => cid === editCid });
   assert.equal(refused.ok, false);
+});
+
+test('a guest’s key passes nothing on, not even to itself', async () => {
+  const { root, guest, guestSeed, grant } = await setup('view');
+  const key = await principalFromSeed(guestSeed);
+  const held = await Promise.all(containerDecode(grant).map(readDelegation));
+  const proofs = [held.find((d) => d.issuer === root.did())!, held.find((d) => d.audience === guest)!];
+  const args = { share: 's1', path: 'a.md' };
+  const ask = async (hops: typeof proofs) =>
+    checkGuestRequest(invocationContainer(await invoke({ issuer: key, subject: root.did(), cmd: '/workspace/files/read', args, proofs: [...proofs, ...hops], ttl: 60 })), {
+      rootDid: root.did(),
+      guest,
+      share: 's1',
+      op: 'read',
+      path: 'a.md',
+      replayStore: replayStore(),
+    });
+  assert.equal((await ask([])).ok, true);
+  const hop = await delegate({ issuer: key, audience: guest, subject: root.did(), cmd: '/workspace/files/read', policy: [['like', '.path', '*a*']], expiration: null });
+  const refused = await ask([hop]);
+  assert.ok(!refused.ok);
+  assert.match(refused.error, /does not accept/);
 });

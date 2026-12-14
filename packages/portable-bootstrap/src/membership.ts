@@ -142,6 +142,8 @@ export async function verifyMembership(input: VerifyMembershipInput): Promise<Me
     audience: input.self,
     subject: input.rootDid,
     cmd: CONNECT,
+    // A view link's grant covers this command too, but only with the share's id as an argument.
+    noArgs: true,
     maxTtl: CONNECT_TTL,
     replayStore: input.replayStore,
     isRevoked: input.isRevoked,

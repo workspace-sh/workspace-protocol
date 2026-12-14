@@ -144,6 +144,8 @@ export async function checkGuestRequest(
     audience: opts.rootDid,
     subject: opts.rootDid,
     cmd: commandFor(opts.op),
+    // The link's key passes nothing on: a delegation it signed would bring a policy of the guest's own making.
+    accept: (d) => d.issuer !== opts.guest,
     replayStore: opts.replayStore,
     maxTtl: REQUEST_TTL_S * 2,
     ...(opts.isRevoked ? { isRevoked: opts.isRevoked } : {}),

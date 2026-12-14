@@ -319,6 +319,9 @@ from encryption-layer access.
   - every token is signed by the key its issuer DID encodes, each delegation
     is issued by the audience of the one above it, the chain starts at the
     workspace's root, and every command on it covers connecting;
+  - it has no arguments. A live share's view grant is `/workspace/files/read`,
+    which covers this command too, narrowed by a policy on `.share`: with no
+    `share` to satisfy it, a link is not a membership;
   - the invocation names this peer as executor, has not expired and lives no
     longer than a minute, and has not been seen before (a replay store);
   - no delegation on the chain is revoked (`isRevoked`, by CID, from the
@@ -328,6 +331,13 @@ from encryption-layer access.
   An invocation copied off another connection names another issuer and
   another executor; one replayed on the same connection is in the replay
   store.
+
+  Who issued each delegation, to whom, about what and for which command is
+  settled before any policy is evaluated, here and for every invocation
+  `checkInvocation` checks. A policy can be written to take a long time (a
+  [glob](https://github.com/ucan-wg/delegation#glob-matching) may hold any
+  number of `*`), so a stranger's is never run: only those on a chain from the
+  workspace's root.
 
 The remaining piece is **topic rotation** (point 2) — rotating the
 discovery topic alongside `K0_org` on departure so a revoked peer can't
