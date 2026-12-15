@@ -20,6 +20,7 @@
 //
 // The `Transport` type below is erased at compile time and never reaches the
 // bundler, so it can keep coming from the barrel.
+import type { Role } from '../base.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
 import type { Transport } from '@workspace.sh/p2p-runtime/ipc/contract';
@@ -292,7 +293,7 @@ export class RemoteWorkspace {
    * Invite a peer by DID. Admin-only (requires the root key) — throws
    * (via the child's own check) if this handle isn't the admin.
    */
-  async invite(recipientDid: string, role?: 'editor' | 'viewer'): Promise<void> {
+  async invite(recipientDid: string, role?: Role): Promise<void> {
     await this.rpc({ method: 'wsInvite', handle: this.handle, recipientDid, ...(role === undefined ? {} : { role }) });
   }
 
@@ -396,7 +397,7 @@ export class RemoteWorkspace {
    * mints a new one rather than reopening an old one.
    */
   async createInvite(
-    opts: { uses?: number; expiresInMs?: number; label?: string; role?: 'editor' | 'viewer' } = {},
+    opts: { uses?: number; expiresInMs?: number; label?: string; role?: Role } = {},
   ): Promise<WsCreateInviteResult> {
     return (await this.rpc({
       method: 'wsCreateInvite',
@@ -432,7 +433,7 @@ export class RemoteWorkspace {
   }
 
   /** Make a member an editor or a viewer. Admin-only. Takes effect on their devices while they are connected. */
-  async setMemberRole(memberDid: string, role: 'editor' | 'viewer'): Promise<void> {
+  async setMemberRole(memberDid: string, role: Role): Promise<void> {
     await this.rpc({ method: 'wsSetMemberRole', handle: this.handle, memberDid, role });
   }
 

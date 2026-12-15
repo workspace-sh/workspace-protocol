@@ -360,6 +360,14 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
   An Admin's or Manager's delegation admits, removes, changes roles and sets
   relays as the root does, by invocations checked in `apply`; a role change
   re-grants the member.
+- The log records each of the four roles. In `apply`, a managing record's
+  issuer reaches no further than its own role (Levels rule 3): a Manager
+  admits, changes and removes Managers, Collaborators and Viewers, an Admin
+  anyone but the Owner, and nobody changes or removes the Owner. The role
+  counted is the lower of the issuer's delegation and the role the log last
+  gave it. A Manager, who writes no files, appends these records
+  optimistically from its own device, and `apply` takes them when the
+  invocation holds; its data blocks are still refused.
 - Live shares of a file or folder to a guest, as a chain workspace → member →
   guest, recorded in the log.
 - Grants for the whole workspace only, with no policy. Grants on a folder

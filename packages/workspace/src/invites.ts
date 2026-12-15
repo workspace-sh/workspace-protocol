@@ -16,6 +16,8 @@
 // This is device-local admin state and belongs in the data directory, never in
 // the workspace folder. The folder is the thing people copy about.
 
+import type { Role } from './base.ts';
+
 /** What an admin knows about one invite. */
 export interface InviteRecord {
   /** The CID of the invite's delegation. Never its seed. */
@@ -31,7 +33,7 @@ export interface InviteRecord {
   /** Optional words from the admin, so a list of invites can be told apart. */
   readonly label?: string;
   /** What whoever claims it may do. Absent is an editor, as every invite was before roles. */
-  readonly role?: 'editor' | 'viewer';
+  readonly role?: Role;
   /**
    * The invite's chain, a UCAN container in base64, on the admin that minted
    * it: what taking it back revokes. Absent on an admin that learned of it
@@ -84,7 +86,7 @@ export class InviteStore {
     expiresAt?: number;
     uses?: number;
     label?: string;
-    role?: 'editor' | 'viewer';
+    role?: Role;
     chain?: string;
     now?: number;
   }): InviteRecord {
@@ -98,7 +100,7 @@ export class InviteStore {
       usesLeft: args.uses ?? DEFAULT_INVITE_USES,
       revoked: false,
       ...(args.label === undefined ? {} : { label: args.label }),
-      ...(args.role === 'viewer' ? { role: args.role } : {}),
+      ...(args.role && args.role !== 'editor' ? { role: args.role } : {}),
       ...(args.chain === undefined ? {} : { chain: args.chain }),
     };
     this.records.set(record.id, record);
@@ -111,7 +113,7 @@ export class InviteStore {
    * its delegation has already been checked, so its expiry, uses and role
    * are the delegation's. An invite this device knows already is left as it is.
    */
-  adopt(args: { id: string; expiresAt: number; uses: number; role?: 'editor' | 'viewer'; now?: number }): void {
+  adopt(args: { id: string; expiresAt: number; uses: number; role?: Role; now?: number }): void {
     if (this.records.has(args.id)) return;
     this.create(args);
   }

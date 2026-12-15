@@ -10,6 +10,8 @@
 // One child process can host multiple open Workspace instances, each
 // identified by an opaque `handle` returned from wsCreate/wsOpen.
 
+import type { Role } from '../base.ts';
+
 export type Hex = string;
 
 export interface Request {
@@ -131,7 +133,7 @@ export interface StatusEvent {
    * What this device may do, once its admission has reached it. Additive:
    * absent from an older child. See `WorkspaceStatus.role`.
    */
-  role?: 'editor' | 'viewer';
+  role?: Role;
   /**
    * When this device's access was revoked, epoch ms, once it has read that.
    * Additive: absent from an older child, and absent too for a device revoked
@@ -348,7 +350,7 @@ export type Params =
     }
   /** Stop the ask named `askId`. It fails with `JOIN_CANCELLED`. */
   | { method: 'wsAskCancel'; askId: string }
-  | { method: 'wsInvite'; handle: string; recipientDid: string; role?: 'editor' | 'viewer' }
+  | { method: 'wsInvite'; handle: string; recipientDid: string; role?: Role }
   /** Start or stop answering requests to join. Admin-only. */
   | { method: 'wsRequestsEnabled'; handle: string; enabled: boolean }
   /** Requests currently waiting to be answered, oldest first. */
@@ -366,7 +368,7 @@ export type Params =
       /** The admin's own words, so a list of invites can be told apart. */
       label?: string;
       /** What whoever claims it may do. Default editor. */
-      role?: 'editor' | 'viewer';
+      role?: Role;
     }
   /** Invites still worth showing, newest first. Never their secrets. */
   | { method: 'wsListInvites'; handle: string }
@@ -375,7 +377,7 @@ export type Params =
   /** Stop admitting a device. Admin-only, and forward-only — see `Workspace.revokeMember`. */
   | { method: 'wsRevokeMember'; handle: string; memberDid: string }
   /** Make a member an editor or a viewer. Admin-only. See `Workspace.setMemberRole`. */
-  | { method: 'wsSetMemberRole'; handle: string; memberDid: string; role: 'editor' | 'viewer' }
+  | { method: 'wsSetMemberRole'; handle: string; memberDid: string; role: Role }
   /** Allow or refuse relays for the workspace. Admin-only. See `Workspace.setRelaysAllowed`. */
   | { method: 'wsSetRelaysAllowed'; handle: string; allow: boolean; only?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }> }
   /** Everyone this workspace has been told is no longer a member, oldest first. */
@@ -534,7 +536,7 @@ export interface WireInvite {
   revoked: boolean;
   label?: string;
   /** Absent is an editor. */
-  role?: 'editor' | 'viewer';
+  role?: Role;
 }
 export interface WsCreateInviteResult {
   /**
@@ -581,7 +583,7 @@ export interface WireMember {
   /** Whether a device of theirs writes yet (multi-writer plan § 3.3). */
   writes?: boolean;
   /** What it may do. Additive: absent from an older child, which had only editors. */
-  role?: 'editor' | 'viewer';
+  role?: Role;
 }
 export interface WsListMembersResult {
   members: WireMember[];

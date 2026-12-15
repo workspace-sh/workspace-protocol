@@ -58,13 +58,25 @@ const KEY_BYTES = 32;
 export const DEVICE_NAME_MAX = 64;
 
 /**
- * What a member may do. An editor reads and writes; a viewer only reads.
- * A member admitted with no role is an editor, as every member was before
- * roles. A device a member vouched for has that member's role.
+ * What a member may do (docs/permissions/roles-and-sharing.md § Roles): an
+ * Admin does everything but what is the Owner's; a Manager manages members
+ * and settings and reads; an editor (Collaborator) reads and writes; a viewer
+ * only reads. A member admitted with no role is an editor, as every member
+ * was before roles. A device a member vouched for has that member's role. The
+ * Owner is the workspace's root, never a role a record gives.
  */
-export type Role = 'editor' | 'viewer';
+export type Role = 'admin' | 'manager' | 'editor' | 'viewer';
 
-const isRole = (v: unknown): v is Role => v === 'editor' || v === 'viewer';
+const ROLES: readonly Role[] = ['viewer', 'editor', 'manager', 'admin'];
+
+const isRole = (v: unknown): v is Role => ROLES.includes(v as Role);
+
+/** How far a role reaches, lowest first; the root (Owner) is above them all. */
+const RANK: Record<Role, number> = { viewer: 0, editor: 1, manager: 2, admin: 3 };
+const OWNER_RANK = 4;
+
+/** Whether a role writes to the workspace's files: a Collaborator's or an Admin's. */
+export const writesFiles = (role: Role): boolean => role === 'editor' || role === 'admin';
 
 /** A record in the system view, and the system blocks that make them. */
 export type SystemRecord =
@@ -185,11 +197,34 @@ async function authorised(
   block: { ucan?: unknown },
   rootDid: Did,
   cmd: string,
-): Promise<{ issuer: Did; args: Record<string, unknown>; cid: string; holders: Did[] } | null> {
+): Promise<{ issuer: Did; args: Record<string, unknown>; cid: string; holders: Did[]; held: string | null } | null> {
   if (typeof block.ucan !== 'string') return null;
   const checked = await checkInvocation(b4a.from(block.ucan, 'base64'), { audience: rootDid, subject: rootDid, cmd, now: 0 });
   if (!checked.ok) return null;
-  return { issuer: checked.invocation.issuer, args: checked.invocation.args, cid: checked.invocation.cid, holders: checked.holders };
+  const held = checked.invocation.proofs.at(-1)?.cmd ?? null;
+  return { issuer: checked.invocation.issuer, args: checked.invocation.args, cid: checked.invocation.cid, holders: checked.holders, held };
+}
+
+/**
+ * How far the issuer of a managing invocation reaches: the root's own, else
+ * what its chain gives it (`/workspace` is an Admin's, `/workspace/manage` a
+ * Manager's), never above the role the log last gave it. A removed member
+ * reaches nothing.
+ */
+function reachOf(a: { issuer: Did; held: string | null }, rootDid: Did, state: Membership): number {
+  if (a.issuer === rootDid) return OWNER_RANK;
+  const member = state.via.get(a.issuer) ?? a.issuer;
+  if (state.removed.has(member)) return -1;
+  const chain = a.held === '/workspace' ? RANK.admin : a.held?.startsWith('/workspace/manage') ? RANK.manager : -1;
+  const given = state.roles.get(member);
+  return given === undefined ? chain : Math.min(chain, RANK[given]);
+}
+
+/** The rank `did` has now, for a record that would change it: the root's, its role's, or none for someone not a member. */
+function rankNow(state: Membership, rootDid: Did, did: Did): number {
+  if (did === rootDid) return OWNER_RANK;
+  if (!state.members.has(did) || state.removed.has(did)) return -1;
+  return RANK[roleOf(state, did)];
 }
 
 /**
@@ -279,7 +314,7 @@ export function membership(records: readonly SystemRecord[]): Membership {
     } else if (r.t === 'role') {
       roles.set(r.did, r.role);
       // A viewer's writer keys, and those of the devices it vouched for, were taken away.
-      if (r.role === 'viewer') for (const did of [r.did, ...vouchedBy(state, r.did)]) writers.delete(did);
+      if (!writesFiles(r.role)) for (const did of [r.did, ...vouchedBy(state, r.did)]) writers.delete(did);
     } else if (r.t === 'remove') {
       // What it vouched for goes with it.
       for (const device of vouchedBy(state, r.did)) {
@@ -349,29 +384,36 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
       const v = parse(body);
       if (v === null) continue;
 
-      if (v.t === 'member' && !node.optimistic) {
+      // Managing records come from writers, or optimistically from a Manager,
+      // who manages without writing files: the invocation is the authority,
+      // and its issuer reaches no further than its own role (§ Levels rule 3).
+      if (v.t === 'member') {
         const a = await authorisedOnce(v, MEMBERS_ADD);
         if (a === null || !isDid(a.args.did)) continue;
         const did = a.args.did;
         const role = isRole(a.args.role) ? a.args.role : undefined;
+        const reach = reachOf(a, rootDid, state);
+        if (did === rootDid || RANK[role ?? 'editor'] > reach || rankNow(state, rootDid, did) > reach) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
         state.members.add(did);
         state.removed.delete(did);
         state.via.delete(did);
         if (role) state.roles.set(did, role);
         else state.roles.delete(did);
         await record({ t: 'member', did, ...(role ? { role } : {}), cid: a.cid });
-      } else if (v.t === 'relays' && !node.optimistic) {
+      } else if (v.t === 'relays') {
         const a = await authorisedOnce(v, SETTINGS_RELAYS);
-        if (a === null || typeof a.args.allow !== 'boolean') continue;
+        if (a === null || typeof a.args.allow !== 'boolean' || reachOf(a, rootDid, state) < RANK.manager) continue;
         const allow = a.args.allow;
         const only = allow && a.args.only !== undefined ? relayList(a.args.only) : null;
         // A list that does not read as relays is refused whole, not trimmed.
         if (only === undefined) continue;
         if (state.relaysAllowed === allow && JSON.stringify(state.relaysOnly) === JSON.stringify(only)) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
         state.relaysAllowed = allow;
         state.relaysOnly = only;
         await record({ t: 'relays', allow, ...(only ? { only } : {}), cid: a.cid });
-      } else if (v.t === 'role' && !node.optimistic) {
+      } else if (v.t === 'role') {
         const a = await authorisedOnce(v, MEMBERS_ROLE);
         if (a === null || !isDid(a.args.did) || !isRole(a.args.role)) continue;
         const did = a.args.did;
@@ -379,18 +421,23 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         // Only for a member admitted itself: a vouched device has the role of the member that vouched for it.
         if (!state.members.has(did) || state.removed.has(did) || state.via.has(did)) continue;
         if ((state.roles.get(did) ?? 'editor') === role) continue;
+        const reach = reachOf(a, rootDid, state);
+        if (did === rootDid || RANK[role] > reach || rankNow(state, rootDid, did) > reach) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
         state.roles.set(did, role);
-        if (role === 'viewer') {
+        if (!writesFiles(role)) {
           for (const d of [did, ...vouchedBy(state, did)]) {
             for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
             state.writers.delete(d);
           }
         }
         await record({ t: 'role', did, role, cid: a.cid });
-      } else if (v.t === 'remove' && !node.optimistic) {
+      } else if (v.t === 'remove') {
         const a = await authorisedOnce(v, MEMBERS_REMOVE);
         if (a === null || !isDid(a.args.did)) continue;
         const did = a.args.did;
+        if (did === rootDid || rankNow(state, rootDid, did) > reachOf(a, rootDid, state)) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
         for (const d of [did, ...vouchedBy(state, did)]) {
           for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
           state.writers.delete(d);
@@ -439,7 +486,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const did = a.issuer;
         const blobs = typeof a.args.blobs === 'string' ? (a.args.blobs as LogKey) : undefined;
         if (!state.members.has(did) || state.removed.has(did)) continue;
-        if (roleOf(state, did) !== 'editor') continue;
+        if (!writesFiles(roleOf(state, did))) continue;
         if ((state.writers.get(did) ?? []).some((w) => w.key === node.from)) continue;
         await host.ackWriter(node.from);
         await host.addWriter(node.from, { indexer: false });
@@ -690,10 +737,19 @@ export async function nameDevice(base: MultiLog, name: string): Promise<void> {
   await base.append(tagged(SYSTEM, enc({ t: 'name', name: cleanDeviceName(name) })));
 }
 
+/**
+ * A record that manages members or settings: from a writer as any record, or
+ * optimistically from a device that doesn't write files (a Manager's), which
+ * `apply` takes when its invocation holds.
+ */
+async function appendManaging(base: MultiLog, record: Authorised & { t: string }): Promise<void> {
+  await base.append(tagged(SYSTEM, enc(record)), base.writable ? {} : { optimistic: true });
+}
+
 /** Admit `did`: the record that it is a member, and what it may write. An editor when no role is given. */
 export async function admitMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did, role?: Role): Promise<void> {
-  const ucan = await signed(signer, rootDid, MEMBERS_ADD, { did, ...(role === 'viewer' ? { role } : {}) });
-  await base.append(tagged(SYSTEM, enc({ t: 'member', ucan } satisfies Authorised & { t: string })));
+  const ucan = await signed(signer, rootDid, MEMBERS_ADD, { did, ...(role && role !== 'editor' ? { role } : {}) });
+  await appendManaging(base, { t: 'member', ucan } satisfies Authorised & { t: string });
 }
 
 /**
@@ -703,7 +759,7 @@ export async function admitMember(base: MultiLog, signer: Signer, rootDid: Did, 
  */
 export async function setRole(base: MultiLog, signer: Signer, rootDid: Did, did: Did, role: Role): Promise<void> {
   const ucan = await signed(signer, rootDid, MEMBERS_ROLE, { did, role });
-  await base.append(tagged(SYSTEM, enc({ t: 'role', ucan })));
+  await appendManaging(base, { t: 'role', ucan });
 }
 
 /** The most relays a workspace may name. */
@@ -731,13 +787,13 @@ function relayList(v: unknown): RelayDescription[] | undefined {
  */
 export async function setRelaysAllowed(base: MultiLog, signer: Signer, rootDid: Did, allow: boolean, only?: RelayDescription[]): Promise<void> {
   const ucan = await signed(signer, rootDid, SETTINGS_RELAYS, { allow, ...(allow && only ? { only: only as unknown as Record<string, unknown>[] } : {}) });
-  await base.append(tagged(SYSTEM, enc({ t: 'relays', ucan })));
+  await appendManaging(base, { t: 'relays', ucan });
 }
 
 /** Stop `did` writing: the admin's record, which removes every writer key it has. */
 export async function removeMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did): Promise<void> {
   const ucan = await signed(signer, rootDid, MEMBERS_REMOVE, { did });
-  await base.append(tagged(SYSTEM, enc({ t: 'remove', ucan })));
+  await appendManaging(base, { t: 'remove', ucan });
 }
 
 /** Record a live share, or a change to one: what, with whom, and how (workspace#1088). */
@@ -784,8 +840,8 @@ export async function askToWrite(base: MultiLog, signer: Signer, rootDid: Did, b
   const state = membership(await systemRecords(base));
   const { members, removed, writers } = state;
   if (!members.has(did) || removed.has(did)) return false;
-  // A viewer's join would not be applied; it asks once it is made an editor.
-  if (roleOf(state, did) !== 'editor') return false;
+  // A Viewer's or Manager's join would not be applied; it asks once its role writes files.
+  if (!writesFiles(roleOf(state, did))) return false;
   if ((writers.get(did) ?? []).some((w) => w.key === base.localWriterKey)) return false;
   const ucan = await signed(signer, rootDid, JOIN, { base: base.key, writerKey: base.localWriterKey, ...(blobs ? { blobs } : {}) });
   await base.append(tagged(SYSTEM, enc({ t: 'join', ucan })), { optimistic: true });

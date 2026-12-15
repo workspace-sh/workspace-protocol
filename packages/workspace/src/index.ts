@@ -2076,7 +2076,7 @@ export class Workspace {
     // The role is also the command its delegations carry: an editor's cover
     // joining as a writer, a viewer's only reading. A fresh grant says so,
     // delivered as any grant is, ahead of the record; the member's device takes it up.
-    await this.regrant(memberDid, role === 'viewer' ? 'viewer' : 'editor');
+    await this.regrant(memberDid, role);
     await setRole(this.base, signer, this.rootDid, memberDid, role);
   }
 
