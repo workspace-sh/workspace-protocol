@@ -216,7 +216,7 @@ first of the two and not the second, and can't make a form link.
 
 ### Content keys
 
-**Built (steps 1 and 2 of #186):** the root scope, and the path check. `K0` encrypts the log and every
+**Built (steps 1 to 3 of #186):** the root scope, the path check, and folders and files shared with members (below). `K0` encrypts the log and every
 member holds it; each document entry is sealed under the workspace root's
 content key, which only holders of a whole-workspace grant get. The rest of
 this section is the design for folders, files and groups.
@@ -247,6 +247,34 @@ this section is the design for folders, files and groups.
   needs only `/workspace/files/edit/add` on its paths, and can't read it back.
 - **Blobs** (images and other files) are sealed under the content key too,
   chunk by chunk, inside `K0`.
+- **Sharing a path with a member (step 3).** A `grant` record: an invocation
+  of `/workspace/files/share {path, did, role}` and the grant it gives,
+  checked together. The grant is the role's commands limited to the path
+  (`like` for a folder, ending `/`; `==` for a file), plus connecting and,
+  for a role that writes, joining as a writer, with no limit: the gate's
+  invocation names no path, and keys decide what a connection reads; every
+  block a writer appends is still checked against its paths. The maker
+  shares only what it holds there, at its role there or below; reach is
+  counted per path, so a Manager given `Projects/` manages only there (its
+  managing names no path, so it admits and removes no one).
+- **Members admitted to paths alone** (`member` with `scoped`) have no
+  whole-workspace grant and never get the root key: what they hold is their
+  grants. No device delivers them a whole-workspace grant on sight.
+- **A path's key** is minted on its first share, sealed `under` the key of
+  the nearest folder above it that has one (else the root's) and `to` each
+  member given that path directly; keys already minted beneath a newly keyed
+  folder are sealed under it as well. A writer uses the narrowest key it
+  holds that covers every path it writes.
+- **Taking access back is lazy.** A removal marks each scope the person held,
+  and those beneath (every scope, for a member of the whole workspace), as
+  needing a new epoch. The next write under such a scope first mints the next
+  epoch, folders above it first, sealed for those who remain; nothing new is
+  written under a key the removed person holds, and no device has to be
+  online at the moment of removal.
+- **A shared folder or file that moves** has each of its keys recorded at the
+  new path (the same key, sealed under the key now above it and to its direct
+  holders) and each grant given again there; what was written stays under the
+  old path's key, which its holders keep.
 - **Where keys travel.** With each grant: every `deliver` record is followed
   by a box for the member's device, and a device a member links gets one from
   that member. The Owner's device mints the root key when it creates the

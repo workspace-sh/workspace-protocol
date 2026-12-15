@@ -211,6 +211,8 @@ export type Method =
   | 'wsRevokeInvite'
   | 'wsRevokeMember'
   | 'wsSetMemberRole'
+  | 'wsShareWithMember'
+  | 'wsHoldersOf'
   | 'wsSetRelaysAllowed'
   | 'wsRevokedMembers'
   | 'wsListMembers'
@@ -378,6 +380,8 @@ export type Params =
   | { method: 'wsRevokeMember'; handle: string; memberDid: string }
   /** Give a member a role up to this device's own. The Owner's, an Admin's or a Manager's device. See `Workspace.setMemberRole`. */
   | { method: 'wsSetMemberRole'; handle: string; memberDid: string; role: Role }
+  | { method: 'wsShareWithMember'; handle: string; path: string; memberDid: string; role: Exclude<Role, 'admin'> }
+  | { method: 'wsHoldersOf'; handle: string; path: string }
   /** Allow or refuse relays for the workspace. Admin-only. See `Workspace.setRelaysAllowed`. */
   | { method: 'wsSetRelaysAllowed'; handle: string; allow: boolean; only?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }> }
   /** Everyone this workspace has been told is no longer a member, oldest first. */
@@ -559,6 +563,11 @@ export interface WsRevokeInviteResult {
   /** False when there was no such invite to take back. */
   revoked: boolean;
 }
+/** Who holds a path (#186 step 3), as `Workspace.holdersOf` says. */
+export interface WsHoldersOfResult {
+  holders: Array<{ did: string; role: Role; via: string }>;
+}
+
 export interface WsSetMemberRoleResult {
   ok: true;
 }

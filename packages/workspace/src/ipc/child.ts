@@ -55,6 +55,7 @@ import type {
   WsRevokeInviteResult,
   WsRevokeMemberResult,
   WsSetMemberRoleResult,
+  WsHoldersOfResult,
   WsSetRelaysAllowedResult,
   WsRevokedMembersResult,
   WsListMembersResult,
@@ -748,6 +749,15 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         await ws.revokeMember(params.memberDid as Did);
         return { ok: true } satisfies WsRevokeMemberResult;
+      }
+      case 'wsShareWithMember': {
+        const ws = this.require(params.handle);
+        await ws.shareWithMember(params.path, params.memberDid as Did, params.role);
+        return { ok: true } satisfies WsSetMemberRoleResult;
+      }
+      case 'wsHoldersOf': {
+        const ws = this.require(params.handle);
+        return { holders: await ws.holdersOf(params.path) } satisfies WsHoldersOfResult;
       }
       case 'wsSetMemberRole': {
         const ws = this.require(params.handle);

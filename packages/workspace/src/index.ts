@@ -35,6 +35,8 @@ const sodium = sodiumModule as any;
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
 import { appendKey, keyRecords } from './base.ts';
+export type { PathHolder } from './access.ts';
+import { holdersOf as holdersOfIn, keyForWrite, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, type Actor, type PathHolder } from './access.ts';
 import { boxTo, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, sealBlockTo, type Keyring } from './keys.ts';
 import { admitMember, answeringDevices, askToWrite, isRole, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
@@ -2295,6 +2297,57 @@ export class Workspace {
   /** This device's keyring, and the system view's length it was opened at. */
   private ring: { at: number; ring: Keyring } | null = null;
 
+  /** This device acting on the workspace's access: signing as the root when it holds the root key, else as itself. */
+  private async actor(): Promise<Actor> {
+    return {
+      base: this.base,
+      signer: this.root ? { principal: this.root, membership: null } : await this.asDevice(),
+      rootDid: this.rootDid,
+      selves: this.selves(),
+      random: randomBytesOf,
+    };
+  }
+
+  /** What this device shares a path as: the root, or itself on its own delegations. */
+  private async sharer(): Promise<{ issuer: Principal; membership: Uint8Array | null; k0: Uint8Array; resource: string }> {
+    return this.root
+      ? { issuer: this.root, membership: null, k0: this.k0, resource: this.resource }
+      : { issuer: await this.devicePrincipal(), membership: this.membership(), k0: this.k0, resource: this.resource };
+  }
+
+  /**
+   * Share `path` (a folder ends `/`) with the member `did` at `role` (#186
+   * step 3): a grant limited to the path, and the path's key. This device
+   * shares only what it holds there, at its role or below.
+   */
+  async shareWithMember(path: string, did: Did, role: Exclude<Role, 'admin'>): Promise<void> {
+    await shareWithMemberIn(await this.actor(), { path, did, role, ...(await this.sharer()) });
+    this.ring = null;
+  }
+
+  /**
+   * Admit `did` to `path` alone, at `role`: a member with no grant on the
+   * workspace as a whole and no root key, holding only this path (and what it
+   * is given later). Its device opens the workspace with the grant this
+   * records, which carries K0.
+   */
+  async admitToPath(did: Did, path: string, role: Exclude<Role, 'admin'>): Promise<void> {
+    await admitMember(this.base, await this.asManager(), this.rootDid, did, role, undefined, { scoped: true });
+    await this.shareWithMember(path, did, role);
+  }
+
+  /** Who holds `path`, at what role, and through what: the whole workspace, or a grant on it or a folder above it. */
+  async holdersOf(path: string): Promise<PathHolder[]> {
+    await this.base.update();
+    return holdersOfIn(membership(await systemRecords(this.base)), path);
+  }
+
+  /** A shared folder or file moved: its keys and grants follow it to `to` (see access.ts `moveShared`). */
+  async moveShared(from: string, to: string): Promise<void> {
+    await moveSharedIn(await this.actor(), { from, to, ...(await this.sharer()) });
+    this.ring = null;
+  }
+
   /** Who this device opens boxes as: itself, and the root when it holds the root key. */
   private selves(): Array<{ did: Did; secretKey: Uint8Array }> {
     const selves = [{ did: this.did, secretKey: this.identitySecretKey }];
@@ -2343,6 +2396,7 @@ export class Workspace {
   private async giveRootKey(to: Did): Promise<void> {
     if (to === this.did) return;
     await this.base.update();
+    if (membership(await systemRecords(this.base)).scoped.has(to)) return;
     const current = (await this.keyring()).current(ROOT_SCOPE);
     if (current === null) return;
     const has = keyRecords(await systemRecords(this.base)).some(
@@ -2514,6 +2568,8 @@ export class Workspace {
     const out: Did[] = [];
     for (const did of state.members) {
       if (did === this.did || did === this.rootDid || state.removed.has(did) || state.via.has(did) || this.delivering.has(did)) continue;
+      // Admitted to paths alone: what it holds are its path grants, never a whole-workspace one (#186).
+      if (state.scoped.has(did)) continue;
       const grant = known.get(did);
       if (grant !== undefined && grant.role === roleOf(state, did) && this.chainsHold(grant.chains)) continue;
       out.push(did);
@@ -3239,8 +3295,10 @@ export class Workspace {
     if (opts.readers) {
       await this.dataLog.append(sealBlockTo(entry, opts.readers, paths, randomBytesOf));
     } else {
-      // The workspace root's content key, for now every document's: K0 alone opens none.
-      const current = (await this.keyring()).current(ROOT_SCOPE);
+      // The narrowest key this device holds that covers every path (a file's, a folder's, else the root's),
+      // at a new epoch first when a removal calls for one: K0 alone opens none.
+      const current = await keyForWrite(await this.actor(), paths);
+      this.ring = null;
       if (current === null) throw new Error(NO_CONTENT_KEY_YET);
       await this.dataLog.append(sealBlock(entry, current.ref, current.key, paths));
     }
