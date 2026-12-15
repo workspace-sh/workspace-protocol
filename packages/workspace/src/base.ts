@@ -70,7 +70,7 @@ export type Role = 'admin' | 'manager' | 'editor' | 'viewer';
 
 const ROLES: readonly Role[] = ['viewer', 'editor', 'manager', 'admin'];
 
-const isRole = (v: unknown): v is Role => ROLES.includes(v as Role);
+export const isRole = (v: unknown): v is Role => ROLES.includes(v as Role);
 
 /** How far a role reaches, lowest first; the root (Owner) is above them all. */
 export const RANK: Record<Role, number> = { viewer: 0, editor: 1, manager: 2, admin: 3 };
@@ -151,7 +151,13 @@ export type SystemRecord =
       cid: string;
       /** The `/ucan/revoke` of each of the guest's delegations, as UCAN containers in base64: what stops its link on every member. */
       revocations: string[];
-    };
+    }
+  /**
+   * An invite link taken back by `by` (the invocation's issuer), named by the
+   * CID of the invite's delegation. Whoever answers a claim honours it when
+   * `by` made the invite, or is the Owner or an Admin.
+   */
+  | { t: 'uninvite'; invite: string; by: Did; cid: string };
 
 /** A record carrying the invocation that authorises it: a UCAN container, base64. */
 interface Authorised {
@@ -315,6 +321,8 @@ export interface Membership {
    * them. Admitting one again takes it out.
    */
   removals: Map<Did, Extract<SystemRecord, { t: 'remove' }>>;
+  /** Invites taken back in the log: each invite's delegation CID, and who took it back. */
+  uninvited: Map<string, Did[]>;
 }
 
 /** What `did` may do: its own role, or for a vouched device the role of the member that vouched for it. */
@@ -335,7 +343,8 @@ export function membership(records: readonly SystemRecord[]): Membership {
   const via = new Map<Did, Did>();
   const roles = new Map<Did, Role>();
   const removals = new Map<Did, Extract<SystemRecord, { t: 'remove' }>>();
-  const state: Membership = { members, removed, writers, via, roles, relaysAllowed: true, relaysOnly: null, removals };
+  const uninvited = new Map<string, Did[]>();
+  const state: Membership = { members, removed, writers, via, roles, relaysAllowed: true, relaysOnly: null, removals, uninvited };
   for (const r of records) {
     if (r.t === 'member') {
       members.add(r.did);
@@ -364,6 +373,8 @@ export function membership(records: readonly SystemRecord[]): Membership {
       removals.set(r.did, r);
       writers.delete(r.did);
       via.delete(r.did);
+    } else if (r.t === 'uninvite') {
+      uninvited.set(r.invite, [...(uninvited.get(r.invite) ?? []), r.by]);
     } else if (r.t === 'relays') {
       state.relaysAllowed = r.allow;
       state.relaysOnly = r.allow && r.only ? r.only : null;
@@ -490,6 +501,15 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         }
         state.removed.add(did);
         await record(removal);
+      } else if (v.t === 'uninvite') {
+        // Anyone who manages may record it; whoever answers a claim decides
+        // whether to honour it (the invite's maker's, the Owner's or an Admin's).
+        const a = await authorisedOnce(v, MEMBERS_UNINVITE);
+        if (a === null || typeof a.args.invite !== 'string' || a.args.invite.length > 200) continue;
+        if (reachOf(a, rootDid, state) < RANK.manager) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
+        state.uninvited.set(a.args.invite, [...(state.uninvited.get(a.args.invite) ?? []), a.issuer]);
+        await record({ t: 'uninvite', invite: a.args.invite, by: a.issuer, cid: a.cid });
       } else if (v.t === 'deliver') {
         // A grant for a member, from anyone who manages: a writer's block, or
         // optimistically one from a manager that isn't a writer yet. The envelope is its own authority (its
@@ -590,6 +610,8 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
 export const MEMBERS_ADD = '/workspace/manage/members/add';
 export const MEMBERS_REMOVE = '/workspace/manage/members/remove';
 export const MEMBERS_ROLE = '/workspace/manage/members/role';
+/** Not under the invite command, which an invite's own key holds: a link's holder can't take invites back. */
+export const MEMBERS_UNINVITE = '/workspace/manage/members/uninvite';
 export const SETTINGS_RELAYS = '/workspace/manage/settings/relays';
 export const JOIN = '/workspace/files/edit/join';
 export const ATTRIBUTE = '/workspace/files/edit/attribute';
@@ -914,6 +936,16 @@ export async function setRelaysAllowed(base: MultiLog, signer: Signer, rootDid: 
 export async function removeMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did): Promise<void> {
   const ucan = await signed(signer, rootDid, MEMBERS_REMOVE, { did, at: Math.floor(Date.now() / 1000) });
   await appendManaging(base, { t: 'remove', ucan });
+}
+
+/**
+ * Take back the invite whose delegation is `invite` (its CID), for every
+ * device that answers claims: the record they honour when its issuer made
+ * the invite or is an Admin (the Owner's device revokes the delegation too).
+ */
+export async function uninvite(base: MultiLog, signer: Signer, rootDid: Did, invite: string): Promise<void> {
+  const ucan = await signed(signer, rootDid, MEMBERS_UNINVITE, { invite });
+  await appendManaging(base, { t: 'uninvite', ucan });
 }
 
 /**

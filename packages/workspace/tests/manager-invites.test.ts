@@ -1,0 +1,317 @@
+// Invite links and requests to join, answered by any Admin's or Manager's
+// device as well as the Owner's (docs/permissions/join-by-link.md § Claiming an
+// invite, "Any admin admits"; docs/permissions/roles-and-sharing.md § Levels):
+// an invite made from a device's own chain, for a role no higher than its own;
+// a claim checked against the log as it is now; a use count kept per
+// answering device; and an invite taken back from the device that made it,
+// or the Owner's or an Admin's, in the log.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import {
+  didFromSeed,
+  keyPairFromSeed,
+  publicKeyFromDid,
+  type ConnectionAuth,
+  type CreateRuntimeOptions,
+  type Did,
+  type P2PRuntime,
+  type RequestChannel,
+} from '@workspace.sh/p2p-runtime';
+import {
+  commitmentFor,
+  consumeEnvelope,
+  decodeInvite,
+  decodeRequestMessage,
+  encodeRequestMessage,
+  INVITE_COMMAND,
+} from '@workspace.sh/portable-bootstrap';
+import { chainFor, delegate, invocationContainer, invoke, principalFromSeed, readChain, readChains, type Delegated } from '@workspace.sh/ucan-boundary';
+
+import { membership, roleOf, systemRecords, uninvite } from '../src/base.ts';
+import { Workspace } from '../src/index.ts';
+import { fakeBases } from './fake-base.ts';
+import { ROOT } from './signers.ts';
+
+const seed = (n: number) => new Uint8Array(32).fill(n);
+const did = (s: Uint8Array): Did => didFromSeed(s);
+
+const ADA_S = seed(80);
+const MAX_S = seed(81);
+const BOB_S = seed(82);
+const CAROL_S = seed(83);
+const DAN_S = seed(84);
+const ERIN_S = seed(85);
+
+/** In-memory runtimes sharing one base, keeping each device's connection auth so a test can reach its request door. */
+function runtimes() {
+  const doors = new Map<Did, ConnectionAuth>();
+  const logs = new Map<string, Uint8Array[]>();
+  const createRuntime = async (opts: CreateRuntimeOptions): Promise<P2PRuntime> => {
+    const self = didFromSeed(opts.identitySeed!);
+    if (opts.auth) doors.set(self, opts.auth);
+    let counter = 0;
+    const log = (key: string, writable: boolean) => {
+      if (!logs.has(key)) logs.set(key, []);
+      const blocks = logs.get(key)!;
+      return {
+        key,
+        writable,
+        get length() {
+          return blocks.length;
+        },
+        async append(b: Uint8Array) {
+          blocks.push(b);
+          return blocks.length;
+        },
+        async get(i: number) {
+          return blocks[i]!;
+        },
+        on() {
+          return () => {};
+        },
+        async close() {},
+      };
+    };
+    return {
+      ...fakeBases(self),
+      async ready() {},
+      did: () => self,
+      async createLog() {
+        return log(`${self}-log${counter++}`, true);
+      },
+      async openLog(key: string) {
+        return log(key, false);
+      },
+      async joinTopic() {},
+      async leaveTopic() {},
+      async close() {},
+    } as unknown as P2PRuntime;
+  };
+  return { createRuntime, doors };
+}
+
+async function until(what: string, check: () => boolean | Promise<boolean>, ms = 5_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/** The Owner's device, with Ada (Admin), Max (Manager) and Bob (Collaborator) each open on its own device. */
+async function team(folder: string) {
+  const net = runtimes();
+  const owner = await Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT });
+  await owner.invite(did(ADA_S), 'admin');
+  await owner.invite(did(MAX_S), 'manager');
+  await owner.invite(did(BOB_S));
+  const open = (identitySeed: Uint8Array) => Workspace.open({ createRuntime: net.createRuntime, folder, identitySeed });
+  const [ada, max, bob] = [await open(ADA_S), await open(MAX_S), await open(BOB_S)];
+  await until('Ada and Max to write', () => ada.writable && max.writable);
+  return { net, owner, ada, max, bob, all: [owner, ada, max, bob] };
+}
+
+async function inFolder(fn: (folder: string) => Promise<void>): Promise<void> {
+  const base = await mkdtemp(join(tmpdir(), 'ws-invites-'));
+  try {
+    await fn(join(base, 'Acme.workspace'));
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+}
+
+type Answer = { verdict: string; inviteId: string };
+const answer = (ws: Workspace, invitation: Uint8Array, claimer: Uint8Array): Promise<Answer> =>
+  (ws as unknown as { answerClaim(i: Uint8Array, c: Did): Promise<Answer> }).answerClaim(invitation, did(claimer));
+
+const tokenOf = (link: string) => decodeInvite(link.slice(link.indexOf('#invite=') + '#invite='.length));
+
+/** A claim of `chain`'s invite, signed with its key, by the device `who`, for the role it gives. */
+async function claimWith(keySeed: Uint8Array, chain: readonly Delegated[], rootDid: Did, who: Uint8Array): Promise<Uint8Array> {
+  const role = chain.at(-1)!.meta?.role;
+  const invocation = await invoke({
+    issuer: await principalFromSeed(keySeed),
+    subject: rootDid,
+    cmd: INVITE_COMMAND,
+    args: { did: did(who), role },
+    proofs: [...chain],
+    ttl: 60,
+  });
+  return invocationContainer(invocation);
+}
+
+const claimOf = async (link: string, rootDid: Did, who: Uint8Array) => {
+  const token = tokenOf(link);
+  return claimWith(token.seed, await readChain(token.chain), rootDid, who);
+};
+
+/** A request channel to `ws`'s door, as the runtime hands one over, recording what `ws` sends. */
+function channelTo(net: ReturnType<typeof runtimes>, ws: Workspace, from: Uint8Array) {
+  const sent: Uint8Array[] = [];
+  const listeners: Array<(bytes: Uint8Array) => void> = [];
+  const channel: RequestChannel = {
+    remotePublicKey: publicKeyFromDid(did(from)),
+    send: (bytes) => void sent.push(bytes),
+    onMessage: (cb) => void listeners.push(cb),
+    onClose: () => {},
+    close: () => {},
+  };
+  const door = net.doors.get(ws.did)!.requests!;
+  assert.equal(door.accepts?.(), true, 'the door is open');
+  door.onChannel!(channel);
+  return {
+    say: (bytes: Uint8Array) => listeners.forEach((cb) => cb(bytes)),
+    heard: () => sent.map((b) => decodeRequestMessage(b)),
+  };
+}
+
+/** The grant a door sent `who`, opened as the joining device opens it, with the issuer and command of each leaf. */
+async function grantSent(heard: ReturnType<typeof decodeRequestMessage>[], ws: Workspace, who: Uint8Array) {
+  const grant = heard.find((m) => m.kind === 'grant');
+  assert.ok(grant !== undefined && grant.kind === 'grant', `a grant was sent: ${JSON.stringify(heard.map((m) => m.kind))}`);
+  const envelope = { recipient: did(who), resource: `workspace://v1/${ws.id}`, ucan: grant.ucan, wrappedKey: grant.wrappedKey };
+  await consumeEnvelope(envelope, did(who), keyPairFromSeed(who).secretKey, ws.rootDid);
+  return (await readChains(grant.ucan)).map((c) => ({ cmd: c.at(-1)!.cmd, by: c.at(-1)!.issuer })).sort((a, b) => a.cmd.localeCompare(b.cmd));
+}
+
+const roleInLog = async (ws: Workspace, who: Uint8Array) => {
+  const state = membership(await systemRecords((ws as unknown as { base: Parameters<typeof systemRecords>[0] }).base));
+  return state.members.has(did(who)) ? roleOf(state, did(who)) : undefined;
+};
+
+test('an Admin’s invite gives up to an Admin, a Manager’s up to a Manager: an Admin invite made on a Manager’s chain is refused at claim', async () => {
+  await inFolder(async (folder) => {
+    const { owner, ada, max, bob, all } = await team(folder);
+    await assert.rejects(max.createInvite({ role: 'admin' }), /may not give the role admin/);
+    await assert.rejects(bob.createInvite(), /only the Owner, an Admin or a Manager/);
+
+    // Made from the device's own chain: the invite's delegation is the maker's, under its grant.
+    const fromAda = await ada.createInvite({ role: 'admin' });
+    const chain = await readChain(tokenOf(fromAda.link).chain);
+    assert.deepEqual(chain.map((d) => d.issuer), [owner.rootDid, ada.did]);
+    assert.equal(chain.at(-1)!.cmd, INVITE_COMMAND);
+    assert.equal((await answer(owner, await claimOf(fromAda.link, owner.rootDid, CAROL_S), CAROL_S)).verdict, 'ok');
+
+    // An Admin invite on a Manager's chain, made by hand since createInvite won't: its policy holds the
+    // role to Admin, which the Manager doesn't reach, so every device answering refuses it.
+    const key = seed(99);
+    const held = chainFor(await readChains(max.membership()), INVITE_COMMAND)!;
+    const forged = await delegate({
+      issuer: await principalFromSeed(MAX_S),
+      audience: (await principalFromSeed(key)).did(),
+      subject: owner.rootDid,
+      cmd: INVITE_COMMAND,
+      policy: [['==', '.role', 'admin']],
+      expiration: Math.floor(Date.now() / 1000) + 3600,
+      meta: { role: 'admin', uses: 1 },
+    });
+    for (const ws of [owner, ada, max]) {
+      const verdict = (await answer(ws, await claimWith(key, [...held, forged], owner.rootDid, DAN_S), DAN_S)).verdict;
+      assert.equal(verdict, 'revoked', `answered on ${ws === owner ? 'the Owner’s' : ws === ada ? 'Ada’s' : 'Max’s'} device`);
+    }
+    // A Manager's own invite, for a Manager, holds.
+    const fromMax = await max.createInvite({ role: 'manager' });
+    assert.equal((await answer(ada, await claimOf(fromMax.link, owner.rootDid, DAN_S), DAN_S)).verdict, 'ok');
+    await Promise.all(all.map((w) => w.close()));
+  });
+});
+
+test('an invite the Owner made is answered by an Admin over the request channel with the Owner’s device closed, for its role', async () => {
+  await inFolder(async (folder) => {
+    const { net, owner, ada, max, bob, all } = await team(folder);
+    const { link } = await owner.createInvite({ role: 'manager' });
+    const forAdmin = await owner.createInvite({ role: 'admin' });
+    const rootDid = owner.rootDid;
+    await owner.close();
+    await ada.setRequestsEnabled(true);
+
+    const wire = channelTo(net, ada, CAROL_S);
+    wire.say(encodeRequestMessage({ kind: 'claim', name: 'Carol', invitation: await claimOf(link, rootDid, CAROL_S) }));
+    await until('Ada to answer the claim', () => wire.heard().length > 0);
+    // Delegated on by Ada, for a Manager's commands; the log gives Carol that role.
+    assert.deepEqual(await grantSent(wire.heard(), ada, CAROL_S), [
+      { cmd: '/workspace/files', by: ada.did },
+      { cmd: '/workspace/manage', by: ada.did },
+    ]);
+    assert.equal(await roleInLog(ada, CAROL_S), 'manager');
+    assert.deepEqual(
+      (await ada.listMembers()).find((m) => m.did === did(CAROL_S))?.admission,
+      { via: 'invite', inviteId: (await readChain(tokenOf(link).chain)).at(-1)!.cid },
+    );
+    // An Owner's invite for an Admin is one a Manager can't give: left to another device, with nothing spent.
+    assert.equal((await answer(max, await claimOf(forAdmin.link, rootDid, DAN_S), DAN_S)).verdict, 'unknown');
+    assert.equal(max.listInvites().length, 0);
+    assert.equal((await answer(ada, await claimOf(forAdmin.link, rootDid, DAN_S), DAN_S)).verdict, 'ok');
+    await Promise.all([ada, max, bob].map((w) => w.close()));
+    void all;
+  });
+});
+
+test('a Manager answers a request to join; a Collaborator can’t take requests', async () => {
+  await inFolder(async (folder) => {
+    const { net, owner, max, bob, all } = await team(folder);
+    await assert.rejects(bob.setRequestsEnabled(true), /only the Owner, an Admin or a Manager/);
+    await max.setRequestsEnabled(true);
+    assert.equal(max.requestsEnabled, true);
+
+    const nonce = new Uint8Array(32).fill(5);
+    const wire = channelTo(net, max, ERIN_S);
+    wire.say(encodeRequestMessage({ kind: 'ask', name: 'Erin', commitment: commitmentFor(nonce) }));
+    wire.say(encodeRequestMessage({ kind: 'reveal', nonce }));
+    await until('the request to wait on Max', () => max.listRequests().length === 1);
+    const [request] = max.listRequests();
+    assert.equal(request!.did, did(ERIN_S));
+    await max.respondToRequest(request!.id, 'accept');
+    assert.deepEqual(await grantSent(wire.heard(), max, ERIN_S), [{ cmd: '/workspace/files', by: max.did }]);
+    assert.equal(await roleInLog(owner, ERIN_S), 'editor');
+    await Promise.all(all.map((w) => w.close()));
+  });
+});
+
+test('an invite’s uses are counted on each device that answers it: a single-use invite is claimed once on each (the documented limit)', async () => {
+  await inFolder(async (folder) => {
+    const { owner, ada, max, all } = await team(folder);
+    const { link, record } = await ada.createInvite({ role: 'editor', uses: 1 });
+    await max.setRequestsEnabled(true);
+    assert.equal((await answer(ada, await claimOf(link, owner.rootDid, CAROL_S), CAROL_S)).verdict, 'ok');
+    assert.equal(ada.listInvites().find((i) => i.id === record.id)?.usesLeft, 0);
+    // Max hasn't heard of Ada's claim: it learns of the invite from this one, with the use its delegation names.
+    assert.equal((await answer(max, await claimOf(link, owner.rootDid, DAN_S), DAN_S)).verdict, 'ok');
+    assert.equal((await answer(max, await claimOf(link, owner.rootDid, ERIN_S), ERIN_S)).verdict, 'used');
+    assert.equal((await answer(ada, await claimOf(link, owner.rootDid, ERIN_S), ERIN_S)).verdict, 'used');
+    await Promise.all(all.map((w) => w.close()));
+  });
+});
+
+test('a Manager takes back its own invite in the log, and every device answering honours it; another Manager’s record isn’t honoured', async () => {
+  await inFolder(async (folder) => {
+    const { owner, ada, max, bob, all } = await team(folder);
+    const mine = await max.createInvite();
+    assert.equal(await max.revokeInvite(mine.record.id), true);
+    assert.equal(await max.revokeInvite(mine.record.id), false, 'revoking twice is not a second change');
+    assert.equal(max.listInvites().find((i) => i.id === mine.record.id)?.revoked, true);
+    for (const ws of [owner, ada, max]) {
+      assert.equal((await answer(ws, await claimOf(mine.link, owner.rootDid, CAROL_S), CAROL_S)).verdict, 'revoked');
+    }
+
+    // Ada's invite: a Manager that didn't make it can't take it back, nor can a Collaborator; an Admin can.
+    const adas = await ada.createInvite();
+    await assert.rejects(max.revokeInvite(adas.record.id), /only the device that made an invite, the Owner or an Admin/);
+    await assert.rejects(bob.revokeInvite(adas.record.id), /only the Owner, an Admin or a Manager/);
+    // A record Max writes anyway (the log takes it: Max manages) is not honoured where a claim is answered.
+    const signer = { principal: await principalFromSeed(MAX_S), membership: max.membership() };
+    await uninvite((max as unknown as { base: Parameters<typeof uninvite>[0] }).base, signer, owner.rootDid, adas.record.id);
+    assert.equal((await answer(owner, await claimOf(adas.link, owner.rootDid, DAN_S), DAN_S)).verdict, 'ok');
+
+    // The Owner's device takes back one it didn't make, in the log too.
+    const another = await max.createInvite();
+    assert.equal(await owner.revokeInvite(another.record.id), true);
+    assert.equal((await answer(ada, await claimOf(another.link, owner.rootDid, ERIN_S), ERIN_S)).verdict, 'revoked');
+    await Promise.all(all.map((w) => w.close()));
+  });
+});
