@@ -159,6 +159,8 @@ export type SystemRecord =
    * highest role any grant on it or a folder above it gives (Levels rule 2).
    */
   | { t: 'grant'; to: Did; path: string; role: Role; by: Did; envelope: string; cid: string }
+  /** A path taken back from a member (#186): its grants on exactly `path` end, by `by`. */
+  | { t: 'ungrant'; to: Did; path: string; by: Did; cid: string }
   /**
    * A live share (workspace#1088): what a member shared, with whom, and how,
    * the latest one for an `id` counts. `madeBy` is the invocation's issuer.
@@ -425,6 +427,8 @@ export function membership(records: readonly SystemRecord[]): Membership {
       }
     } else if (r.t === 'grant') {
       grants.push(r);
+    } else if (r.t === 'ungrant') {
+      for (let i = grants.length - 1; i >= 0; i--) if (grants[i]!.to === r.to && grants[i]!.path === r.path) grants.splice(i, 1);
     } else if (r.t === 'role') {
       roles.set(r.did, r.role);
       // A viewer's writer keys, and those of the devices it vouched for, were taken away.
@@ -594,6 +598,21 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const grant: Extract<SystemRecord, { t: 'grant' }> = { t: 'grant', to: did, path, role, by: a.issuer, envelope: v.envelope, cid: a.cid };
         state.grants.push(grant);
         await record(grant);
+      } else if (v.t === 'ungrant') {
+        // A path taken back from a member: by anyone who could have given what
+        // it holds there, at its role on that path or above (Levels rule 3).
+        // Its key is renewed lazily, at the next write under it (#186).
+        const a = await authorisedOnce(v, SHARE);
+        if (a === null || a.args.ungrant !== true || !isDid(a.args.did) || !isWorkspacePath(a.args.path)) continue;
+        const did = a.args.did;
+        const path = a.args.path;
+        const held = state.grants.filter((g) => g.to === did && g.path === path);
+        if (held.length === 0) continue;
+        const reach = pathRank(state, rootDid, a.issuer, path);
+        if (reach < RANK.editor || held.some((g) => RANK[g.role] > reach)) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
+        for (let i = state.grants.length - 1; i >= 0; i--) if (state.grants[i]!.to === did && state.grants[i]!.path === path) state.grants.splice(i, 1);
+        await record({ t: 'ungrant', to: did, path, by: a.issuer, cid: a.cid });
       } else if (v.t === 'relays') {
         const a = await authorisedOnce(v, SETTINGS_RELAYS);
         if (a === null || typeof a.args.allow !== 'boolean' || reachOf(a, rootDid, state) < RANK.manager) continue;
@@ -722,6 +741,10 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const a = await authorisedOnce(v, SHARE);
         const share = parseShare(a?.args);
         if (a === null || share === null) continue;
+        // Whoever records a link shares only where it may edit (#185), each path it covers (#186).
+        const shared = [share.scope.path, ...(share.scope.also ?? [])].map((p, i) => (i === 0 && share.scope.kind === 'folder' ? asFolder(p) : p));
+        // The Owner's own device (the base's first writer) signs as itself, on the root's grant, and isn't a recorded member.
+        if (node.from !== baseKey() && shared.some((p) => pathRank(state, rootDid, a.issuer, p) < RANK.editor)) continue;
         const last = [...records].reverse().find((r) => (r.t === 'share' || r.t === 'unshare') && r.id === share.id);
         if (share.access === 'form' || (last?.t === 'share' && last.access === 'form')) {
           // A form link is public and stays what it was made as. Any member may say where its table
@@ -831,6 +854,15 @@ async function pathGrantHolds(text: string, by: Did, to: Did, path: string, role
   }
 }
 
+/** A folder's path as grants and scopes name it: ending `/`. */
+export const asFolder = (path: string): string => (path.endsWith('/') ? path : `${path}/`);
+
+/** Take `path` back from the member `did`: its grants on exactly that path end. */
+export async function recordUngrant(base: MultiLog, signer: Signer, rootDid: Did, ungrant: { path: string; did: Did }): Promise<void> {
+  const ucan = await signed(signer, rootDid, SHARE, { path: ungrant.path, did: ungrant.did, ungrant: true });
+  await appendManaging(base, { t: 'ungrant', ucan });
+}
+
 /** Share `path` with the member `did` at `role`: the invocation, and the grant it gives (#186 step 3). */
 export async function recordGrant(base: MultiLog, signer: Signer, rootDid: Did, grant: { path: string; did: Did; role: Role }, envelope: Envelope): Promise<void> {
   const ucan = await signed(signer, rootDid, SHARE, { path: grant.path, did: grant.did, role: grant.role });
@@ -848,10 +880,11 @@ const FILES_EDIT = '/workspace/files/edit';
  * holds none for it (a member whose grant reached it some other way), and its
  * role in the log then stands for the whole workspace, as before path grants.
  */
-async function writerChains(did: Did, records: readonly SystemRecord[]): Promise<Delegated[][] | null> {
+async function writerChains(did: Did, records: readonly SystemRecord[], live: readonly Extract<SystemRecord, { t: 'grant' }>[]): Promise<Delegated[][] | null> {
   const granted: Delegated[][] = [];
-  for (const r of records) {
-    if (r.t !== 'grant' || r.to !== did) continue;
+  // The grants it holds now: a path taken back gives nothing more.
+  for (const r of live) {
+    if (r.to !== did) continue;
     try {
       const envelope = decodeDelivery(b4a.from(r.envelope, 'base64'));
       if (envelope !== null) granted.push(...(await readChains(envelope.ucan)));
@@ -918,8 +951,9 @@ async function mayWriteBlock(from: LogKey, header: BlockHeader, baseKey: LogKey,
   if (from === baseKey) return true;
   const did = [...state.writers].find(([, keys]) => keys.some((w) => w.key === from))?.[0];
   if (did === undefined || state.removed.has(state.via.get(did) ?? did)) return false;
-  const chains = await writerChains(did, records);
-  if (chains === null) return writesFiles(roleOf(state, did));
+  const chains = await writerChains(did, records, state.grants);
+  // No grant in the log: a member of the whole workspace keeps its role's reach; one admitted to paths alone has none left.
+  if (chains === null) return !state.scoped.has(state.via.get(did) ?? did) && writesFiles(roleOf(state, did));
   const cmd = sealedTo ? FILES_ADD : FILES_EDIT;
   if (header.paths.length === 0) return chainsAllow(chains, did, rootDid, cmd, {});
   for (const path of header.paths) if (!(await chainsAllow(chains, did, rootDid, cmd, { path }))) return false;
@@ -1333,7 +1367,8 @@ export async function recordShare(
   share: Omit<Extract<SystemRecord, { t: 'share' }>, 't' | 'madeBy' | 'cid' | 'id'> & { id: string },
 ): Promise<void> {
   const { id, ...rest } = share;
-  const ucan = await signed(signer, rootDid, SHARE, { share: id, ...rest });
+  // Named at the top too, for the `.path` policy of a grant limited to a path (#186): a folder as one, ending `/`.
+  const ucan = await signed(signer, rootDid, SHARE, { share: id, path: rest.scope.kind === 'folder' ? asFolder(rest.scope.path) : rest.scope.path, ...rest });
   await base.append(tagged(SYSTEM, enc({ t: 'share', ucan })));
 }
 
@@ -1348,9 +1383,11 @@ export async function recordUnshare(
   id: string,
   updatedAt: number,
   revocations: readonly Uint8Array[] = [],
+  path?: string,
 ): Promise<void> {
   const ucan = await signed(signer, rootDid, SHARE, {
     share: id,
+    ...(path === undefined ? {} : { path }),
     updatedAt,
     ...(revocations.length > 0 ? { revoke: revocations.map((r) => b4a.toString(r, 'base64')) } : {}),
   });

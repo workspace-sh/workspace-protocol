@@ -73,7 +73,8 @@ export function newFileMemory(path: string | null): FileMemory {
 interface FilesHost {
   folder: string;
   canWrite: boolean;
-  writeChunks(source: AsyncIterable<Uint8Array>, expected: { id: string; size: number }): Promise<BlobRef>;
+  /** `path` is the file's, in the folder: its key seals the chunks (#186). */
+  writeChunks(source: AsyncIterable<Uint8Array>, expected: { id: string; size: number }, path?: string): Promise<BlobRef>;
   readChunks(ref: BlobRef, stallMs: number): AsyncIterable<Uint8Array>;
   /** What was hashed, so an unchanged file isn't read again. */
   hashes: Map<string, { size: number; mtimeMs: number; id: string }>;
@@ -416,7 +417,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     }
     try {
       const size = host.hashes.get(path)?.size ?? 0;
-      const stored = liveIds.get(id) ?? await host.writeChunks(fileChunks(`${host.folder}/${path}`, false), { id, size });
+      const stored = liveIds.get(id) ?? await host.writeChunks(fileChunks(`${host.folder}/${path}`, false), { id, size }, path);
       result.added.push({ path, ref: stored });
       state.held[path] = id;
     } catch {

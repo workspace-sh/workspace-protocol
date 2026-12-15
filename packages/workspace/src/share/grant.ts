@@ -19,7 +19,9 @@
 // names the device that made the link.
 
 import {
+  checkChain,
   checkInvocation,
+  readChains,
   containerDecode,
   containerEncode,
   delegate,
@@ -44,6 +46,18 @@ export const SHARE_MAKE = '/workspace/files/share';
 /** Whether a delegation for `held` covers `cmd`: the same command, or one above it. */
 export function covers(held: string, cmd: string): boolean {
   return held === '/' || held === cmd || cmd.startsWith(`${held}/`);
+}
+
+/**
+ * Whether `member`'s chain (root first, ending with a delegation to it) lets it
+ * share `path`: its policies, a grant limited to a folder or a file among them,
+ * admit the path (#186). A folder's path is tried as one too (ending `/`).
+ */
+async function chainShares(chain: readonly Delegated[], member: Did, rootDid: Did, path: string): Promise<boolean> {
+  for (const p of path.endsWith('/') ? [path] : [path, `${path}/`]) {
+    if ((await checkChain(chain, { holder: member, subject: rootDid, cmd: SHARE_MAKE, args: { path: p }, now: 0 })).ok) return true;
+  }
+  return false;
 }
 
 /**
@@ -81,9 +95,19 @@ export async function issueGuestGrant(opts: {
   access: Access;
   /** Milliseconds since epoch, or null for no end. */
   expiresAt: number | null;
+  /** What the link covers: each must be a path the member may share, when its grant is limited to some (#186). */
+  paths?: readonly string[];
 }): Promise<Uint8Array> {
   const held = opts.membership === undefined ? [] : await Promise.all(containerDecode(opts.membership).map(readDelegation));
   if (!maySharePer(held, opts.member.did(), opts.rootDid)) throw new Error('this member can’t make links: its role doesn’t share');
+  if (opts.membership !== undefined && opts.paths) {
+    const chains = await readChains(opts.membership);
+    for (const path of opts.paths) {
+      let ok = false;
+      for (const chain of chains) if (chain.at(-1)?.audience === opts.member.did() && (await chainShares(chain, opts.member.did(), opts.rootDid, path))) ok = true;
+      if (!ok) throw new Error(`this member can’t make a link to ${path}: its grant doesn’t reach it`);
+    }
+  }
   const expiration = opts.expiresAt === null ? null : Math.floor(opts.expiresAt / 1000);
   const policy = [['==', '.share', opts.share]];
   const to = (cmd: string) =>
@@ -182,6 +206,14 @@ export async function checkGuestRequest(
   const leaf = inv.proofs.find((p) => p.audience === opts.guest);
   if (!leaf || !maySharePer(inv.proofs, leaf.issuer as Did, opts.rootDid)) {
     return { ok: false, expired: false, error: 'whoever made this link can’t share' };
+  }
+  // And can share this path: its own chain's policies, evaluated against it (#186).
+  const maker = leaf.issuer as Did;
+  if (maker !== opts.rootDid) {
+    const upTo = inv.proofs.findIndex((p) => p.audience === maker);
+    if (upTo < 0 || !(await chainShares(inv.proofs.slice(0, upTo + 1), maker, opts.rootDid, opts.path))) {
+      return { ok: false, expired: false, error: 'whoever made this link can’t share that path' };
+    }
   }
   const ends = inv.proofs.map((p) => p.expiration).filter((e): e is number => e !== null);
   return { ok: true, expiresAt: ends.length === 0 ? null : Math.min(...ends) * 1000 };

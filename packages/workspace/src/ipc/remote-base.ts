@@ -449,6 +449,11 @@ export class RemoteWorkspace {
     await this.rpc({ method: 'wsShareWithMember', handle: this.handle, path, memberDid, role });
   }
 
+  /** Take a folder or file back from a member (#186). */
+  async unshareWithMember(path: string, memberDid: string): Promise<void> {
+    await this.rpc({ method: 'wsUnshareWithMember', handle: this.handle, path, memberDid });
+  }
+
   /** Who holds a path, at what role, and through what: `workspace`, or the path of the grant that gives it. */
   async holdersOf(path: string): Promise<Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string }>> {
     return ((await this.rpc({ method: 'wsHoldersOf', handle: this.handle, path })) as { holders: Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string }> }).holders;
@@ -536,8 +541,8 @@ export class RemoteWorkspace {
     return (await this.rpc({ method: 'wsSyncFiles', handle: this.handle, ...input })) as SyncFilesResult;
   }
 
-  async writeBlobBytes(content: Uint8Array): Promise<TrackedFile['ref']> {
-    return (await this.rpc({ method: 'wsWriteBlob', handle: this.handle, bytesHex: bytesToHex(content) })) as TrackedFile['ref'];
+  async writeBlobBytes(content: Uint8Array, paths?: readonly string[]): Promise<TrackedFile['ref']> {
+    return (await this.rpc({ method: 'wsWriteBlob', handle: this.handle, bytesHex: bytesToHex(content), ...(paths ? { paths: [...paths] } : {}) })) as TrackedFile['ref'];
   }
 
   async readBlobBytes(ref: TrackedFile['ref']): Promise<Uint8Array> {
