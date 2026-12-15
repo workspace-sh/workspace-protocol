@@ -81,6 +81,16 @@ export interface SharingOptions {
   now?: () => number;
 }
 
+/**
+ * How long this device waits at the relay for a visitor before asking again:
+ * a little over the relay's own limit for a device serving a key, so the
+ * relay ends the wait. A relay with a shorter limit ends it sooner, and it is
+ * opened again.
+ */
+export const SERVE_WAIT_MS = 31 * 60_000;
+/** How long a visitor the relay has paired has to finish the handshake. */
+const HANDSHAKE_MS = 15_000;
+
 /** How many connections one form link is served to at once from this device. */
 export const FORM_CONNECTIONS = 4;
 /**
@@ -331,6 +341,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       while (answered()) {
         // A device that can't prove it may give what the link gives doesn't wait for its guest.
         const proof = await proofFor(spec.access);
+        // Stopped while the proof was found: don't start a wait nobody will close.
+        if (!answered()) break;
         if (proof === null) {
           await rest(UNPROVEN_WAIT_MS, answered);
           continue;
@@ -342,7 +354,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           key: meetKey,
           role: 'serve',
           expect: guestKey,
-          timeoutMs: opts.waitMs ?? 70_000,
+          timeoutMs: opts.waitMs ?? SERVE_WAIT_MS,
+          handshakeMs: HANDSHAKE_MS,
           socket: factory,
         });
         waiting = null;
@@ -435,6 +448,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       while (answered()) {
         // A device that can't prove it may give what the link gives doesn't wait for its guest.
         const proof = await proofFor(recorded.access);
+        // Stopped while the proof was found: don't start a wait nobody will close.
+        if (!answered()) break;
         if (proof === null) {
           await rest(UNPROVEN_WAIT_MS, answered);
           continue;
@@ -446,7 +461,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           key: recorded.meet,
           role: 'serve',
           expect: guestKey,
-          timeoutMs: opts.waitMs ?? 70_000,
+          timeoutMs: opts.waitMs ?? SERVE_WAIT_MS,
+          handshakeMs: HANDSHAKE_MS,
           socket: factory,
         });
         waiting = null;
@@ -582,7 +598,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           keyPair,
           key: recorded.meet,
           role: 'serve',
-          timeoutMs: opts.waitMs ?? 70_000,
+          timeoutMs: opts.waitMs ?? SERVE_WAIT_MS,
           handshakeMs: 10_000,
           maxBytes: MAX_CONNECTION_BYTES,
           onPaired: () => {

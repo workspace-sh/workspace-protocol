@@ -7,7 +7,8 @@ const main = document.querySelector('main')!;
 const query = new URLSearchParams(location.search);
 // It always opens on today: a period chosen lasts while the page is open, and an address saved with one (a home-screen icon) doesn't keep it.
 let period: Period = 'today';
-let plan: Plan = query.get('plan') === 'free' ? 'free' : 'paid';
+// The account is on the free plan: the $5 plan is only there to compare.
+let plan: Plan = query.get('plan') === 'paid' ? 'paid' : 'free';
 let data: Data | undefined;
 let failure: string | undefined;
 
@@ -38,8 +39,12 @@ function showCurrency(): void {
 
 function draw(): void {
   if (failure !== undefined) main.innerHTML = problem(data?.email, failure);
-  else if (data) main.innerHTML = view(data, period, plan);
-  else return;
+  else if (data) {
+    // Parts the reader has opened stay open when a switch redraws the page.
+    const open = [...main.querySelectorAll<HTMLDetailsElement>('details[id][open]')].map((d) => d.id);
+    main.innerHTML = view(data, period, plan);
+    for (const id of open) document.getElementById(id)?.setAttribute('open', '');
+  } else return;
   showCurrency();
 }
 

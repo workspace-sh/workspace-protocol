@@ -55,11 +55,12 @@ test('now and all time are shown when the relay counts them, and all time from t
   const day = { outcomes: { no_peer: 1199, left: 1, peer_left: 1 }, met: 2, waitedMs: 0, connectedMs: 120_000, bytes: 5000 };
   const base: Data = { email: 'person@example.com', now: '2026-12-14T19:00:00Z', days: [], relay: [{ day: '2026-11-20', totals: day }] };
   const without = view(base, 'today', 'paid');
-  assert.doesNotMatch(without, /Active connections/);
+  assert.doesNotMatch(without, /Connected now/);
   assert.match(without, /Since 20 Nov 2026/);
   assert.match(without, /1,201/);
-  const counted = view({ ...base, active: { met: 2, waiting: 5 }, allTime: { since: '2026-11-20', totals: { ...day, outcomes: { left: 54_321 } } } }, 'today', 'paid');
-  assert.match(counted, /Active connections<\/span>.*?<div class="value">7</);
+  const counted = view({ ...base, active: { devices: 2, devicesWaiting: 1, visitors: 3, visitorsWaiting: 0, linksReady: 4 }, allTime: { since: '2026-11-20', totals: { ...day, outcomes: { left: 54_321 } } } }, 'today', 'paid');
+  const shown = (label: string) => new RegExp(`${label}</span><span[^>]*>[^<]*</span></div><div class="value">([^<]*)<`).exec(counted)?.[1];
+  assert.deepEqual(['Between devices', 'On share links', 'Links ready', 'Looking for someone'].map(shown), ['1', '3', '4', '1']);
   assert.match(counted, /54,321/);
 });
 
@@ -103,14 +104,18 @@ test('the worker answers once with every view’s numbers, and the page draws ea
   assert.match(html, /Relay · Front door/);
   assert.doesNotMatch(html, />relay<|__unknown__/);
   assert.match(html, /Meeting rooms/);
-  assert.match(html, /Projected this month/);
+  assert.match(html, /So far this month/);
+  assert.match(html, /Expected for November/);
+  assert.match(html, /stays inside it/);
   assert.match(html, /Devices connected/);
   assert.match(html, /id="currency"/);
   assert.match(html, /Signed in as person@example\.com/);
   assert.match(html, /data-period="month" aria-pressed="true"/);
   const free = view(data, 'today', 'free');
-  assert.match(free, /Busiest allowance today/);
+  assert.match(free, /Free limit used today/);
+  assert.match(free, /The free plan can't charge you/);
   assert.match(free, /data-plan="free" aria-pressed="true"/);
+  assert.doesNotMatch(free, /id="currency"/);
   assert.equal(calls, 1);
   const none = await usage({ ...env, CF_API_TOKEN: undefined }, 'person@example.com', new Date());
   assert.equal(none.status, 503);
@@ -131,4 +136,31 @@ test('a namespace is one service with the worker its requests name, whatever its
   const rooms = sumByFunction(days).filter((f) => f.kind === 'durable-object');
   assert.equal(rooms.length, 1);
   assert.deepEqual({ name: rooms[0]!.name, requests: rooms[0]!.requests, errors: rooms[0]!.errors, wsOut: rooms[0]!.wsOut, gbSeconds: rooms[0]!.gbSeconds }, { name: 'relay', requests: 900, errors: 3, wsOut: 7, gbSeconds: 1 });
+});
+
+test('the cost says what is owed so far, and only then what the month is heading for', () => {
+  const day = (requests: number) => ({ date: '2026-12-01', functions: [{ kind: 'durable-object' as const, name: 'relay', requests, errors: 0, cpuMs: 0, gbSeconds: 0, wsIn: 0, wsOut: 0, bytesOut: 0 }] });
+  const at = (requests: number) => view({ email: 'person@example.com', now: '2026-12-16T12:00:00Z', days: [day(requests)], relay: [] }, 'month', 'paid');
+  assert.match(at(100_000), /only the .*5\.00.* plan\. At this rate, December stays inside it, using at most 20\.0%/);
+  assert.match(at(900_000), /So far that's only the .* At this rate, December adds .*0\.12/);
+  assert.match(at(3_000_000), /5\.00.* plan and .*0\.30.* of use beyond it/);
+});
+
+test('the free plan says when its limits reset, and counts messages both ways', () => {
+  const day = (wsIn: number, errors = 0): Data => ({
+    email: 'person@example.com',
+    now: '2026-12-15T21:30:00Z',
+    days: [{ date: '2026-12-15', functions: [{ kind: 'durable-object', name: 'relay', requests: 10_000, errors, cpuMs: 0, gbSeconds: 100, wsIn, wsOut: 0, bytesOut: 0 }] }],
+    relay: [],
+  }) as unknown as Data;
+  const quiet = view(day(0), 'today', 'free');
+  assert.match(quiet, /reset at \d\d:\d\d, in 2 h 30 min/);
+  assert.doesNotMatch(quiet, /Cloudflare doesn't say which way the free limit counts\.<\/p><details/);
+  // 200,000 messages: 10% as billed, 210% one per message.
+  const busy = view(day(200_000), 'today', 'free');
+  assert.match(busy, /Free limit used today.*20\.0%/s);
+  assert.match(busy, /one per message, as Cloudflare's dashboard counts them, Durable Object requests are at 210\.0%/);
+  assert.match(view(day(200_000, 7), 'today', 'free'), /Failed today.*>7</s);
+  const over = view(day(2_000_000), 'today', 'free');
+  assert.match(over, /past a free limit, so the relay may refuse connections until/);
 });

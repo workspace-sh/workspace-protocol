@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CLOSE, addEvent, emptyTotals, expiredDays, meetingEvent, newSide, outcomeOfClose } from '../src/core.ts';
+import { CLOSE, addEvent, allTimeFrom, countActive, deadlineFor, emptyTotals, expiredDays, meetingEvent, newSide, openSide, outcomeOfClose } from '../src/core.ts';
 
 test('a side that met reports how long it waited and was connected, and its bytes', () => {
   const side = { ...newSide(1000), pairedAt: 4000, bytes: 512 };
-  assert.deepEqual(meetingEvent(side, 'left', 10_000), { outcome: 'left', met: true, waitedMs: 3000, connectedMs: 6000, bytes: 512 });
+  assert.deepEqual(meetingEvent(side, 'left', 10_000), { outcome: 'left', met: true, visit: false, waitedMs: 3000, connectedMs: 6000, bytes: 512 });
 });
 
 test('a side nobody met waited until it ended, and was never connected', () => {
-  assert.deepEqual(meetingEvent(newSide(1000), 'no_peer', 61_000), { outcome: 'no_peer', met: false, waitedMs: 60_000, connectedMs: 0, bytes: 0 });
+  assert.deepEqual(meetingEvent(newSide(1000), 'no_peer', 61_000), { outcome: 'no_peer', met: false, visit: false, waitedMs: 60_000, connectedMs: 0, bytes: 0 });
 });
 
 test("the relay's own closes map to outcomes", () => {
@@ -22,9 +22,9 @@ test("the relay's own closes map to outcomes", () => {
 
 test('totals keep only sums: counts by outcome, sides that met, time and bytes', () => {
   let t = emptyTotals();
-  t = addEvent(t, { outcome: 'left', met: true, waitedMs: 100, connectedMs: 5000, bytes: 300 });
-  t = addEvent(t, { outcome: 'peer_left', met: true, waitedMs: 50, connectedMs: 5000, bytes: 200 });
-  t = addEvent(t, { outcome: 'no_peer', met: false, waitedMs: 60_000, connectedMs: 0, bytes: 0 });
+  t = addEvent(t, { outcome: 'left', met: true, visit: false, waitedMs: 100, connectedMs: 5000, bytes: 300 });
+  t = addEvent(t, { outcome: 'peer_left', met: true, visit: false, waitedMs: 50, connectedMs: 5000, bytes: 200 });
+  t = addEvent(t, { outcome: 'no_peer', met: false, visit: false, waitedMs: 60_000, connectedMs: 0, bytes: 0 });
   assert.deepEqual(t, { outcomes: { left: 1, peer_left: 1, no_peer: 1 }, met: 2, waitedMs: 60_150, connectedMs: 10_000, bytes: 500 });
 });
 
@@ -80,4 +80,39 @@ test('the waiting limit is a setting: whoever runs a relay chooses it', () => {
   assert.equal(place(two, 'serve', 'new', 3).ok, true);
   assert.equal(limitsFrom({ RELAY_MAX_WAITING: '4' }).maxWaiting, 4);
   assert.equal(limitsFrom({}).maxWaiting, DEFAULT_LIMITS.maxWaiting);
+});
+
+test('a visitor who met a device counts as a visit; a device that served one does not', () => {
+  const met = (role: 'serve' | 'reach') => meetingEvent({ ...newSide(0, role), pairedAt: 1 }, 'left', 2);
+  assert.equal(met('reach').visit, true);
+  assert.equal(met('serve').visit, false);
+  assert.equal(meetingEvent(newSide(0, 'reach'), 'no_peer', 2).visit, false);
+  assert.equal(addEvent(addEvent(emptyTotals(), met('reach')), met('serve')).visits, 1);
+});
+
+test('connections open now are counted by what they are for, and one whose end was never recorded stops counting', () => {
+  const at = 1_000_000;
+  const side = (role: 'pair' | 'serve' | 'reach', met: boolean) => openSide(role, met, DEFAULT_LIMITS, at);
+  const open = [side('pair', true), side('pair', true), side('pair', false), side('serve', false), side('serve', true), side('reach', true), side('reach', false)];
+  assert.deepEqual(countActive(open, at), { devices: 2, devicesWaiting: 1, visitors: 1, visitorsWaiting: 1, linksReady: 1 });
+  const later = at + DEFAULT_LIMITS.serveWaitMs + 6 * 60_000;
+  assert.deepEqual(countActive(open, later), { devices: 2, devicesWaiting: 0, visitors: 1, visitorsWaiting: 0, linksReady: 0 });
+  assert.deepEqual(countActive(open, at + DEFAULT_LIMITS.maxMeetingMs + 6 * 60_000), { devices: 0, devicesWaiting: 0, visitors: 0, visitorsWaiting: 0, linksReady: 0 });
+});
+
+test('all time starts from the days already kept', () => {
+  const day = (no_peer: number, visits?: number) => ({ outcomes: { no_peer }, met: 2, waitedMs: 1, connectedMs: 10, bytes: 5, ...(visits === undefined ? {} : { visits }) });
+  const all = allTimeFrom([{ day: '2026-11-20', totals: day(3) }, { day: '2026-11-21', totals: day(4, 1) }], 0);
+  assert.deepEqual(all, { since: '2026-11-20', totals: { outcomes: { no_peer: 7 }, met: 4, visits: 1, waitedMs: 2, connectedMs: 20, bytes: 10 } });
+  assert.equal(allTimeFrom([], Date.parse('2026-12-14T10:00:00Z')).since, '2026-12-14');
+});
+
+test('only a device serving a key, with a heartbeat, waits the longer time', () => {
+  const l = DEFAULT_LIMITS;
+  // The heartbeat itself is fresh, so only the wait can end it.
+  const at = (role: 'pair' | 'serve' | 'reach', beat: boolean) => deadlineFor(newSide(0, role), { ...l, silenceMs: l.serveWaitMs * 2 }, beat ? 1 : null).at;
+  assert.equal(at('serve', true), l.serveWaitMs);
+  assert.equal(at('serve', false), l.waitMs);
+  assert.equal(at('reach', true), l.waitMs);
+  assert.equal(at('pair', true), l.waitMs);
 });

@@ -8,6 +8,7 @@ import { CLOSE, PAIRED, PING, PONG, type Limits } from '../src/core.ts';
 
 export const TEST_LIMITS: Limits = {
   waitMs: 800,
+  serveWaitMs: 2_500,
   maxFrameBytes: 64 * 1024,
   maxMeetingBytes: 256 * 1024,
   maxMeetingMs: 60_000,
@@ -200,6 +201,26 @@ export function relaySuite(name: string, start: () => Promise<{ url: string; clo
       const s = connect(`${base}/v1/serve/${newKey()}`);
       await s.opened;
       assert.equal((await within(s.closed, TEST_LIMITS.waitMs + CLOSE_WAIT_MS, 'wait limit')).code, CLOSE.NO_PEER);
+    });
+
+    it('a device serving a key waits longer while it keeps its heartbeat, then is let go', async () => {
+      const key = newKey();
+      const server = connect(`${base}/v1/serve/${key}`);
+      await server.opened;
+      const started = Date.now();
+      await server.ping();
+      const beat = setInterval(() => server.ws.readyState === 1 && void server.ping(), 400);
+      try {
+        const reason = await Promise.race([
+          server.closed.then((c) => c.code),
+          new Promise((r) => setTimeout(() => r('still waiting'), TEST_LIMITS.waitMs * 2)),
+        ]);
+        assert.equal(reason, 'still waiting');
+        assert.equal((await server.closed).code, CLOSE.NO_PEER);
+        assert.ok(Date.now() - started >= TEST_LIMITS.serveWaitMs - 100);
+      } finally {
+        clearInterval(beat);
+      }
     });
 
     it('refuses a path without a valid meeting key', async () => {

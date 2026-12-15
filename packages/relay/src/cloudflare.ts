@@ -28,6 +28,8 @@ import {
   deadlineFor,
   limitsFrom,
   addEvent,
+  allTimeFrom,
+  countActive,
   dayOf,
   emptyTotals,
   expiredDays,
@@ -37,10 +39,14 @@ import {
   meetingKeyFrom,
   newSide,
   onFrame,
+  openSide,
   place,
+  type Active,
+  type AllTime,
   type Limits,
   type DayTotals,
   type MeetingEvent,
+  type OpenSide,
   type Outcome,
   type Role,
   type Side,
@@ -146,6 +152,7 @@ export class Meeting extends DurableObject<Env> {
     const verdict = admit(present.length);
     if (!verdict.ok) return turnAway(verdict.reason);
     const placed = req.headers.get(LOBBY_HEADER);
+    const role: Role = placed === null ? 'pair' : (JSON.parse(placed) as Placed).role;
     if (placed !== null) {
       // A served key's meeting. The lobby already counts it as waiting, or
       // as taken; it is told only when that turned out wrong: sent to meet
@@ -160,7 +167,7 @@ export class Meeting extends DurableObject<Env> {
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
     const now = Date.now();
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment(newSide(now));
+    server.serializeAttachment({ ...newSide(now, role), id: crypto.randomUUID() } satisfies Side);
 
     if (verdict.pairs) {
       for (const ws of [...present, server]) {
@@ -168,6 +175,7 @@ export class Meeting extends DurableObject<Env> {
         ws.send(PAIRED);
       }
     }
+    this.countOpen(verdict.pairs ? [...present, server] : [server], verdict.pairs, now);
     await this.scheduleAlarm();
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -196,10 +204,27 @@ export class Meeting extends DurableObject<Env> {
       // closed: its attachment can no longer change, and it ends here anyway
     }
     const e = meetingEvent(side, outcome, Date.now());
-    const totals = this.env.TOTALS;
-    if (!totals) return;
     // Not awaited by the close: counting never holds up a meeting ending.
-    this.ctx.waitUntil(totals.get(totals.idFromName('all')).add(e).catch(() => undefined));
+    const counted = this.totals()?.add(e, side.id);
+    if (counted) this.ctx.waitUntil(counted.catch(() => undefined));
+  }
+
+  /** One stub for the object's life, so a connection's end is never counted before its opening. */
+  private totals(): DurableObjectStub<Totals> | undefined {
+    const ns = this.env.TOTALS;
+    return (this.totalsStub ??= ns?.get(ns.idFromName('all')));
+  }
+  private totalsStub: DurableObjectStub<Totals> | undefined;
+
+  /** Counts these connections as open now, until each one's end is recorded. */
+  private countOpen(sockets: WebSocket[], met: boolean, now: number): void {
+    const open: Record<string, OpenSide> = {};
+    for (const ws of sockets) {
+      const side = this.sideOf(ws);
+      if (side.id) open[side.id] = openSide(side.role ?? 'pair', met, this.limits, now);
+    }
+    const counted = this.totals()?.opened(open);
+    if (counted) this.ctx.waitUntil(counted.catch(() => undefined));
   }
 
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
@@ -278,17 +303,40 @@ export class Meeting extends DurableObject<Env> {
 
 /**
  * The relay's only record: per UTC day, how many sides ended each way, how
- * many met, and the summed waiting, connected time and bytes. Days older than
- * TOTALS_KEEP_DAYS are deleted. Read by the maintenance page through its own
+ * many met, and the summed waiting, connected time and bytes, and the same
+ * sums since it began. Days older than TOTALS_KEEP_DAYS are deleted. While a
+ * connection is open it has an entry here under a random name, which goes when
+ * it closes: what it is for, never whose it is. Read by the maintenance page through its own
  * binding; there is no public address for it.
  */
 export class Totals extends DurableObject<Env> {
-  async add(e: MeetingEvent): Promise<void> {
+  async opened(open: Record<string, OpenSide>): Promise<void> {
+    await this.ctx.storage.put(Object.fromEntries(Object.entries(open).map(([id, o]) => [`open:${id}`, o])));
+  }
+
+  async add(e: MeetingEvent, id?: string): Promise<void> {
     const now = Date.now();
     const key = `day:${dayOf(now)}`;
+    // Read before the day changes, so this event isn't counted twice the first time.
+    const all = await this.allTime(now);
     const had = (await this.ctx.storage.get<DayTotals>(key)) ?? emptyTotals();
-    await this.ctx.storage.put(key, addEvent(had, e));
+    await this.ctx.storage.put({ [key]: addEvent(had, e), all: { ...all, totals: addEvent(all.totals, e) } });
+    if (id) await this.ctx.storage.delete(`open:${id}`);
     if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(now + 86_400_000);
+  }
+
+  private async allTime(now: number): Promise<AllTime> {
+    return (await this.ctx.storage.get<AllTime>('all')) ?? allTimeFrom(await this.days(), now);
+  }
+
+  /** The connections open now, and the sums since the relay began counting. */
+  async now(): Promise<{ active: Active; allTime: AllTime }> {
+    const now = Date.now();
+    const open = await this.ctx.storage.list<OpenSide>({ prefix: 'open:' });
+    const gone = [...open].filter(([, o]) => o.until <= now).map(([k]) => k);
+    // A delete takes at most 128 keys; any left over go next time.
+    if (gone.length > 0) await this.ctx.storage.delete(gone.slice(0, 128));
+    return { active: countActive(open.values(), now), allTime: await this.allTime(now) };
   }
 
   /** The kept days, oldest first. */
@@ -319,7 +367,8 @@ export class Lobby extends DurableObject<Env> {
   private async entries(): Promise<Map<string, { role: Role; joinedAt: number }>> {
     const all = await this.ctx.storage.list<{ role: Role; joinedAt: number }>({ prefix: 'm:' });
     // A meeting that failed to say it ended is let go once nobody could still be waiting in it.
-    const stale = [...all].filter(([, e]) => e.joinedAt + this.waitMs * 2 < Date.now()).map(([k]) => k);
+    const longest = (role: Role) => (role === 'serve' ? Math.max(this.waitMs, this.limits.serveWaitMs) : this.waitMs) + this.waitMs;
+    const stale = [...all].filter(([, e]) => e.joinedAt + longest(e.role) < Date.now()).map(([k]) => k);
     if (stale.length > 0) await this.ctx.storage.delete(stale);
     return new Map([...all].filter(([k]) => !stale.includes(k)).map(([k, e]) => [k.slice(2), e]));
   }

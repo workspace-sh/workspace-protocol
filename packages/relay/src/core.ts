@@ -65,6 +65,12 @@ export const CLOSE = {
 export interface Limits {
   /** How long one device waits for the other before it is closed. */
   waitMs: number;
+  /**
+   * How long a device that serves a key, and keeps its heartbeat, waits for a
+   * visitor. Longer than `waitMs`: it stands ready all day, so each wait that
+   * ends is only asked for again.
+   */
+  serveWaitMs: number;
   /** The largest single frame passed through. */
   maxFrameBytes: number;
   /** Bytes passed in both directions over one meeting. */
@@ -79,6 +85,7 @@ export interface Limits {
 
 export const DEFAULT_LIMITS: Limits = {
   waitMs: 60_000,
+  serveWaitMs: 30 * 60_000,
   maxFrameBytes: 1024 * 1024,
   maxMeetingBytes: 512 * 1024 * 1024,
   maxMeetingMs: 2 * 60 * 60 * 1000,
@@ -98,6 +105,7 @@ export function limitsFrom(env: Record<string, unknown>, base: Limits = DEFAULT_
   };
   return {
     waitMs: read('RELAY_WAIT_MS', base.waitMs),
+    serveWaitMs: read('RELAY_SERVE_WAIT_MS', base.serveWaitMs),
     maxFrameBytes: read('RELAY_MAX_FRAME_BYTES', base.maxFrameBytes),
     maxMeetingBytes: read('RELAY_MAX_MEETING_BYTES', base.maxMeetingBytes),
     maxMeetingMs: read('RELAY_MAX_MEETING_MS', base.maxMeetingMs),
@@ -176,6 +184,8 @@ export interface Side {
   bytes: number;
   /** Set once the side's end has been recorded, so it is counted once. */
   ended?: boolean;
+  /** A random name for this connection among those open now. It says nothing about the device. */
+  id?: string;
 }
 
 /** How one device's side of a meeting ended, for the relay's own counts. */
@@ -214,6 +224,8 @@ export function outcomeOfClose(code: number): Outcome {
 export interface MeetingEvent {
   outcome: Outcome;
   met: boolean;
+  /** It was a visitor to a served key, and met a device. */
+  visit: boolean;
   waitedMs: number;
   connectedMs: number;
   bytes: number;
@@ -224,6 +236,7 @@ export function meetingEvent(side: Side, outcome: Outcome, now: number): Meeting
   return {
     outcome,
     met,
+    visit: met && side.role === 'reach',
     waitedMs: (side.pairedAt ?? now) - side.joinedAt,
     connectedMs: met ? now - side.pairedAt! : 0,
     bytes: side.bytes,
@@ -236,6 +249,8 @@ export interface DayTotals {
   outcomes: Partial<Record<Outcome, number>>;
   /** Sides that met the other device. Two make one meeting. */
   met: number;
+  /** Visitors who met a device. Absent from days kept before the relay counted them. */
+  visits?: number;
   waitedMs: number;
   connectedMs: number;
   bytes: number;
@@ -252,10 +267,73 @@ export function addEvent(t: DayTotals, e: MeetingEvent): DayTotals {
   return {
     outcomes: { ...t.outcomes, [e.outcome]: (t.outcomes[e.outcome] ?? 0) + 1 },
     met: t.met + (e.met ? 1 : 0),
+    ...(t.visits !== undefined || e.visit ? { visits: (t.visits ?? 0) + (e.visit ? 1 : 0) } : {}),
     waitedMs: t.waitedMs + e.waitedMs,
     connectedMs: t.connectedMs + e.connectedMs,
     bytes: t.bytes + e.bytes,
   };
+}
+
+/** One connection open now, as the relay counts them: how it takes part, and whether it met the other side. */
+export interface OpenSide {
+  role: Role;
+  met: boolean;
+  /** When it can no longer be open, so one whose end was never recorded stops being counted. */
+  until: number;
+}
+
+/** Connections open now, by what they are for. */
+export interface Active {
+  /** Devices connected to another device. */
+  devices: number;
+  /** Devices waiting for another device. */
+  devicesWaiting: number;
+  /** Visitors with a share link open. */
+  visitors: number;
+  /** Visitors waiting for a device to answer. */
+  visitorsWaiting: number;
+  /** Devices standing ready to answer a link, counted once for each link. */
+  linksReady: number;
+}
+
+/** How long after its last possible moment an open connection is still counted. */
+const OPEN_SLACK_MS = 5 * 60_000;
+
+export function openSide(role: Role, met: boolean, limits: Limits, now: number): OpenSide {
+  const longest = met ? limits.maxMeetingMs : role === 'serve' ? Math.max(limits.waitMs, limits.serveWaitMs) : limits.waitMs;
+  return { role, met, until: now + longest + OPEN_SLACK_MS };
+}
+
+export function countActive(open: Iterable<OpenSide>, now: number): Active {
+  const a: Active = { devices: 0, devicesWaiting: 0, visitors: 0, visitorsWaiting: 0, linksReady: 0 };
+  for (const o of open) {
+    if (o.until <= now) continue;
+    if (o.role === 'pair') a[o.met ? 'devices' : 'devicesWaiting']++;
+    else if (o.role === 'reach') a[o.met ? 'visitors' : 'visitorsWaiting']++;
+    else if (!o.met) a.linksReady++;
+  }
+  return a;
+}
+
+/** The relay's sums since it began counting. */
+export interface AllTime {
+  /** The first day counted, YYYY-MM-DD. */
+  since: string;
+  totals: DayTotals;
+}
+
+/** All time from the days kept, for a relay that counted days before it counted this. */
+export function allTimeFrom(days: { day: string; totals: DayTotals }[], now: number): AllTime {
+  const totals = emptyTotals();
+  for (const { totals: t } of days) {
+    for (const [k, n] of Object.entries(t.outcomes) as [Outcome, number][]) totals.outcomes[k] = (totals.outcomes[k] ?? 0) + n;
+    totals.met += t.met;
+    if (t.visits !== undefined) totals.visits = (totals.visits ?? 0) + t.visits;
+    totals.waitedMs += t.waitedMs;
+    totals.connectedMs += t.connectedMs;
+    totals.bytes += t.bytes;
+  }
+  return { since: days.map((d) => d.day).sort()[0] ?? dayOf(now), totals };
 }
 
 /** The UTC day an event falls in, as YYYY-MM-DD. */
@@ -308,13 +386,22 @@ export function onFrame(
 export type Deadline = { at: number; code: number; reason: string };
 
 /**
+ * How long a side may wait. A device serving a key waits longer only while it
+ * keeps a heartbeat: without one, a lost device would hold its place, and
+ * visitors would be sent to it.
+ */
+function waitOf(side: Side, limits: Limits, beats: boolean): number {
+  return side.role === 'serve' && beats ? Math.max(limits.waitMs, limits.serveWaitMs) : limits.waitMs;
+}
+
+/**
  * When a side must be closed if nothing else happens first. `pingedAt` is
  * when it last sent a heartbeat, or null if it never has.
  */
 export function deadlineFor(side: Side, limits: Limits, pingedAt: number | null = null): Deadline {
   const limit: Deadline =
     side.pairedAt === null
-      ? { at: side.joinedAt + limits.waitMs, code: CLOSE.NO_PEER, reason: 'no peer arrived' }
+      ? { at: side.joinedAt + waitOf(side, limits, pingedAt !== null), code: CLOSE.NO_PEER, reason: 'no peer arrived' }
       : { at: side.pairedAt + limits.maxMeetingMs, code: CLOSE.LIMIT, reason: 'meeting time limit' };
   if (pingedAt === null) return limit;
   const silent = pingedAt + limits.silenceMs;

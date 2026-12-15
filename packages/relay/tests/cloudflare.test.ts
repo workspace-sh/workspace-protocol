@@ -24,6 +24,7 @@ relaySuite('Cloudflare (local)', async () => {
   const port = await freePort();
   const vars = {
     RELAY_WAIT_MS: TEST_LIMITS.waitMs,
+    RELAY_SERVE_WAIT_MS: TEST_LIMITS.serveWaitMs,
     RELAY_MAX_FRAME_BYTES: TEST_LIMITS.maxFrameBytes,
     RELAY_MAX_MEETING_BYTES: TEST_LIMITS.maxMeetingBytes,
     RELAY_MAX_MEETING_MS: TEST_LIMITS.maxMeetingMs,

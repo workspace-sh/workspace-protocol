@@ -2,7 +2,7 @@
 // (`/api/usage`). It runs in the reader's browser, so switching the period or
 // the plan redraws from numbers already fetched and asks the worker nothing.
 
-import { freeShare, paidCost, projectMonth, sumByFunction, totals, type DayUsage, type FunctionUsage } from './usage.ts';
+import { FREE_DAILY, freeShare, messagesAsRequests, paidCost, projectMonth, sumByFunction, totals, type DayUsage, type FunctionUsage } from './usage.ts';
 import { allTimeBlocks, glance, nowBlocks, sumTotals, type Active, type AllTime, type Block, type DayTotals } from './story.ts';
 
 /** What the worker answers: the month so far and the last seven days, in one go. */
@@ -65,7 +65,7 @@ const minutes = (gbSeconds: number) => {
 };
 
 
-function tiles(fns: FunctionUsage[], monthCost: number): string {
+function tiles(fns: FunctionUsage[]): string {
   const workers = fns.filter((f) => f.kind === 'worker');
   const objects = fns.filter((f) => f.kind === 'durable-object');
   const opened = workers.reduce((n, f) => n + f.requests, 0);
@@ -75,7 +75,6 @@ function tiles(fns: FunctionUsage[], monthCost: number): string {
 <div class="tile"><b>${num(opened)}</b><span>Connections opened</span></div>
 <div class="tile"><b>${minutes(awake)}</b><span>Relay awake, billed</span></div>
 <div class="tile"><b>${bytes(sent)}</b><span>Data sent</span></div>
-<div class="tile"><b>${money(monthCost)}</b><span>Usage cost this month</span></div>
 </div>`;
 }
 
@@ -122,60 +121,76 @@ function meanings(items: { label: string; meaning: string }[]): string {
   return `<details><summary>What these mean</summary><dl>${items.map((i) => `<dt>${esc(i.label)}</dt><dd>${esc(i.meaning)}</dd>`).join('')}</dl></details>`;
 }
 
+/** A folded part of the page. `id` lets the page keep it open when it redraws. */
+const folded = (id: string, title: string, body: string) => `<details id="${id}" class="fold"><summary>${title}</summary>${body}</details>`;
+
 function costSection(month: DayUsage[], today: DayUsage | undefined, plan: Plan, now: Date): string {
   const sofar = totals(month.flatMap((d) => d.functions));
   const projected = projectMonth(sofar, now);
   const toggle = `<span class="seg">${(['free', 'paid'] as const)
-    .map((p) => `<button type="button" data-plan="${p}" aria-pressed="${p === plan}">${p === 'free' ? 'Free plan' : '$5 plan'}</button>`)
+    .map((p) => `<button type="button" data-plan="${p}" aria-pressed="${p === plan}">${p === 'free' ? 'Free plan' : 'If on the $5 plan'}</button>`)
     .join('')}</span>`;
   const currency = `<select id="currency" aria-label="Currency">${['USD', 'GBP', 'EUR', 'CAD', 'AUD', 'JPY', 'CHF', 'SEK', 'NOK', 'DKK', 'PLN', 'INR', 'ZAR']
     .map((c) => `<option>${c}</option>`)
     .join('')}</select>`;
-  const head = `<h2>Cost</h2><div class="bar">${toggle}${currency}</div>`;
+  const head = `<h2>Cost</h2><div class="bar">${toggle}${plan === 'paid' ? currency : ''}</div>`;
+  const monthName = now.toLocaleDateString('en-GB', { month: 'long', timeZone: 'UTC' });
+  const meter = (share: number) =>
+    `<div class="meter"><i class="${share >= 0.8 ? 'watch' : ''}" style="width:${Math.min(100, share * 100).toFixed(1)}%"></i></div>`;
+
+  const allowance = freeShare(totals(today?.functions ?? []));
+  const busiest = allowance.reduce((a, b) => (b.share > a.share ? b : a));
   if (plan === 'free') {
-    const shares = freeShare(totals(today?.functions ?? []));
-    const worst = Math.max(...shares.map((r) => r.share));
-    const blocks = [
-      blockHtml({ label: 'Cost', value: money(0), state: 'good', word: 'Free' }),
-      blockHtml({ label: 'Busiest allowance today', value: pct(worst), state: worst >= 0.8 ? 'watch' : 'good', word: worst >= 0.8 ? 'Near limit' : 'Plenty left' }),
-      ...shares.map((r) =>
-        blockHtml(
-          { label: r.label, value: pct(r.share), state: r.share >= 0.8 ? 'watch' : 'normal', word: `of ${num(r.limit)}` },
-          `<div class="meter"><i class="${r.share >= 0.8 ? 'watch' : ''}" style="width:${Math.min(100, r.share * 100).toFixed(1)}%"></i></div>`,
-        ),
-      ),
-    ].join('');
-    return `${head}<div class="blocks">${blocks}</div>${meanings([
-      { label: 'Free plan', meaning: 'Costs nothing. Each day has an allowance; past it, new connections are refused until midnight UTC instead of being charged.' },
-      { label: 'Busiest allowance today', meaning: 'The fullest of the three daily allowances. Above 80% it is marked.' },
-    ])}${costNote}`;
+    const over = busiest.share >= 1;
+    const near = busiest.share >= 0.8;
+    // The limits reset at midnight UTC, said in the reader's own time.
+    const reset = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+    const left = Math.max(0, reset.getTime() - now.getTime());
+    const at = reset.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const inTime = `${Math.floor(left / 3_600_000)} h ${Math.floor((left % 3_600_000) / 60_000)} min`;
+    const fns = today?.functions ?? [];
+    const each = messagesAsRequests(fns) / FREE_DAILY.doRequests;
+    const errors = fns.reduce((n, f) => n + f.errors, 0);
+    const say = over
+      ? `Today is past a free limit, so the relay may refuse connections until ${at}, in ${inTime}.`
+      : near
+        ? `Today is close to a free limit. If it runs out, the relay may refuse connections until ${at}.`
+        : `The free plan can't charge you. Today's limits reset at ${at}, in ${inTime}.`;
+    const unsure =
+      each >= 0.8 && busiest.share < 1
+        ? `<p class="note">Counted one per message, as Cloudflare's dashboard counts them, Durable Object requests are at ${pct(each)}. Cloudflare doesn't say which way the free limit counts.</p>`
+        : '';
+    return `${head}<div class="blocks">${[
+      blockHtml({ label: 'To pay', value: 'Nothing', state: 'good', word: 'Free plan' }),
+      blockHtml({ label: 'Free limit used today', value: pct(busiest.share), state: near ? 'watch' : 'good', word: over ? 'Used up' : near ? 'Nearly used' : 'Plenty left' }, meter(busiest.share)),
+    ].join('')}</div><p class="say">${say}</p>${unsure}${folded(
+      'cost-detail',
+      'What today used',
+      `<div class="blocks">${allowance.map((r) => blockHtml({ label: r.label, value: pct(r.share), state: r.share >= 0.8 ? 'watch' : 'normal', word: `of ${num(r.limit)}` }, meter(r.share))).join('')}${blockHtml(
+        { label: 'Durable Object requests, one per message', value: pct(each), state: each >= 0.8 ? 'watch' : 'normal', word: `of ${num(FREE_DAILY.doRequests)}` },
+        meter(each),
+      )}${blockHtml({ label: 'Failed today', value: num(errors), state: errors > 0 ? 'watch' : 'normal', word: errors > 0 ? 'Look' : 'None' })}</div><p class="note">Twenty messages from devices count as one request when Cloudflare bills them. Its dashboard counts every message. Cloudflare doesn't say which way the free limit counts, so both are shown; failures climbing past 100% would tell.</p>${costNote}`,
+    )}`;
   }
   const now$ = paidCost(sofar);
   const end$ = paidCost(projected);
-  const worst = Math.max(...freeShare(totals(today?.functions ?? [])).map((r) => r.share));
-  const blocks = [
-    blockHtml(
-      { label: 'Free tier today', value: pct(worst), state: worst >= 1 ? 'watch' : worst >= 0.8 ? 'watch' : 'good', word: worst >= 1 ? 'Past it' : worst >= 0.8 ? 'Near it' : 'Within it' },
-      `<div class="meter"><i class="${worst >= 0.8 ? 'watch' : ''}" style="width:${Math.min(100, worst * 100).toFixed(1)}%"></i></div>`,
-    ),
-    blockHtml({ label: 'Projected this month', value: money(end$.withFee), state: end$.usage > 0 ? 'watch' : 'good', word: end$.usage > 0 ? 'Over plan' : 'Within plan' }),
-    blockHtml({ label: 'So far this month', value: money(now$.withFee), state: 'normal', word: 'To date' }),
-    blockHtml({ label: 'Plan fee', value: money(5), state: 'normal', word: 'Fixed' }),
-    blockHtml({ label: 'Use beyond the plan', value: money(end$.usage), state: end$.usage > 0 ? 'watch' : 'good', word: end$.usage > 0 ? 'Projected' : 'None' }),
-    ...end$.lines.map((l) => {
-      const share = l.used / l.included;
-      return blockHtml(
-        { label: l.label, value: pct(share), state: share >= 0.8 ? 'watch' : 'normal', word: 'of included' },
-        `<div class="meter"><i class="${share >= 0.8 ? 'watch' : ''}" style="width:${Math.min(100, share * 100).toFixed(1)}%"></i></div>`,
-      );
-    }),
-  ].join('');
-  return `${head}<div class="blocks">${blocks}</div>${meanings([
-    { label: 'Free tier today', meaning: "How much of the free plan's daily allowance today's use would take, counting its fullest part. Under 100% means today would have cost nothing on the free plan." },
-    { label: 'Projected this month', meaning: 'What the month will cost if the rest of it goes like the days so far: the $5 fee plus any use beyond what the plan includes.' },
-    { label: 'Use beyond the plan', meaning: 'The $5 plan includes 10 million worker requests, 30 million CPU milliseconds, 1 million Durable Object requests and 400,000 GB-seconds of Durable Object time each month. Only use past those is charged. This is what the month is heading for, not a charge made. Twenty messages from devices count as one Durable Object request, as Cloudflare bills them.' },
-    { label: 'Percentages', meaning: "How much of each included amount the month is projected to use." },
-  ])}${costNote}`;
+  const extra = (usage: number) => usage >= 0.005;
+  const fullest = end$.lines.reduce((a, b) => (b.used / b.included > a.used / a.included ? b : a));
+  const say = extra(now$.usage)
+    ? `That's the ${money(5)} plan and ${money(now$.usage)} of use beyond it.`
+    : extra(end$.usage)
+      ? `So far that's only the ${money(5)} plan. At this rate, ${monthName} adds ${money(end$.usage)} of use beyond it.`
+      : `That's only the ${money(5)} plan. At this rate, ${monthName} stays inside it, using at most ${pct(fullest.used / fullest.included)} of any allowance.`;
+  return `${head}<div class="blocks">${[
+    blockHtml({ label: 'So far this month', value: money(now$.withFee), state: extra(now$.usage) ? 'watch' : 'good', word: extra(now$.usage) ? 'Plan and use' : 'Plan only' }),
+    blockHtml({ label: `Expected for ${monthName}`, value: money(end$.withFee), state: extra(end$.usage) ? 'watch' : 'good', word: extra(end$.usage) ? 'Past the plan' : 'Within the plan' }),
+  ].join('')}</div><p class="say">${say}</p>${folded(
+    'cost-detail',
+    'How much of the plan is used',
+    `<p class="note">How much of what the plan includes ${monthName} is heading for. Only use past 100% costs extra.</p><div class="blocks">${end$.lines
+      .map((l) => blockHtml({ label: l.label, value: pct(l.used / l.included), state: l.used / l.included >= 0.8 ? 'watch' : 'normal', word: `of ${num(l.included)}` }, meter(l.used / l.included)))
+      .join('')}</div><p class="note">Twenty messages from devices count as one Durable Object request, as Cloudflare bills them. Today would have used ${pct(busiest.share)} of the free plan's fullest daily allowance.</p>${costNote}`,
+  )}`;
 }
 
 const costNote = `<p class="note">Worked out from Cloudflare's published prices, not read from the invoice. Days are UTC. Other currencies use the European Central Bank's daily rates.</p>`;
@@ -217,7 +232,6 @@ export function view(data: Data, period: Period, plan: Plan): string {
   const inMonth = data.days.filter((d) => d.date >= month.start);
   const today = data.days.find((d) => d.date === month.end);
   const fns = sumByFunction(inPeriod);
-  const monthCost = paidCost(totals(inMonth.flatMap((d) => d.functions))).usage;
   const kept = data.relay.filter((d) => d.day >= range.start && d.day <= range.end);
   const blocks = glance(sumTotals(kept.map((d) => d.totals)));
   const since = kept.length > 0 ? '' : '<p class="note">The relay started keeping these counts on 20 Nov 2026, so earlier days have none.</p>';
@@ -226,11 +240,10 @@ export function view(data: Data, period: Period, plan: Plan): string {
   const ever = data.allTime ?? (data.relay[0] ? { since: data.relay[0].day, totals: sumTotals(data.relay.map((d) => d.totals)) } : undefined);
   const section = (title: string, b: Block[], note: string) =>
     `<h2>${title}</h2><div class="blocks">${b.map((x) => blockHtml(x)).join('')}</div>${meanings(b)}<p class="note">${note}</p>`;
-  const nowHtml = data.active ? section('Now', nowBlocks(data.active), `At ${time}. Reload for the latest.`) : '';
+  const nowHtml = data.active ? section('Connected now', nowBlocks(data.active), `At ${time}. Reload for the latest.`) : '';
   const everHtml = ever ? section('All time', allTimeBlocks(ever.totals), data.allTime ? `Since ${dated(ever.since)}, when the relay started counting.` : `Since ${dated(ever.since)}, the oldest day the relay has kept.`) : '';
-  return `${header(data.email)}${nowHtml}${everHtml}${periods(period)}<h2>Relay</h2><div class="blocks">${blocks.map((b: Block) => blockHtml(b)).join('')}</div>${meanings(blocks)}${since}
-${costSection(inMonth, today, plan, now)}
-<h2>The numbers behind it</h2>${tiles(fns, monthCost)}<h2>By service</h2>${serviceCards(fns)}${byDay(inPeriod)}`;
+  return `${header(data.email)}${costSection(inMonth, today, plan, now)}${nowHtml}${everHtml}<h2>Relay</h2>${periods(period)}<div class="blocks">${blocks.map((b: Block) => blockHtml(b)).join('')}</div>${meanings(blocks)}${since}
+${folded('behind', 'The numbers behind it', `${tiles(fns)}<h2>By service</h2>${serviceCards(fns)}${byDay(inPeriod)}`)}`;
 }
 
 export function problem(email: string | undefined, message: string): string {
