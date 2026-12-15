@@ -42,6 +42,7 @@ import {
   groupPathRank,
   groupRecord,
   groupRole,
+  groupsOf,
   groupUngrantRecord,
   groupWriteAllowed,
   groupWrites,
@@ -105,7 +106,9 @@ export const OWNER_RANK = 4;
  * The role a grant gives, from the commands its delegations carry (the
  * portable-bootstrap's ROLE_COMMANDS, read back): null for a set no role has.
  */
-export function grantRole(commands: readonly string[]): Role | null {
+export function grantRole(chains: readonly (readonly Delegated[])[]): Role | null {
+  // A chain a policy limits (to a path) gives its command only there: no role on the whole workspace.
+  const commands = chains.filter((c) => c.every((d) => d.policy.length === 0)).map((c) => c.at(-1)!.cmd);
   const has = (cmd: string) => commands.includes(cmd);
   if (has('/workspace')) return 'admin';
   // Before '/workspace/files', which a Manager's grant holds too. A grant
@@ -307,24 +310,31 @@ async function authorised(
   block: { ucan?: unknown },
   rootDid: Did,
   cmd: string,
-): Promise<{ issuer: Did; args: Record<string, unknown>; cid: string; holders: Did[]; held: string | null } | null> {
+): Promise<{ issuer: Did; args: Record<string, unknown>; cid: string; holders: Did[]; held: string | null; limited: boolean } | null> {
   if (typeof block.ucan !== 'string') return null;
   const checked = await checkInvocation(b4a.from(block.ucan, 'base64'), { audience: rootDid, subject: rootDid, cmd, now: 0 });
   if (!checked.ok) return null;
   const held = checked.invocation.proofs.at(-1)?.cmd ?? null;
-  return { issuer: checked.invocation.issuer, args: checked.invocation.args, cid: checked.invocation.cid, holders: checked.holders, held };
+  // A policy anywhere on the chain (a path) limits it to what the invoker names: whoever signs supplies the arguments.
+  const limited = checked.invocation.proofs.some((p) => p.policy.length > 0);
+  return { issuer: checked.invocation.issuer, args: checked.invocation.args, cid: checked.invocation.cid, holders: checked.holders, held, limited };
 }
 
 /**
- * How far the issuer of a managing invocation reaches: the root's own, else
- * what its chain gives it (`/workspace` is an Admin's, `/workspace/manage` a
- * Manager's), never above the role the log last gave it. A removed member
- * reaches nothing.
+ * How far the issuer of a managing invocation reaches over the whole
+ * workspace: the root's own, else what its chain gives it (`/workspace` is an
+ * Admin's, `/workspace/manage` a Manager's), never above the role the log last
+ * gave it. A chain a policy limits (a Manager given a path) reaches nothing
+ * here: its invoker names the path it meets the policy with, so only a record
+ * that checks that path against the issuer's rank there (`pathRank`) honours
+ * it. Someone the log hasn't admitted, or has removed, or admitted to paths
+ * alone, reaches nothing.
  */
-export function reachOf(a: { issuer: Did; held: string | null }, rootDid: Did, state: Membership): number {
+export function reachOf(a: { issuer: Did; held: string | null; limited?: boolean }, rootDid: Did, state: Membership): number {
   if (a.issuer === rootDid) return OWNER_RANK;
   const member = state.via.get(a.issuer) ?? a.issuer;
-  if (state.removed.has(member)) return -1;
+  if (!state.members.has(a.issuer) || state.removed.has(a.issuer) || state.removed.has(member) || state.scoped.has(member)) return -1;
+  if (a.limited === true) return -1;
   const chain = a.held === '/workspace' ? RANK.admin : a.held?.startsWith('/workspace/manage') ? RANK.manager : -1;
   const own = state.roles.get(member);
   const group = groupRole(state, member);
@@ -585,14 +595,23 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const did = a.args.did;
         const role = isRole(a.args.role) ? a.args.role : undefined;
         const invite = typeof a.args.invite === 'string' && a.args.invite.length <= 200 ? a.args.invite : undefined;
+        // Its reach over the whole workspace: none for a chain limited to a path.
         const reach = reachOf(a, rootDid, state);
-        if (did === rootDid || RANK[role ?? 'editor'] > reach || rankNow(state, rootDid, did) > reach) continue;
-        // Admitted to a path alone, naming it, as a Manager given that path alone signs it: one who manages there.
-        if (a.args.path !== undefined) {
+        const now = rankNow(state, rootDid, did);
+        if (did === rootDid) continue;
+        if (a.args.path === undefined) {
+          if (RANK[role ?? 'editor'] > reach || now > reach) continue;
+        } else {
+          // Admitted to a path alone, naming it, by one who manages there at that role (a Manager given
+          // that path alone signs only with it). Someone already in the workspace, or a device a member
+          // linked, is narrowed to a path only by one who reaches them over the whole workspace.
           const path = a.args.path;
           if (a.args.scoped !== true || !isWorkspacePath(path) || role === 'admin') continue;
-          if (a.issuer !== rootDid && pathRank(state, rootDid, a.issuer, path) < Math.max(RANK.manager, RANK[role ?? 'editor'])) continue;
+          if (pathRank(state, rootDid, a.issuer, path) < Math.max(RANK.manager, RANK[role ?? 'editor'])) continue;
+          if (state.via.has(did) || (now >= 0 && (reach < RANK.manager || now > reach))) continue;
         }
+        // Nobody in a group given a role on the whole workspace is admitted to paths alone (groups.ts).
+        if (a.args.scoped === true && groupsOf(state, did).some((g) => g.role !== null)) continue;
         if (node.optimistic) await host.ackWriter(node.from);
         state.members.add(did);
         state.removed.delete(did);
@@ -788,9 +807,11 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         // whether to honour it (the invite's maker's, the Owner's or an Admin's).
         const a = await authorisedOnce(v, MEMBERS_UNINVITE);
         if (a === null || typeof a.args.invite !== 'string' || a.args.invite.length > 200) continue;
-        if (reachOf(a, rootDid, state) < RANK.manager) continue;
-        // A path invite's names its path, which a Manager given that path alone needs to sign it.
+        // A path invite's names its path, which a Manager given that path alone needs to sign it: then it
+        // reaches only an invite the log has to that path, as a Manager there.
         const path = typeof a.args.path === 'string' && isWorkspacePath(a.args.path) ? a.args.path : undefined;
+        const onPath = path !== undefined && state.invites.get(a.args.invite)?.path === path && pathRank(state, rootDid, a.issuer, path) >= RANK.manager;
+        if (reachOf(a, rootDid, state) < RANK.manager && !onPath) continue;
         if (node.optimistic) await host.ackWriter(node.from);
         state.uninvited.set(a.args.invite, [...(state.uninvited.get(a.args.invite) ?? []), a.issuer]);
         await record({ t: 'uninvite', invite: a.args.invite, by: a.issuer, cid: a.cid, ...(path ? { path } : {}) });
@@ -1126,10 +1147,12 @@ async function invited(text: unknown, rootDid: Did, state: Membership): Promise<
     const args = path === undefined ? { role } : { role, path };
     if (!(await checkChain(chain, { holder: leaf.audience, subject: rootDid, cmd: INVITE_COMMAND, args, now: 0 })).ok) return null;
     const maker = leaf.issuer;
-    const reach = maker === rootDid ? OWNER_RANK : reachOf({ issuer: maker, held: chain.at(-2)?.cmd ?? null }, rootDid, state);
+    // A whole-workspace invite needs the maker's reach over the workspace; a path invite, its rank on the path:
+    // a Manager there at least, reaching its role.
+    const limited = chain.slice(0, -1).some((d) => d.policy.length > 0);
+    const reach =
+      maker === rootDid ? OWNER_RANK : path === undefined ? reachOf({ issuer: maker, held: chain.at(-2)?.cmd ?? null, limited }, rootDid, state) : pathRank(state, rootDid, maker, path);
     if (reach < Math.max(RANK.manager, RANK[role])) return null;
-    // And on the path, for a path invite: a Manager there at least, reaching its role.
-    if (path !== undefined && maker !== rootDid && pathRank(state, rootDid, maker, path) < Math.max(RANK.manager, RANK[role])) return null;
     return { id: leaf.cid, maker, role, ...(path === undefined ? {} : { path }), expiresAt: leaf.expiration, uses };
   } catch {
     return null;
@@ -1164,9 +1187,10 @@ async function deliverable(text: string, rootDid: Did, state: Membership): Promi
       // Policies bind each use of a grant (a path, a share), not who holds it (#186).
       if (!(await checkChain(chain, { holder: to, subject: rootDid, cmd: leaf.cmd, now: 0, policies: false })).ok) return null;
     }
-    const role = grantRole(chains.map((c) => c.at(-1)!.cmd));
+    const role = grantRole(chains);
     if (role === null || role !== roleOf(state, to)) return null;
-    const reach = by === rootDid ? OWNER_RANK : rankNow(state, rootDid, state.via.get(by) ?? by);
+    // Its maker's rank on the whole workspace: none for one given paths alone.
+    const reach = by === rootDid ? OWNER_RANK : wholeRank(state, rootDid, by);
     if (reach < RANK.manager || RANK[role] > reach) return null;
     return { to, by, role, cid: chains.map((c) => c.at(-1)!.cid).sort().join(',') };
   } catch {

@@ -83,8 +83,9 @@ export function groupsOf(state: Membership, did: Did): Group[] {
   return [...state.groups.values()].filter((g) => !g.deleted && g.members.has(m));
 }
 
-/** The highest role `did`'s groups give it on the workspace, or null. */
+/** The highest role `did`'s groups give it on the workspace, or null: none for someone admitted to paths alone. */
 export function groupRole(state: Membership, did: Did): Role | null {
+  if (state.scoped.has(member(state, did))) return null;
   let best: Role | null = null;
   for (const g of groupsOf(state, did)) if (g.role !== null && (best === null || RANK[g.role] > RANK[best])) best = g.role;
   return best;

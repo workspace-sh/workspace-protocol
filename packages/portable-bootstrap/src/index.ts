@@ -328,7 +328,11 @@ export interface ConsumedEnvelope {
   key: Uint8Array;
   /** The membership, checked: one chain from the root to this peer per command, each root first. */
   chains: Delegated[][];
-  /** The commands it grants, e.g. `/workspace/files`. */
+  /**
+   * The commands it grants on the whole workspace, e.g. `/workspace/files`.
+   * A chain a policy limits (to a folder, say) grants its command only where
+   * each invocation's arguments meet the policy, and isn't listed here.
+   */
   commands: string[];
 }
 
@@ -436,7 +440,7 @@ export async function consumeEnvelope(
     resource: envelope.resource,
     key,
     chains,
-    commands: chains.map((c) => c.at(-1)!.cmd),
+    commands: chains.filter((c) => c.every((d) => d.policy.length === 0)).map((c) => c.at(-1)!.cmd),
   };
 }
 
