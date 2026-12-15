@@ -112,8 +112,10 @@ test('the worker answers once with every view’s numbers, and the page draws ea
   assert.match(html, /Signed in as person@example\.com/);
   assert.match(html, /data-period="month" aria-pressed="true"/);
   const free = view(data, 'today', 'free');
-  assert.match(free, /Free allowance today/);
+  assert.match(free, /Free limit used today/);
+  assert.match(free, /The free plan can't charge you/);
   assert.match(free, /data-plan="free" aria-pressed="true"/);
+  assert.doesNotMatch(free, /id="currency"/);
   assert.equal(calls, 1);
   const none = await usage({ ...env, CF_API_TOKEN: undefined }, 'person@example.com', new Date());
   assert.equal(none.status, 503);
@@ -142,4 +144,23 @@ test('the cost says what is owed so far, and only then what the month is heading
   assert.match(at(100_000), /only the .*5\.00.* plan\. At this rate, December stays inside it, using at most 20\.0%/);
   assert.match(at(900_000), /So far that's only the .* At this rate, December adds .*0\.12/);
   assert.match(at(3_000_000), /5\.00.* plan and .*0\.30.* of use beyond it/);
+});
+
+test('the free plan says when its limits reset, and counts messages both ways', () => {
+  const day = (wsIn: number, errors = 0): Data => ({
+    email: 'person@example.com',
+    now: '2026-12-15T21:30:00Z',
+    days: [{ date: '2026-12-15', functions: [{ kind: 'durable-object', name: 'relay', requests: 10_000, errors, cpuMs: 0, gbSeconds: 100, wsIn, wsOut: 0, bytesOut: 0 }] }],
+    relay: [],
+  }) as unknown as Data;
+  const quiet = view(day(0), 'today', 'free');
+  assert.match(quiet, /reset at \d\d:\d\d, in 2 h 30 min/);
+  assert.doesNotMatch(quiet, /Cloudflare doesn't say which way the free limit counts\.<\/p><details/);
+  // 200,000 messages: 10% as billed, 210% one per message.
+  const busy = view(day(200_000), 'today', 'free');
+  assert.match(busy, /Free limit used today.*20\.0%/s);
+  assert.match(busy, /one per message, as Cloudflare's dashboard counts them, Durable Object requests are at 210\.0%/);
+  assert.match(view(day(200_000, 7), 'today', 'free'), /Failed today.*>7</s);
+  const over = view(day(2_000_000), 'today', 'free');
+  assert.match(over, /past a free limit, so the relay may refuse connections until/);
 });

@@ -7,7 +7,8 @@ const main = document.querySelector('main')!;
 const query = new URLSearchParams(location.search);
 // It always opens on today: a period chosen lasts while the page is open, and an address saved with one (a home-screen icon) doesn't keep it.
 let period: Period = 'today';
-let plan: Plan = query.get('plan') === 'free' ? 'free' : 'paid';
+// The account is on the free plan: the $5 plan is only there to compare.
+let plan: Plan = query.get('plan') === 'paid' ? 'paid' : 'free';
 let data: Data | undefined;
 let failure: string | undefined;
 

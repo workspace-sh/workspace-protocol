@@ -109,6 +109,15 @@ export function freeShare(t: Totals): { label: string; used: number; limit: numb
   ].map((r) => ({ ...r, share: r.used / r.limit }));
 }
 
+/**
+ * Durable Object requests counted as Cloudflare's dashboard counts them, one for every message
+ * and close. Cloudflare doesn't say whether the free plan's daily limit counts this way or as it
+ * bills (`totals`), so the page shows both.
+ */
+export function messagesAsRequests(fns: FunctionUsage[]): number {
+  return fns.filter((f) => f.kind === 'durable-object').reduce((n, f) => n + f.requests + f.wsIn, 0);
+}
+
 /** One function's figures summed over days. */
 export function sumByFunction(days: DayUsage[]): FunctionUsage[] {
   const by = new Map<string, FunctionUsage>();

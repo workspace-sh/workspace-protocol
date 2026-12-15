@@ -2,7 +2,7 @@
 // (`/api/usage`). It runs in the reader's browser, so switching the period or
 // the plan redraws from numbers already fetched and asks the worker nothing.
 
-import { freeShare, paidCost, projectMonth, sumByFunction, totals, type DayUsage, type FunctionUsage } from './usage.ts';
+import { FREE_DAILY, freeShare, messagesAsRequests, paidCost, projectMonth, sumByFunction, totals, type DayUsage, type FunctionUsage } from './usage.ts';
 import { allTimeBlocks, glance, nowBlocks, sumTotals, type Active, type AllTime, type Block, type DayTotals } from './story.ts';
 
 /** What the worker answers: the month so far and the last seven days, in one go. */
@@ -128,12 +128,12 @@ function costSection(month: DayUsage[], today: DayUsage | undefined, plan: Plan,
   const sofar = totals(month.flatMap((d) => d.functions));
   const projected = projectMonth(sofar, now);
   const toggle = `<span class="seg">${(['free', 'paid'] as const)
-    .map((p) => `<button type="button" data-plan="${p}" aria-pressed="${p === plan}">${p === 'free' ? 'Free plan' : '$5 plan'}</button>`)
+    .map((p) => `<button type="button" data-plan="${p}" aria-pressed="${p === plan}">${p === 'free' ? 'Free plan' : 'If on the $5 plan'}</button>`)
     .join('')}</span>`;
   const currency = `<select id="currency" aria-label="Currency">${['USD', 'GBP', 'EUR', 'CAD', 'AUD', 'JPY', 'CHF', 'SEK', 'NOK', 'DKK', 'PLN', 'INR', 'ZAR']
     .map((c) => `<option>${c}</option>`)
     .join('')}</select>`;
-  const head = `<h2>Cost</h2><div class="bar">${toggle}${currency}</div>`;
+  const head = `<h2>Cost</h2><div class="bar">${toggle}${plan === 'paid' ? currency : ''}</div>`;
   const monthName = now.toLocaleDateString('en-GB', { month: 'long', timeZone: 'UTC' });
   const meter = (share: number) =>
     `<div class="meter"><i class="${share >= 0.8 ? 'watch' : ''}" style="width:${Math.min(100, share * 100).toFixed(1)}%"></i></div>`;
@@ -142,17 +142,34 @@ function costSection(month: DayUsage[], today: DayUsage | undefined, plan: Plan,
   const busiest = allowance.reduce((a, b) => (b.share > a.share ? b : a));
   if (plan === 'free') {
     const over = busiest.share >= 1;
+    const near = busiest.share >= 0.8;
+    // The limits reset at midnight UTC, said in the reader's own time.
+    const reset = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+    const left = Math.max(0, reset.getTime() - now.getTime());
+    const at = reset.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const inTime = `${Math.floor(left / 3_600_000)} h ${Math.floor((left % 3_600_000) / 60_000)} min`;
+    const fns = today?.functions ?? [];
+    const each = messagesAsRequests(fns) / FREE_DAILY.doRequests;
+    const errors = fns.reduce((n, f) => n + f.errors, 0);
+    const say = over
+      ? `Today is past a free limit, so the relay may refuse connections until ${at}, in ${inTime}.`
+      : near
+        ? `Today is close to a free limit. If it runs out, the relay may refuse connections until ${at}.`
+        : `The free plan can't charge you. Today's limits reset at ${at}, in ${inTime}.`;
+    const unsure =
+      each >= 0.8 && busiest.share < 1
+        ? `<p class="note">Counted one per message, as Cloudflare's dashboard counts them, Durable Object requests are at ${pct(each)}. Cloudflare doesn't say which way the free limit counts.</p>`
+        : '';
     return `${head}<div class="blocks">${[
-      blockHtml({ label: 'So far this month', value: money(0), state: 'good', word: 'Free' }),
-      blockHtml({ label: 'Free allowance today', value: pct(busiest.share), state: busiest.share >= 0.8 ? 'watch' : 'good', word: over ? 'Used up' : busiest.share >= 0.8 ? 'Nearly used' : 'Plenty left' }, meter(busiest.share)),
-    ].join('')}</div><p class="say">${
-      over
-        ? "Today's use is past what the free plan allows. New connections would be refused until midnight UTC."
-        : "The free plan costs nothing. If a day's allowance ran out, new connections would be refused until midnight UTC."
-    }</p>${folded(
+      blockHtml({ label: 'To pay', value: 'Nothing', state: 'good', word: 'Free plan' }),
+      blockHtml({ label: 'Free limit used today', value: pct(busiest.share), state: near ? 'watch' : 'good', word: over ? 'Used up' : near ? 'Nearly used' : 'Plenty left' }, meter(busiest.share)),
+    ].join('')}</div><p class="say">${say}</p>${unsure}${folded(
       'cost-detail',
       'What today used',
-      `<div class="blocks">${allowance.map((r) => blockHtml({ label: r.label, value: pct(r.share), state: r.share >= 0.8 ? 'watch' : 'normal', word: `of ${num(r.limit)}` }, meter(r.share))).join('')}</div>${costNote}`,
+      `<div class="blocks">${allowance.map((r) => blockHtml({ label: r.label, value: pct(r.share), state: r.share >= 0.8 ? 'watch' : 'normal', word: `of ${num(r.limit)}` }, meter(r.share))).join('')}${blockHtml(
+        { label: 'Durable Object requests, one per message', value: pct(each), state: each >= 0.8 ? 'watch' : 'normal', word: `of ${num(FREE_DAILY.doRequests)}` },
+        meter(each),
+      )}${blockHtml({ label: 'Failed today', value: num(errors), state: errors > 0 ? 'watch' : 'normal', word: errors > 0 ? 'Look' : 'None' })}</div><p class="note">Twenty messages from devices count as one request when Cloudflare bills them. Its dashboard counts every message. Cloudflare doesn't say which way the free limit counts, so both are shown; failures climbing past 100% would tell.</p>${costNote}`,
     )}`;
   }
   const now$ = paidCost(sofar);
