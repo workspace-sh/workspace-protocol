@@ -24,6 +24,7 @@ import {
   PING,
   PONG,
   PROTOCOL_VERSION,
+  addressKey,
   admit,
   deadlineFor,
   limitsFrom,
@@ -64,12 +65,31 @@ export interface Env {
   RELAY_SILENCE_MS?: string;
   /** Daily totals of how meetings ended (one object). Optional: without it nothing is counted. */
   TOTALS?: DurableObjectNamespace<Totals>;
+  /**
+   * How often one address may connect (wrangler.toml, `[[ratelimits]]`).
+   * Optional: without it, or with RELAY_ADDRESS_CAP set to "off", every
+   * address may connect as often as it likes.
+   */
+  ADDRESSES?: RateLimit;
+  RELAY_ADDRESS_CAP?: string;
 }
 
 const app = new Hono<{ Bindings: Env }>();
 
 app.get('/', (c) => c.text(`workspace relay, protocol ${PROTOCOL_VERSION}\n`));
 app.get('/health', (c) => c.text(`workspace relay, protocol ${PROTOCOL_VERSION}\n`));
+
+// One address connecting too often is turned away here, before it reaches
+// any Durable Object, so a client stuck in a loop can't spend the day's
+// requests on its own. Cloudflare holds the count, per location and only for
+// its window; the relay keeps nothing of the address.
+app.use('/v1/*', async (c, next) => {
+  const ip = c.req.header('cf-connecting-ip');
+  if (!c.env.ADDRESSES || c.env.RELAY_ADDRESS_CAP === 'off' || !ip) return next();
+  const { success } = await c.env.ADDRESSES.limit({ key: addressKey(ip) });
+  if (!success) return turnAway('too many connections from one address', CLOSE.BUSY);
+  return next();
+});
 
 app.get('/v1/pair/:key', (c) => {
   const key = meetingKeyFrom(new URL(c.req.url).pathname);
@@ -110,10 +130,10 @@ interface Placed {
 }
 
 /** A WebSocket accepted only to be closed with the reason: a browser can read a close code, not a refused upgrade's status. */
-function turnAway(reason: string): Response {
+function turnAway(reason: string, code: number = CLOSE.FULL): Response {
   const [turnedAway, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
   server.accept();
-  server.close(CLOSE.FULL, reason);
+  server.close(code, reason);
   return new Response(null, { status: 101, webSocket: turnedAway });
 }
 

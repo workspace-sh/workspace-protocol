@@ -60,7 +60,29 @@ export const CLOSE = {
   SILENT: 4004,
   /** The meeting already has its two devices. */
   FULL: 4005,
+  /** Too many connections from one address in a short time. */
+  BUSY: 4006,
 } as const;
+
+/**
+ * What one address is counted under when the relay caps how often it may
+ * connect: an IPv4 address as it is, an IPv6 address by its first 64 bits,
+ * since one home or phone is handed a whole /64 and could change the rest at
+ * will. Nothing is kept of it: the count lives only as long as its window.
+ */
+export function addressKey(address: string): string {
+  const ip = address.trim().toLowerCase();
+  if (!ip.includes(':')) return ip;
+  const [head = '', tail = ''] = ip.split('%')[0]!.split('::');
+  const front = head ? head.split(':') : [];
+  const back = tail ? tail.split(':') : [];
+  // An IPv4 address written at the end (::ffff:1.2.3.4) is counted as itself.
+  const last = back.at(-1) ?? front.at(-1) ?? '';
+  if (last.includes('.')) return last;
+  const missing = ip.includes('::') ? 8 - front.length - back.length : 0;
+  const groups = [...front, ...Array(Math.max(0, missing)).fill('0'), ...back];
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
 
 export interface Limits {
   /** How long one device waits for the other before it is closed. */
