@@ -399,14 +399,29 @@ A group is a named set of members (a team, an agency), kept as records in the
 log and changed by a Manager or above. A group can be a row audience or be
 given a role at any level, as a person can.
 
-- **Who changes a group.** Changing a group's members needs reach over every
-  role the group holds (Levels rule 3): a group given Admin anywhere is
-  changed only by Admins and the Owner.
-- **A group's key.** Each group has a key, delivered to its members, each
-  delivery a UCAN envelope as any grant is. It is not rotated the moment
-  someone leaves: the next member to write for the group makes a new key and
-  delivers it to the remaining members, and nothing is written under the old
-  key after a removal.
+- **Who changes a group.** Changing a group's members, what it is given, or
+  deleting it needs reach over every role the group holds (Levels rule 3): a
+  group given Admin anywhere is changed only by Admins and the Owner. Making
+  and renaming a group gives nobody anything, so any Manager may. A member
+  put in or taken out must also be one the changer reaches.
+- **What a group gives.** A group given a role is a grantee as a person is:
+  each member's role is the highest of their own and their groups' (Levels
+  rule 2). Nothing else records it. Each member's grant follows the role the
+  log now gives it, as after any role change. Taken out of the group, a
+  member's devices stop writing as the record reaches each device, and the
+  member keeps its own role.
+- **A group's key.** Each group has a key in the content keyring (scope
+  `group`), boxed to each of its members' devices and to the root in `key`
+  records, as [Content keys](#content-keys) describes. It is not rotated the
+  moment someone leaves: the group is marked as needing a new epoch, the next
+  member to write for it mints one boxed only to who remains, and the log
+  keeps nothing written under the old epoch after the removal. Two members
+  minting at once both count, and writers use the lowest id. The log keeps a
+  block under a group's key only from a current member, at the group's
+  current epoch, with edit on the block's paths.
+- **Who sees groups.** Every member sees which groups each member is in;
+  Managers and above also see when each joined and left (see
+  [Members](#members)).
 
 ### Example: an employee directory
 
@@ -563,6 +578,16 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
   (revoked, or through someone removed); a gate refusing such a member sends
   it the fresh grant.
 - One content key (`K0`) for the whole workspace.
+- Groups (`src/groups.ts`), as [Groups](#groups) describes: `group` records
+  in the log (`/workspace/manage/groups`: create, rename, add, remove,
+  delete, and a role on the whole workspace), checked in `apply` for reach.
+  A Manager that isn't a writer appends them optimistically, as it does
+  member records. Each group's key is minted in the log, replaced lazily
+  after someone leaves. In the SDK and over IPC: `createGroup`,
+  `renameGroup`, `addToGroup`, `removeFromGroup`, `deleteGroup`,
+  `setGroupRole`, `listGroups`, and `write(…, {group})`. `listMembers` gives
+  each member's `groups`, and `joined` and `left`. Groups given a role on a
+  folder or file wait for path grants, and row audiences for tables.
 - Taking access back is the log's `remove` record: every member's gate
   refuses the device, and those it vouched for, and ends their open
   connections as the record reaches it, and their writes stop counting. The

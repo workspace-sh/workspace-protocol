@@ -32,6 +32,7 @@
 import { cleanPath } from './share/paths.ts';
 import b4a from 'b4a';
 import type { RelayDescription } from './relays.ts';
+import { foldGroups, groupBlockAllowed, groupKeyAllowed, groupRecord, groupRole, writersDropped, GROUPS, type GroupRecord, type Groups } from './groups.ts';
 import { isWorkspacePath, MAX_BOXES, pathPolicy, pathUnder, readBlock, readBoxes, readKeyRef, scopeCovers, type BlockHeader, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
 
 import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
@@ -103,7 +104,7 @@ export type SystemRecord =
   /** `via` is the member that vouched for this device; absent when the admin admitted it. */
   /** `membership`: for a vouched device, the delegations its member gave it (a container, base64), so they can be revoked. */
   /** `invite`: the invite it claimed (its delegation's CID), when it was admitted on one. */
-  | { t: 'member'; did: Did; scoped?: true; via?: Did; role?: Role; cid?: string; membership?: string; invite?: string }
+  | { t: 'member'; did: Did; scoped?: true; via?: Did; role?: Role; cid?: string; membership?: string; invite?: string; at?: number }
   /**
    * An invite link made: its delegation's CID (`id`), who made it, the role
    * it gives, when it expires (whole seconds) and how many times it may be
@@ -152,6 +153,8 @@ export type SystemRecord =
    * `by` is the invocation's issuer.
    */
   | ({ t: 'key' } & KeyRecord)
+  /** Groups (groups.ts): created, renamed, given a role, members added and taken out, deleted. */
+  | GroupRecord
   /**
    * A folder or file shared with a member (#186 step 3): `path` (a folder ends
    * `/`), at `role`, by `by`, with the grant (`envelope`, base64: delegations
@@ -236,7 +239,7 @@ export interface Signer {
 }
 
 /** An invocation of `cmd` about the workspace `rootDid`, as a record carries it. */
-async function signed(signer: Signer, rootDid: Did, cmd: string, args: Record<string, unknown>): Promise<string> {
+export async function signed(signer: Signer, rootDid: Did, cmd: string, args: Record<string, unknown>): Promise<string> {
   let proofs: readonly import('@workspace.sh/ucan-boundary').Delegated[] = [];
   if (signer.principal.did() !== rootDid) {
     // The most specific chain first: a grant on a path also carries the joining it
@@ -280,7 +283,9 @@ export function reachOf(a: { issuer: Did; held: string | null }, rootDid: Did, s
   const member = state.via.get(a.issuer) ?? a.issuer;
   if (state.removed.has(member)) return -1;
   const chain = a.held === '/workspace' ? RANK.admin : a.held?.startsWith('/workspace/manage') ? RANK.manager : -1;
-  const given = state.roles.get(member);
+  const own = state.roles.get(member);
+  const group = groupRole(state, member);
+  const given = own === undefined && group === null ? undefined : roleOf(state, member);
   return given === undefined ? chain : Math.min(chain, RANK[given]);
 }
 
@@ -360,6 +365,8 @@ export interface Membership {
   invites: Map<string, Extract<SystemRecord, { t: 'invite' }>>;
   /** Who each invite admitted, as the `member` records that name it say. */
   inviteUses: Map<string, Set<Did>>;
+  /** The workspace's groups (groups.ts). */
+  groups: Groups;
 }
 
 /**
@@ -386,9 +393,15 @@ export function answeringDevices(state: Membership, rootDid: Did, self: Did, max
   return [self, ...ranked('admin'), ...ranked('manager')].slice(0, max);
 }
 
-/** What `did` may do: its own role, or for a vouched device the role of the member that vouched for it. */
+/**
+ * What `did` may do: its own role, or for a vouched device the role of the
+ * member that vouched for it; or what a group it is in is given, when that is
+ * higher (Levels rule 2).
+ */
 export function roleOf(state: Membership, did: Did): Role {
-  return state.roles.get(state.via.get(did) ?? did) ?? 'editor';
+  const own = state.roles.get(state.via.get(did) ?? did) ?? 'editor';
+  const group = groupRole(state, did);
+  return group !== null && RANK[group] > RANK[own] ? group : own;
 }
 
 /** The devices `did` vouched for. */
@@ -409,7 +422,7 @@ export function membership(records: readonly SystemRecord[]): Membership {
   const inviteUses = new Map<string, Set<Did>>();
   const scoped = new Set<Did>();
   const grants: Array<Extract<SystemRecord, { t: 'grant' }>> = [];
-  const state: Membership = { members, scoped, grants, removed, writers, via, roles, relaysAllowed: true, relaysOnly: null, removals, uninvited, invites, inviteUses };
+  const state: Membership = { members, scoped, grants, removed, writers, via, roles, relaysAllowed: true, relaysOnly: null, removals, uninvited, invites, inviteUses, groups: new Map() };
   for (const r of records) {
     if (r.t === 'member') {
       members.add(r.did);
@@ -431,8 +444,8 @@ export function membership(records: readonly SystemRecord[]): Membership {
       for (let i = grants.length - 1; i >= 0; i--) if (grants[i]!.to === r.to && grants[i]!.path === r.path) grants.splice(i, 1);
     } else if (r.t === 'role') {
       roles.set(r.did, r.role);
-      // A viewer's writer keys, and those of the devices it vouched for, were taken away.
-      if (!writesFiles(r.role)) for (const did of [r.did, ...vouchedBy(state, r.did)]) writers.delete(did);
+      // A viewer's writer keys, and those of the devices it vouched for, were taken away (unless a group still gives it more).
+      if (!writesFiles(roleOf(state, r.did))) for (const did of [r.did, ...vouchedBy(state, r.did)]) writers.delete(did);
     } else if (r.t === 'remove') {
       // What it vouched for goes with it.
       for (const device of vouchedBy(state, r.did)) {
@@ -457,6 +470,7 @@ export function membership(records: readonly SystemRecord[]): Membership {
       list.push({ key: r.key, ...(r.blobs ? { blobs: r.blobs } : {}) });
       writers.set(r.did, list);
     }
+    foldGroups(state, r, writesFiles, roleOf);
   }
   return state;
 }
@@ -486,6 +500,8 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
     const record = async (r: SystemRecord) => {
       records.push(r);
       if ('cid' in r && typeof r.cid === 'string') applied.add(r.cid);
+      // Groups follow every record that changes them (groups.ts); the other branches keep `state` themselves.
+      if (r.t === 'group' || r.t === 'remove' || r.t === 'key') foldGroups(state, r, writesFiles, roleOf);
       await views.system.append(enc(r));
     };
     const authorisedOnce = async (block: Record<string, unknown>, cmd: string) => {
@@ -537,7 +553,9 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const scoped = a.args.scoped === true;
         if (scoped) state.scoped.add(did);
         else state.scoped.delete(did);
-        await record({ t: 'member', did, ...(role ? { role } : {}), ...(scoped ? { scoped: true as const } : {}), cid: a.cid, ...(invite ? { invite } : {}) });
+        // When, whole seconds, as the invocation says: the Members list's `joined`.
+        const at = typeof a.args.at === 'number' && Number.isSafeInteger(a.args.at) ? { at: a.args.at } : {};
+        await record({ t: 'member', did, ...(role ? { role } : {}), ...(scoped ? { scoped: true as const } : {}), cid: a.cid, ...(invite ? { invite } : {}), ...at });
       } else if (v.t === 'key') {
         // A content key (workspace-protocol#186). Minting one is sharing
         // (`/workspace/files/share/key`): a Viewer never mints. Adding boxes to
@@ -550,7 +568,15 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (a === null) continue;
         const ref = readKeyRef(a.args);
         const boxes = readBoxes(a.args.sealedBy);
-        if (ref === null || boxes === null || ref.scope.kind === 'group') continue;
+        if (ref === null || boxes === null) continue;
+        if (ref.scope.kind === 'group') {
+          // A group's key (groups.ts): to its members' devices alone.
+          const groupKnown = records.some((r) => r.t === 'key' && sameKey(r, ref));
+          if (!groupKeyAllowed(state, rootDid, ref, a.issuer, boxes, minted !== null, groupKnown, (d) => writesFiles(roleOf(state, d)))) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          await record({ t: 'key', ...ref, by: a.issuer, sealedBy: boxes, cid: a.cid });
+          continue;
+        }
         const scopePath = ref.scope.kind === 'path' ? ref.scope.path : null;
         if (scopePath !== null && (a.args.path !== scopePath || !isWorkspacePath(scopePath))) continue;
         const issuer = a.issuer === rootDid ? rootDid : (state.via.get(a.issuer) ?? a.issuer);
@@ -613,6 +639,15 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (node.optimistic) await host.ackWriter(node.from);
         for (let i = state.grants.length - 1; i >= 0; i--) if (state.grants[i]!.to === did && state.grants[i]!.path === path) state.grants.splice(i, 1);
         await record({ t: 'ungrant', to: did, path, by: a.issuer, cid: a.cid });
+      } else if (v.t === 'group') {
+        // Groups (groups.ts): checked there against reach; writer keys a group change takes away leave the base here.
+        const a = await authorisedOnce(v, GROUPS);
+        const r = a === null ? null : groupRecord(a, rootDid, state);
+        if (r === null) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
+        const before = new Map(state.writers);
+        await record(r);
+        for (const key of writersDropped(before, state.writers)) await host.removeWriter(key);
       } else if (v.t === 'relays') {
         const a = await authorisedOnce(v, SETTINGS_RELAYS);
         if (a === null || typeof a.args.allow !== 'boolean' || reachOf(a, rootDid, state) < RANK.manager) continue;
@@ -637,7 +672,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (did === rootDid || RANK[role] > reach || rankNow(state, rootDid, did) > reach) continue;
         if (node.optimistic) await host.ackWriter(node.from);
         state.roles.set(did, role);
-        if (!writesFiles(role)) {
+        if (!writesFiles(roleOf(state, did))) {
           for (const d of [did, ...vouchedBy(state, did)]) {
             for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
             state.writers.delete(d);
@@ -945,8 +980,11 @@ async function mayWriteBlock(from: LogKey, header: BlockHeader, baseKey: LogKey,
   const sealedTo = 'sealedTo' in header.key;
   if (!sealedTo) {
     const scope = (header.key as KeyRef).scope;
-    if (scope.kind === 'group') return false;
-    if (header.paths.length === 0 ? scope.kind !== 'root' : !header.paths.every((p) => scopeCovers(scope, p))) return false;
+    if (scope.kind === 'group') {
+      // A group's key (groups.ts): its current epoch, from a current member (or the root's device).
+      const writer = from === baseKey ? null : ([...state.writers].find(([, keys]) => keys.some((w) => w.key === from))?.[0] ?? '');
+      if (!groupBlockAllowed(state, header.key as KeyRef, writer as Did | null)) return false;
+    } else if (header.paths.length === 0 ? scope.kind !== 'root' : !header.paths.every((p) => scopeCovers(scope, p))) return false;
   }
   if (from === baseKey) return true;
   const did = [...state.writers].find(([, keys]) => keys.some((w) => w.key === from))?.[0];
@@ -1273,13 +1311,13 @@ export async function nameDevice(base: MultiLog, name: string): Promise<void> {
  * optimistically from a managing device that isn't a writer yet, which
  * `apply` takes when its invocation holds.
  */
-async function appendManaging(base: MultiLog, record: { t: string } & Record<string, unknown>): Promise<void> {
+export async function appendManaging(base: MultiLog, record: { t: string } & Record<string, unknown>): Promise<void> {
   await base.append(tagged(SYSTEM, enc(record)), base.writable ? {} : { optimistic: true });
 }
 
 /** Admit `did`: the record that it is a member, and what it may write. An editor when no role is given. */
 export async function admitMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did, role?: Role, invite?: string, opts: { scoped?: boolean } = {}): Promise<void> {
-  const ucan = await signed(signer, rootDid, MEMBERS_ADD, { did, ...(role && role !== 'editor' ? { role } : {}), ...(invite ? { invite } : {}), ...(opts.scoped ? { scoped: true } : {}) });
+  const ucan = await signed(signer, rootDid, MEMBERS_ADD, { did, ...(role && role !== 'editor' ? { role } : {}), ...(invite ? { invite } : {}), ...(opts.scoped ? { scoped: true } : {}), at: Math.floor(Date.now() / 1000) });
   await appendManaging(base, { t: 'member', ucan } satisfies Authorised & { t: string });
 }
 

@@ -38,6 +38,7 @@ import { appendKey, asFolder, keyRecords } from './base.ts';
 export type { PathHolder } from './access.ts';
 import { holdersOf as holdersOfIn, keyForWrite, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
 import { scopeName } from './keys.ts';
+import { changeGroup, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, GROUPS, type GroupInfo } from './groups.ts';
 import { boxTo, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, sealBlockTo, type Keyring } from './keys.ts';
 import { admitMember, answeringDevices, askToWrite, isRole, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
@@ -361,6 +362,11 @@ export interface Member {
   readonly role: Role;
   /** The member that vouched for this device, when the admin did not admit it itself. */
   readonly via?: Did;
+  /** The ids of the groups they're in (a linked device: its member's). */
+  readonly groups: string[];
+  /** When they joined, and when they left or were removed, epoch ms (§ Members: for Managers and above, as this list is). */
+  readonly joined?: number;
+  readonly left?: number;
 }
 
 /** Whose device each writer is, and what each person goes by. */
@@ -376,6 +382,7 @@ export interface People {
 }
 
 export type { Admission } from './members.ts';
+export type { GroupInfo } from './groups.ts';
 export type { LinkShare } from './types.ts';
 import type { LinkShare } from './types.ts';
 export type { Authorship } from './base.ts';
@@ -2422,6 +2429,104 @@ export class Workspace {
     await appendKey(this.base, signer, this.rootDid, current.ref, [boxTo(current.key, to)], false);
   }
 
+  // -------------------------------------------------------------------------
+  // Groups (groups.ts; roles-and-sharing.md § Groups)
+  // -------------------------------------------------------------------------
+
+  /** Make a group, from the Owner's device or an Admin's or Manager's. Returns its id. */
+  async createGroup(name: string): Promise<string> {
+    const id = b4a.toString(randomBytesOf(12), 'base64').replace(/\+/g, '-').replace(/\//g, '_');
+    await this.changeGroup({ op: 'create', id, name });
+    return id;
+  }
+
+  async renameGroup(id: string, name: string): Promise<void> {
+    await this.changeGroup({ op: 'rename', id, name });
+  }
+
+  /** Put a member in a group: it has what the group is given, and the group's key reaches its devices. */
+  async addToGroup(id: string, did: Did): Promise<void> {
+    await this.changeGroup({ op: 'add', id, did });
+  }
+
+  /** Take a member out of a group: what the group gave it stops, and the next member to write for the group makes it a new key. */
+  async removeFromGroup(id: string, did: Did): Promise<void> {
+    await this.changeGroup({ op: 'remove', id, did });
+  }
+
+  async deleteGroup(id: string): Promise<void> {
+    await this.changeGroup({ op: 'delete', id });
+  }
+
+  /** Give a group a role on the workspace, or none (null): its members have the highest of their own role and their groups'. */
+  async setGroupRole(id: string, role: Role | null): Promise<void> {
+    await this.changeGroup({ op: 'role', id, role });
+  }
+
+  /** The workspace's groups, from the log. */
+  async listGroups(): Promise<GroupInfo[]> {
+    await this.base.update();
+    return listGroups(membership(await systemRecords(this.base)));
+  }
+
+  /** Check a group change as `apply` will (groups.ts), then record it. */
+  private async changeGroup(args: Parameters<typeof changeGroup>[3]): Promise<void> {
+    const signer = await this.asManager();
+    await this.base.update();
+    const state = membership(await systemRecords(this.base));
+    const issuer = this.root ? this.rootDid : this.did;
+    const held = this.root ? null : (chainFor(await readChains(this.membership()), GROUPS)?.at(-1)?.cmd ?? null);
+    if (groupRecord({ issuer, args: { ...args }, cid: '', held }, this.rootDid, state) === null) {
+      throw new Error('that change to the group isn’t one this device may make: changing who is in a group, or what it is given, needs reach over every role it holds');
+    }
+    await changeGroup(this.base, signer, this.rootDid, args);
+    await this.base.update();
+  }
+
+  /**
+   * The key new writes for group `id` use: its current one, or, when this
+   * device holds none at the group's current epoch or someone has left since
+   * it was minted, a new one at the next epoch, boxed to the devices of its
+   * members now and to the root.
+   */
+  private async groupKey(id: string): Promise<{ ref: import('./keys.ts').KeyRef; key: Uint8Array }> {
+    await this.base.update();
+    const records = await systemRecords(this.base);
+    const state = membership(records);
+    const g = state.groups.get(id);
+    if (g === undefined || g.deleted) throw new Error('there is no such group in this workspace');
+    if (this.root === null && !groupsOf(state, this.did).includes(g)) throw new Error('only a member of a group writes for it');
+    const held = (await this.keyring()).current(groupScope(id));
+    if (held !== null && held.ref.epoch === g.epoch && !g.needsEpoch) return held;
+    const key = randomBytes32();
+    const ref = { scope: groupScope(id), epoch: g.epoch + 1, id: keyId(key) };
+    const to = lackingGroupKey(state, this.rootDid, g, ref.id, records);
+    const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
+    await appendKey(this.base, signer, this.rootDid, ref, to.map((d) => boxTo(key, d)), true);
+    await this.base.update();
+    this.ring = null;
+    const now = (await this.keyring()).current(groupScope(id));
+    if (now === null) throw new Error('the group’s new key wasn’t taken');
+    return now;
+  }
+
+  /** Give each group key this device holds at its group's current epoch to the group's devices that have no box for it yet. */
+  private async giveGroupKeys(state: Membership): Promise<void> {
+    if (state.groups.size === 0) return;
+    const records = await systemRecords(this.base);
+    const ring = await this.keyring();
+    for (const g of state.groups.values()) {
+      if (g.deleted || g.needsEpoch) continue;
+      const held = ring.current(groupScope(g.id));
+      if (held === null || held.ref.epoch !== g.epoch) continue;
+      if (this.root === null && !groupsOf(state, this.did).includes(g)) continue;
+      const to = lackingGroupKey(state, this.rootDid, g, held.ref.id, records);
+      if (to.length === 0 || this.closed) continue;
+      const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
+      await appendKey(this.base, signer, this.rootDid, held.ref, to.map((d) => boxTo(held.key, d)), false);
+    }
+  }
+
   /** The log's membership as last read for invites and the answering devices: what `listInvites` reads. */
   private logState: Membership | null = null;
   private logReadAt = -1;
@@ -2482,6 +2587,8 @@ export class Workspace {
     if (this.publishesGrants() && answeringDevices(state, this.rootDid, this.did, MAX_ANSWERING).join(' ') !== this.answeringPublished) {
       this.publishGrantsInBackground();
     }
+    // A group's key reaches members added since it was minted.
+    if (!this.closed) await this.giveGroupKeys(state);
   }
 
   /** Members a grant is being made for here right now: the on-sight check leaves them to it. */
@@ -3100,6 +3207,9 @@ export class Workspace {
     for (const device of via.keys()) dids.add(device);
     dids.delete(this.did);
     dids.delete(this.rootDid);
+    // When each joined: its first admission the log dates (whole seconds).
+    const joined = new Map<Did, number>();
+    for (const r of await systemRecords(this.base)) if (r.t === 'member' && r.at !== undefined && !joined.has(r.did)) joined.set(r.did, r.at * 1000);
     const members: Member[] = [...dids].map((did) => {
       const record = this.members.of(did);
       const removedAt = this.revoked.removal(did) === undefined ? undefined : this.revoked.removedAt(did);
@@ -3108,9 +3218,11 @@ export class Workspace {
         did,
         writes: (writers.get(did)?.length ?? 0) > 0,
         role: roleOf(state, did),
+        groups: groupsOf(state, did).map((g) => g.id),
         ...(via.has(did) ? { via: via.get(did)! } : {}),
         ...(record === undefined ? {} : { admission: record.admission, at: record.at }),
-        ...(revoked === undefined ? {} : { revokedAt: revoked }),
+        ...(revoked === undefined ? {} : { revokedAt: revoked, left: revoked }),
+        ...(joined.has(did) ? { joined: joined.get(did)! } : {}),
       };
     });
     return members.sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity));
@@ -3304,10 +3416,14 @@ export class Workspace {
    * its writer: it is sealed under a key made for it and boxed to each reader
    * (a form's answer), and its writer needs only to add on its paths.
    */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[] } = {}): Promise<void> {
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string } = {}): Promise<void> {
     const paths = opts.paths ?? [];
     if (!paths.every(isWorkspacePath)) throw new Error('a document entry names a path that isn’t one in a workspace');
-    if (opts.readers) {
+    if (opts.group !== undefined) {
+      // Sealed under the group's key (groups.ts): only its members read it.
+      const { ref, key } = await this.groupKey(opts.group);
+      await this.dataLog.append(sealBlock(entry, ref, key, paths));
+    } else if (opts.readers) {
       await this.dataLog.append(sealBlockTo(entry, opts.readers, paths, randomBytesOf));
     } else {
       // The narrowest key this device holds that covers every path (a file's, a folder's, else the root's),

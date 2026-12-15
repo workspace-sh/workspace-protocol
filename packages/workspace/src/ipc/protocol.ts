@@ -217,6 +217,8 @@ export type Method =
   | 'wsSetRelaysAllowed'
   | 'wsRevokedMembers'
   | 'wsListMembers'
+  | 'wsGroup'
+  | 'wsListGroups'
   | 'wsWrite'
   | 'wsEntries'
   | 'wsAuthoredEntries'
@@ -390,7 +392,16 @@ export type Params =
   | { method: 'wsRevokedMembers'; handle: string }
   /** Everyone in the workspace and how each got in, newest first. The Owner's, an Admin's or a Manager's device. */
   | { method: 'wsListMembers'; handle: string }
-  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[] }
+  /**
+   * Change a group (see `Workspace.createGroup` and the rest): make one (`create`, with `name`), rename it, add or
+   * take out a member (`did`), give it a role on the workspace or none (`role`, null for none), or delete it. The
+   * Owner's, an Admin's or a Manager's device; changing who is in it or what it gives needs reach over its role.
+   */
+  | { method: 'wsGroup'; handle: string; op: 'create' | 'rename' | 'add' | 'remove' | 'delete' | 'role'; id?: string; name?: string; did?: string; role?: Role | null }
+  /** The workspace's groups, from its log. */
+  | { method: 'wsListGroups'; handle: string }
+  /** `group`: sealed under that group's key, which only its members hold; the writer must be one. */
+  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string }
   | { method: 'wsEntries'; handle: string }
   /** Every entry with the writer key it came from, and this device's own writer key. */
   | { method: 'wsAuthoredEntries'; handle: string }
@@ -599,9 +610,33 @@ export interface WireMember {
   writes?: boolean;
   /** What it may do. Additive: absent from an older child, which had only editors. */
   role?: Role;
+  /** The ids of the groups it's in. */
+  groups?: string[];
+  /** When it joined, and when it left or was removed, epoch ms. */
+  joined?: number;
+  left?: number;
 }
 export interface WsListMembersResult {
   members: WireMember[];
+}
+export interface WsGroupResult {
+  ok: true;
+  /** The new group's id, for `create`. */
+  id?: string;
+}
+/** One group over the wire. */
+export interface WireGroup {
+  id: string;
+  name: string;
+  /** What it is given on the workspace, or null. */
+  role: Role | null;
+  members: string[];
+  /** The epoch of its key new writes use (-1 before one is minted), and whether someone left since. */
+  epoch: number;
+  needsEpoch: boolean;
+}
+export interface WsListGroupsResult {
+  groups: WireGroup[];
 }
 export interface WsWriteResult {
   ok: true;
