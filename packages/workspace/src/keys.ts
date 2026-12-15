@@ -84,6 +84,19 @@ export function scopeCovers(scope: KeyScope, path: string): boolean {
 
 const isSealedTo = (k: BlockHeader['key']): k is SealedTo => 'sealedTo' in k;
 
+/** Whether a grant or scope on `on` (a folder ends `/`) covers `path`. */
+export function pathUnder(path: string, on: string): boolean {
+  return on.endsWith('/') ? path.startsWith(on) : path === on;
+}
+
+/** The UCAN policy limiting a grant to `path`: under a folder (`like`, with `*` and `\\` escaped), or one file (`==`). */
+export function pathPolicy(path: string): unknown[][] {
+  return path.endsWith('/') ? [['like', '.path', `${path.replace(/[\\*]/g, (c) => `\\${c}`)}*`]] : [['==', '.path', path]];
+}
+
+/** The scope a path's key has: a folder's or a file's own. */
+export const pathScope = (path: string): KeyScope => ({ kind: 'path', path });
+
 const KEY_BYTES = 32;
 const ID_CONTEXT = b4a.from('workspace.sh content key id v1\0');
 /** The most boxes one record may carry, and the longest box, in base64 characters. */
@@ -163,6 +176,12 @@ export function boxUnder(key: Uint8Array, under: KeyRef, parent: Uint8Array): Ke
 /** The keys one device holds: scope → epoch → id → key. */
 export class Keyring {
   private readonly keys = new Map<string, Map<number, Map<string, Uint8Array>>>();
+  private readonly named = new Map<string, KeyScope>();
+
+  /** Every scope this device holds a key for. */
+  scopes(): KeyScope[] {
+    return [...this.named.values()];
+  }
 
   get size(): number {
     let n = 0;
@@ -180,6 +199,7 @@ export class Keyring {
 
   add(ref: KeyRef, key: Uint8Array): void {
     const name = scopeName(ref.scope);
+    this.named.set(name, ref.scope);
     const epochs = this.keys.get(name) ?? new Map<number, Map<string, Uint8Array>>();
     this.keys.set(name, epochs);
     const ids = epochs.get(ref.epoch) ?? new Map<string, Uint8Array>();

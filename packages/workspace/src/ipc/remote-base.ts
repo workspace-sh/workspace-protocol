@@ -444,6 +444,16 @@ export class RemoteWorkspace {
     await this.rpc({ method: 'wsSetMemberRole', handle: this.handle, memberDid, role });
   }
 
+  /** Share a folder (ending `/`) or a file with a member, at a role (#186 step 3). */
+  async shareWithMember(path: string, memberDid: string, role: 'manager' | 'editor' | 'viewer'): Promise<void> {
+    await this.rpc({ method: 'wsShareWithMember', handle: this.handle, path, memberDid, role });
+  }
+
+  /** Who holds a path, at what role, and through what: `workspace`, or the path of the grant that gives it. */
+  async holdersOf(path: string): Promise<Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string }>> {
+    return ((await this.rpc({ method: 'wsHoldersOf', handle: this.handle, path })) as { holders: Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string }> }).holders;
+  }
+
   /** Allow or refuse relays for this workspace. Admin-only. Every member's device follows it once it has synced. */
   async setRelaysAllowed(
     allow: boolean,
