@@ -1,7 +1,7 @@
-# Spike test image — Node 20 with all native modules pre-built.
+# Spike test image — Node 22 with all native modules pre-built.
 #
-# Used by docker-compose.yml to run the bootstrap node and the live Acme
-# demo in isolation from the host. Native modules (sodium-universal,
+# Used by docker-compose.yml to run the live Acme demo, with its own
+# bootstrap node in the same process, in isolation from the host. Native modules (sodium-universal,
 # hypercore-crypto, corestore) compile during `npm ci` using the build
 # toolchain that the slim image already includes via `python3` + `make` +
 # `g++`.
