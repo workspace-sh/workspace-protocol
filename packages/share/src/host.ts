@@ -341,6 +341,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       while (answered()) {
         // A device that can't prove it may give what the link gives doesn't wait for its guest.
         const proof = await proofFor(spec.access);
+        // Stopped while the proof was found: don't start a wait nobody will close.
+        if (!answered()) break;
         if (proof === null) {
           await rest(UNPROVEN_WAIT_MS, answered);
           continue;
@@ -446,6 +448,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       while (answered()) {
         // A device that can't prove it may give what the link gives doesn't wait for its guest.
         const proof = await proofFor(recorded.access);
+        // Stopped while the proof was found: don't start a wait nobody will close.
+        if (!answered()) break;
         if (proof === null) {
           await rest(UNPROVEN_WAIT_MS, answered);
           continue;
