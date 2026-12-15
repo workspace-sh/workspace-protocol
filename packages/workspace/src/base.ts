@@ -32,6 +32,7 @@
 import { cleanPath } from './share/paths.ts';
 import b4a from 'b4a';
 import type { RelayDescription } from './relays.ts';
+import { MAX_BOXES, readBoxes, readKeyRef, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
 
 import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
 import { decodeDelivery, encodeDelivery, type Envelope } from '@workspace.sh/portable-bootstrap';
@@ -135,6 +136,12 @@ export type SystemRecord =
    * admin's, the latest one counts. Absent, they may.
    */
   | { t: 'relays'; allow: boolean; only?: RelayDescription[]; cid?: string }
+  /**
+   * A content key (keys.ts): minted by the first record naming its id, and
+   * given to more holders by later ones naming the same id, each adding boxes.
+   * `by` is the invocation's issuer.
+   */
+  | ({ t: 'key' } & KeyRecord)
   /**
    * A live share (workspace#1088): what a member shared, with whom, and how,
    * the latest one for an `id` counts. `madeBy` is the invocation's issuer.
@@ -441,6 +448,31 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (role) state.roles.set(did, role);
         else state.roles.delete(did);
         await record({ t: 'member', did, ...(role ? { role } : {}), cid: a.cid });
+      } else if (v.t === 'key') {
+        // A content key (workspace-protocol#186). Minting one is sharing
+        // (`/workspace/files/share/key`): a Viewer never mints. Adding boxes to
+        // a key already in the log gives it only to members the log already
+        // admits to its scope, so any member may (`/workspace/files/read/key`),
+        // as a Viewer's device does for the devices it links.
+        const minted = await authorisedOnce(v, KEY_MINT);
+        const a = minted ?? (await authorisedOnce(v, KEY_GIVE));
+        if (a === null) continue;
+        const ref = readKeyRef(a.args);
+        const boxes = readBoxes(a.args.sealedBy);
+        if (ref === null || boxes === null) continue;
+        // Step 1 of #186 keys the workspace root alone; paths and groups come with their own rules.
+        if (ref.scope.kind !== 'root') continue;
+        const issuer = a.issuer === rootDid ? rootDid : (state.via.get(a.issuer) ?? a.issuer);
+        if (issuer !== rootDid && (!state.members.has(issuer) || state.removed.has(issuer))) continue;
+        if (minted !== null && issuer !== rootDid && !writesFiles(roleOf(state, issuer))) continue;
+        const known = records.some((r) => r.t === 'key' && sameKey(r, ref));
+        if (minted === null && !known) continue;
+        // The root has no key above it. Each box goes to the root or a member the log admits now; the root
+        // itself may give one to any device, as it may admit anyone (its own devices aren't recorded members).
+        if (boxes.some((b) => !('to' in b))) continue;
+        if (issuer !== rootDid && boxes.some((b) => 'to' in b && b.to !== rootDid && (!state.members.has(b.to) || state.removed.has(b.to)))) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
+        await record({ t: 'key', ...ref, by: a.issuer, sealedBy: boxes, cid: a.cid });
       } else if (v.t === 'relays') {
         const a = await authorisedOnce(v, SETTINGS_RELAYS);
         if (a === null || typeof a.args.allow !== 'boolean' || reachOf(a, rootDid, state) < RANK.manager) continue;
@@ -594,6 +626,30 @@ export const SETTINGS_RELAYS = '/workspace/manage/settings/relays';
 export const JOIN = '/workspace/files/edit/join';
 export const ATTRIBUTE = '/workspace/files/edit/attribute';
 export const SHARE = '/workspace/files/share';
+/** Minting a content key: a sharer's (#186). */
+export const KEY_MINT = '/workspace/files/share/key';
+/** Giving a content key already minted to another holder the log admits: any member's. */
+export const KEY_GIVE = '/workspace/files/read/key';
+
+const sameKey = (a: KeyRef, b: KeyRef): boolean =>
+  a.id === b.id && a.epoch === b.epoch && JSON.stringify(a.scope) === JSON.stringify(b.scope);
+
+/** The content key records in the system view, in order. */
+export function keyRecords(records: readonly SystemRecord[]): KeyRecord[] {
+  return records.filter((r): r is Extract<SystemRecord, { t: 'key' }> => r.t === 'key');
+}
+
+/**
+ * Mint a content key (`mint`), or give one already minted to more holders:
+ * a record naming it, with boxes. Boxes go in records of at most MAX_BOXES.
+ */
+export async function appendKey(base: MultiLog, signer: Signer, rootDid: Did, ref: KeyRef, boxes: readonly KeyBox[], mint: boolean): Promise<void> {
+  for (let at = 0; at < boxes.length || at === 0; at += MAX_BOXES) {
+    const sealedBy = boxes.slice(at, at + MAX_BOXES);
+    const ucan = await signed(signer, rootDid, mint && at === 0 ? KEY_MINT : KEY_GIVE, { ...ref, sealedBy });
+    await appendManaging(base, { t: 'key', ucan });
+  }
+}
 
 /** The longest delivery a `deliver` record may carry, in base64 characters. */
 const MAX_DELIVERY_CHARS = 32_768;

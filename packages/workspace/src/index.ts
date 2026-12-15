@@ -34,6 +34,8 @@ const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
+import { appendKey, keyRecords } from './base.ts';
+import { boxTo, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, type Keyring } from './keys.ts';
 import { admitMember, askToWrite, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
@@ -86,7 +88,6 @@ import {
   writeBundleFolder,
   readBundleFolder,
   decodeDelivery,
-  publishDelivery,
   scanDeliveries,
   ROLE_COMMANDS,
   type MemberRole,
@@ -393,6 +394,8 @@ export {
 
 /** `grantDevice` from a member that cannot write yet: try again once it can. */
 export const NOT_YET_A_WRITER = 'this device cannot write to the workspace yet';
+/** Said when this device writes before the workspace's content key has reached it (#186). */
+export const NO_CONTENT_KEY_YET = 'this device has no key for this workspace’s documents yet';
 /** Why a device that came in on another device's grant makes none: only a member the admin let in vouches. */
 export const LINKED_DEVICE_CANNOT_GRANT = 'a device that joined on another device’s grant cannot pass it on';
 
@@ -1517,6 +1520,7 @@ export class Workspace {
     });
     // Materialise the (empty) transport dirs now: a created folder has the
     // full on-disk shape from its first second, not only after a first flush.
+    await ws.ensureRootKey();
     await ws.flushStore();
     await ws.resumeAnsweringInvites();
     return ws;
@@ -1666,6 +1670,7 @@ export class Workspace {
     // Not awaited: joining the request topic waits for the DHT announce
     // (40 s on cellular, as above), and opening a workspace is local.
     ws.resumeAnsweringInvitesInBackground();
+    await ws.ensureRootKey();
     // Revoked and since let back in: the fresh grant is where join-by-link finds
     // one, on the DHT, since a connection is what the old one can no longer make.
     // Looked for when this device knows its grant is revoked: on opening, from
@@ -2302,7 +2307,58 @@ export class Workspace {
    */
   private async deliver(envelope: Envelope): Promise<void> {
     await deliverGrant(this.base, envelope);
-    if (this.keyDeliveryLog.writable) await publishDelivery(this.keyDeliveryLog, envelope);
+    // With the grant, the content key its role opens (#186): the workspace root's, for now every role.
+    await this.giveRootKey(envelope.recipient as Did);
+  }
+
+  // -------------------------------------------------------------------------
+  // Content keys (keys.ts; workspace-protocol#186)
+  // -------------------------------------------------------------------------
+
+  /** This device's keyring, and the system view's length it was opened at. */
+  private ring: { at: number; ring: Keyring } | null = null;
+
+  /** The content keys this device holds, opened from the system view's key records (cached until the view grows). */
+  private async keyring(): Promise<Keyring> {
+    const at = this.base.systemLength;
+    if (this.ring !== null && this.ring.at === at) return this.ring.ring;
+    const selves = [{ did: this.did, secretKey: this.identitySecretKey }];
+    if (this.rootKeyPair !== null && this.rootDid !== this.did) selves.push({ did: this.rootDid, secretKey: this.rootKeyPair.secretKey });
+    const ring = openKeyring(keyRecords(await systemRecords(this.base)), selves);
+    this.ring = { at, ring };
+    return ring;
+  }
+
+  /**
+   * On the Owner's device: mint the workspace root's content key if the log
+   * has none, sealed to this device and to the root. A workspace's first
+   * key is minted when it is created; this also covers a root device that
+   * opens one whose minting it never finished.
+   */
+  private async ensureRootKey(): Promise<void> {
+    if (this.root === null) return;
+    await this.base.update();
+    if (keyRecords(await systemRecords(this.base)).some((r) => r.scope.kind === 'root')) return;
+    const key = randomBytes32();
+    const to = this.rootDid === this.did ? [this.did] : [this.did, this.rootDid];
+    await appendKey(this.base, { principal: this.root, membership: null }, this.rootDid, { scope: ROOT_SCOPE, epoch: 0, id: keyId(key) }, to.map((d) => boxTo(key, d)), true);
+    // Applied now, so its update is over before anyone listens for changes.
+    await this.base.update();
+    this.ring = null;
+  }
+
+  /** Give `to` the workspace root's current content key, when this device holds it and `to` has no box for it yet. */
+  private async giveRootKey(to: Did): Promise<void> {
+    if (to === this.did) return;
+    await this.base.update();
+    const current = (await this.keyring()).current(ROOT_SCOPE);
+    if (current === null) return;
+    const has = keyRecords(await systemRecords(this.base)).some(
+      (r) => r.id === current.ref.id && r.sealedBy.some((b) => 'to' in b && b.to === to),
+    );
+    if (has) return;
+    const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
+    await appendKey(this.base, signer, this.rootDid, current.ref, [boxTo(current.key, to)], false);
   }
 
   /** Members a grant is being made for here right now: the on-sight check leaves them to it. */
@@ -3008,7 +3064,10 @@ export class Workspace {
 
   /** Append an entry to the workspace's data log (sealed under K0_org). */
   async write(entry: Uint8Array): Promise<void> {
-    await this.dataLog.append(entry);
+    // Sealed under the workspace root's content key: K0 alone opens no document (#186).
+    const current = (await this.keyring()).current(ROOT_SCOPE);
+    if (current === null) throw new Error(NO_CONTENT_KEY_YET);
+    await this.dataLog.append(sealBlock(entry, current.ref, current.key));
     this.scheduleFlush();
   }
 
@@ -3058,7 +3117,7 @@ export class Workspace {
    * Every entry, decrypted, with the writer key whose log it came from (absent
    * where the view didn't record one), and this device's own writer key.
    */
-  async authoredEntries(): Promise<{ entries: Array<{ bytes: Uint8Array; by?: LogKey }>; writerKey: LogKey }> {
+  async authoredEntries(): Promise<{ entries: Array<{ bytes: Uint8Array; by?: LogKey }>; writerKey: LogKey; unreadable?: number }> {
     // How far to read depends on whether a block could still arrive.
     //
     // A replicating peer MUST wait: hypercore cores are sparse, so a freshly
@@ -3079,10 +3138,16 @@ export class Workspace {
       ? this.dataLog.length
       : (this.dataLog.contiguousLength ?? this.dataLog.length);
     const out: Array<{ bytes: Uint8Array; by?: LogKey }> = [];
+    const ring = await this.keyring();
+    // An entry sealed under a key this device doesn't hold is left out and counted, never handed on as bytes.
+    let unreadable = 0;
     for (let i = 0; i < readable; i++) {
-      out.push(unwrapData(await this.base.get(i)));
+      const { bytes, by } = unwrapData(await this.base.get(i));
+      const entry = openBlock(bytes, ring);
+      if (entry === null) unreadable++;
+      else out.push({ bytes: entry, ...(by === undefined ? {} : { by }) });
     }
-    return { entries: out, writerKey: this.base.localWriterKey };
+    return { entries: out, writerKey: this.base.localWriterKey, ...(unreadable > 0 ? { unreadable } : {}) };
   }
 
   /** This device's writer key: what its changes are attributed to. */
@@ -3197,6 +3262,7 @@ export class Workspace {
     );
     if (removed.has(did)) throw new Error('that device was removed from this workspace');
     if (!members.has(did)) await vouchForDevice(this.base, did, envelope.ucan);
+    await this.giveRootKey(did);
     return serialiseEnvelope(envelope);
   }
 
