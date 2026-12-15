@@ -196,6 +196,29 @@ Used when:
 - Existing members need new envelopes (a new tier is created, an
   existing tier's key is rotated)
 
+**Where deliveries live now.** The key delivery log has one writer: the
+device that created the workspace, which holds the root key. An Admin or
+Manager can admit people and change roles from its own device, so its
+deliveries can't go there. They go in the workspace's base instead, the
+multi-writer log every member already replicates, as a system record:
+
+```
+{ t: "deliver", envelope: "<base64 of the key-delivery block above>" }
+```
+
+A writer's device appends it as any record; an Admin's or Manager's device
+that isn't a writer yet appends it optimistically, as it does its other
+managing records. Every
+device's `apply` keeps one only when the envelope's chain verifies to the
+workspace's root, its recipient is a current member that was not removed, it
+gives exactly the role the log gives that member at that point, and its issuer
+manages and reaches that role. A member's device takes up the newest grant
+addressed to it, from the base or, for a workspace made before deliveries
+moved, from the key delivery log, and only one sealed with the workspace's
+key and whose chains still hold. The root's device publishes each delivery
+on the key delivery log as well, for members on builds that read only that
+log, and the log still carries revocation blocks (below).
+
 #### Properties shared by both carriers
 
 - Sender and recipient never need to be online simultaneously
@@ -427,6 +450,43 @@ above is true is claiming more than happened.
 The revocation block being part of the replicated log means a
 revoked peer cannot escape it by deleting their local copy — next
 sync restores the canonical state.
+
+### Removal in the log, at the gate
+
+Only the Owner's device can revoke a membership the root gave: UCAN
+Revocation 1.0.0-rc.1 lets only an issuer in a delegation's chain revoke it.
+An Admin or Manager removes someone with a `remove` record in the workspace's
+base instead, an invocation of `/workspace/manage/members/remove` chained to
+the root, which `apply` keeps only when its issuer reaches the member's role
+(an Admin anyone but the Owner, a Manager up to Managers). The record is the
+authority, and every member holds it:
+
+- **The gate refuses on it.** Each device reads from its copy of the log who is
+  removed: the member, and every device that member had vouched for. Its
+  connection gate refuses those devices whatever their delegations say, and
+  any device whose chain passes through one of them (a grant a removed
+  Manager made, before or after its removal), and ends their open connections
+  as the record arrives, as it does for a revocation. Removing is also what
+  the Owner's device does, alongside its `/ucan/revoke`.
+- **Members downstream are regranted.** A member whose grant was made by
+  the removed or revoked member is cut off with it. The Owner's device, or
+  another Admin's, sees that member's newest grant no longer holds and
+  delivers a fresh one in the log; a gate refusing the member sends it that
+  grant with the refusal, and the member checks it (addressed to it, chained
+  to the root, sealed with the workspace's key, every link still holding)
+  before presenting it.
+- **The removed device is told why.** The refusing side sends the signed
+  invocation the record carries. The device believes it only if it is a valid
+  removal, chained to this workspace's root, of itself or of the member that
+  vouched for it, by someone its own copy of the log says reaches that far;
+  then it says its access was taken back, until its log says otherwise.
+- **Letting someone back is a record too.** A `member` record after the
+  removal takes them off every gate's list, and the same devices connect again
+  on the grants they hold. A UCAN revocation, by contrast, is never withdrawn:
+  someone the Owner's device revoked comes back with a new grant.
+
+The limits are those of a revocation: it propagates as the log does, it
+recalls nothing that already replicated, and it re-keys nothing.
 
 ---
 

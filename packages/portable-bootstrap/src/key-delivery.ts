@@ -55,11 +55,33 @@ export async function publishDelivery(log: Log, envelope: Envelope): Promise<num
   if (!log.writable) {
     throw new Error('key delivery log is not writable by this peer');
   }
+  return log.append(encodeDelivery(envelope));
+}
+
+/**
+ * A delivery as it is carried: the bytes `publishDelivery` appends, which
+ * another carrier (a record in the workspace's base) may hold as they are.
+ */
+export function encodeDelivery(envelope: Envelope): Uint8Array {
   const record: DeliveryRecord = {
     kind: DELIVERY_KIND,
     envelope: serialiseEnvelope(envelope),
   };
-  return log.append(b4a.from(JSON.stringify(record)));
+  return b4a.from(JSON.stringify(record));
+}
+
+/**
+ * The envelope a delivery carries, or null if the bytes are not a delivery.
+ * Nothing is checked: `consumeEnvelope` does that for its recipient.
+ */
+export function decodeDelivery(bytes: Uint8Array): Envelope | null {
+  try {
+    const parsed = JSON.parse(b4a.toString(bytes, 'utf8')) as Partial<DeliveryRecord>;
+    if (parsed.kind !== DELIVERY_KIND || !parsed.envelope) return null;
+    return deserialiseEnvelope(parsed.envelope);
+  } catch {
+    return null;
+  }
 }
 
 /** A delivery that was addressed to the scanning peer and validated. */

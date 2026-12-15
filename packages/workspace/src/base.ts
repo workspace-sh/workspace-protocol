@@ -34,6 +34,7 @@ import b4a from 'b4a';
 import type { RelayDescription } from './relays.ts';
 
 import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
+import { decodeDelivery, encodeDelivery, type Envelope } from '@workspace.sh/portable-bootstrap';
 import {
   chainFor,
   checkChain,
@@ -59,9 +60,9 @@ export const DEVICE_NAME_MAX = 64;
 
 /**
  * What a member may do (docs/permissions/roles-and-sharing.md § Roles): an
- * Admin does everything but what is the Owner's; a Manager manages members
- * and settings and reads; an editor (Collaborator) reads and writes; a viewer
- * only reads. A member admitted with no role is an editor, as every member
+ * Admin does everything but what is the Owner's; a Manager is a Collaborator
+ * that also manages members and settings; an editor (Collaborator) reads and
+ * writes; a viewer only reads. A member admitted with no role is an editor, as every member
  * was before roles. A device a member vouched for has that member's role. The
  * Owner is the workspace's root, never a role a record gives.
  */
@@ -72,18 +73,46 @@ const ROLES: readonly Role[] = ['viewer', 'editor', 'manager', 'admin'];
 const isRole = (v: unknown): v is Role => ROLES.includes(v as Role);
 
 /** How far a role reaches, lowest first; the root (Owner) is above them all. */
-const RANK: Record<Role, number> = { viewer: 0, editor: 1, manager: 2, admin: 3 };
-const OWNER_RANK = 4;
+export const RANK: Record<Role, number> = { viewer: 0, editor: 1, manager: 2, admin: 3 };
+export const OWNER_RANK = 4;
 
-/** Whether a role writes to the workspace's files: a Collaborator's or an Admin's. */
-export const writesFiles = (role: Role): boolean => role === 'editor' || role === 'admin';
+/**
+ * The role a grant gives, from the commands its delegations carry (the
+ * portable-bootstrap's ROLE_COMMANDS, read back): null for a set no role has.
+ */
+export function grantRole(commands: readonly string[]): Role | null {
+  const has = (cmd: string) => commands.includes(cmd);
+  if (has('/workspace')) return 'admin';
+  // Before '/workspace/files', which a Manager's grant holds too. A grant
+  // that manages but doesn't write (a Manager's from before Managers wrote)
+  // gives no role there is now: it is regranted.
+  if (has('/workspace/manage')) return has('/workspace/files') ? 'manager' : null;
+  if (has('/workspace/files')) return 'editor';
+  if (has('/workspace/files/read')) return 'viewer';
+  return null;
+}
+
+/** Whether a role writes to the workspace's files: every role but a Viewer's. */
+export const writesFiles = (role: Role): boolean => role !== 'viewer';
 
 /** A record in the system view, and the system blocks that make them. */
 export type SystemRecord =
   /** `via` is the member that vouched for this device; absent when the admin admitted it. */
   /** `membership`: for a vouched device, the delegations its member gave it (a container, base64), so they can be revoked. */
   | { t: 'member'; did: Did; via?: Did; role?: Role; cid?: string; membership?: string }
-  | { t: 'remove'; did: Did; cid?: string }
+  /**
+   * `ucan` is the invocation that removed it (a container, base64): what a
+   * refusing gate sends the removed device as its reason. `at` is when, whole
+   * seconds, as the invocation says.
+   */
+  | { t: 'remove'; did: Did; cid?: string; ucan?: string; at?: number }
+  /**
+   * A grant delivered to a member: `envelope` is the delivery as the key
+   * delivery log carries one (base64), sealed to `to`, made by `by` for `role`,
+   * the role the log gave `to` when it was applied. The member's device takes
+   * up the newest one addressed to it.
+   */
+  | { t: 'deliver'; to: Did; role: Role; by: Did; envelope: string; cid: string }
   /** The admin sets what a member it admitted may do; the latest one counts. */
   | { t: 'role'; did: Did; role: Role; cid?: string }
   | { t: 'writer'; did: Did; key: LogKey; blobs?: LogKey }
@@ -211,7 +240,7 @@ async function authorised(
  * Manager's), never above the role the log last gave it. A removed member
  * reaches nothing.
  */
-function reachOf(a: { issuer: Did; held: string | null }, rootDid: Did, state: Membership): number {
+export function reachOf(a: { issuer: Did; held: string | null }, rootDid: Did, state: Membership): number {
   if (a.issuer === rootDid) return OWNER_RANK;
   const member = state.via.get(a.issuer) ?? a.issuer;
   if (state.removed.has(member)) return -1;
@@ -221,7 +250,7 @@ function reachOf(a: { issuer: Did; held: string | null }, rootDid: Did, state: M
 }
 
 /** The rank `did` has now, for a record that would change it: the root's, its role's, or none for someone not a member. */
-function rankNow(state: Membership, rootDid: Did, did: Did): number {
+export function rankNow(state: Membership, rootDid: Did, did: Did): number {
   if (did === rootDid) return OWNER_RANK;
   if (!state.members.has(did) || state.removed.has(did)) return -1;
   return RANK[roleOf(state, did)];
@@ -280,6 +309,12 @@ export interface Membership {
   relaysAllowed: boolean;
   /** The only relays devices may use for this workspace, when the admin named some; null for any. */
   relaysOnly: RelayDescription[] | null;
+  /**
+   * Who the gate refuses because the log removed them: each removed member,
+   * and each device it had vouched for then, with the record that removed
+   * them. Admitting one again takes it out.
+   */
+  removals: Map<Did, Extract<SystemRecord, { t: 'remove' }>>;
 }
 
 /** What `did` may do: its own role, or for a vouched device the role of the member that vouched for it. */
@@ -299,10 +334,12 @@ export function membership(records: readonly SystemRecord[]): Membership {
   const writers = new Map<Did, Array<{ key: LogKey; blobs?: LogKey }>>();
   const via = new Map<Did, Did>();
   const roles = new Map<Did, Role>();
-  const state: Membership = { members, removed, writers, via, roles, relaysAllowed: true, relaysOnly: null };
+  const removals = new Map<Did, Extract<SystemRecord, { t: 'remove' }>>();
+  const state: Membership = { members, removed, writers, via, roles, relaysAllowed: true, relaysOnly: null, removals };
   for (const r of records) {
     if (r.t === 'member') {
       members.add(r.did);
+      removals.delete(r.did);
       if (r.via) {
         via.set(r.did, r.via);
       } else {
@@ -318,11 +355,13 @@ export function membership(records: readonly SystemRecord[]): Membership {
     } else if (r.t === 'remove') {
       // What it vouched for goes with it.
       for (const device of vouchedBy(state, r.did)) {
+        removals.set(device, r);
         members.delete(device);
         writers.delete(device);
         via.delete(device);
       }
       removed.add(r.did);
+      removals.set(r.did, r);
       writers.delete(r.did);
       via.delete(r.did);
     } else if (r.t === 'relays') {
@@ -384,8 +423,8 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
       const v = parse(body);
       if (v === null) continue;
 
-      // Managing records come from writers, or optimistically from a Manager,
-      // who manages without writing files: the invocation is the authority,
+      // Managing records come from writers, or optimistically from an Admin or
+      // Manager that isn't a writer yet: the invocation is the authority,
       // and its issuer reaches no further than its own role (§ Levels rule 3).
       if (v.t === 'member') {
         const a = await authorisedOnce(v, MEMBERS_ADD);
@@ -397,6 +436,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (node.optimistic) await host.ackWriter(node.from);
         state.members.add(did);
         state.removed.delete(did);
+        state.removals.delete(did);
         state.via.delete(did);
         if (role) state.roles.set(did, role);
         else state.roles.delete(did);
@@ -438,14 +478,28 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const did = a.args.did;
         if (did === rootDid || rankNow(state, rootDid, did) > reachOf(a, rootDid, state)) continue;
         if (node.optimistic) await host.ackWriter(node.from);
+        // Kept with the invocation, which a gate refusing the device sends it as the reason.
+        const at = typeof a.args.at === 'number' && Number.isSafeInteger(a.args.at) ? { at: a.args.at } : {};
+        const removal: SystemRecord = { t: 'remove', did, cid: a.cid, ucan: v.ucan as string, ...at };
         for (const d of [did, ...vouchedBy(state, did)]) {
           for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
           state.writers.delete(d);
           state.via.delete(d);
+          state.removals.set(d, removal);
           if (d !== did) state.members.delete(d);
         }
         state.removed.add(did);
-        await record({ t: 'remove', did, cid: a.cid });
+        await record(removal);
+      } else if (v.t === 'deliver') {
+        // A grant for a member, from anyone who manages: a writer's block, or
+        // optimistically one from a manager that isn't a writer yet. The envelope is its own authority (its
+        // chain from the root, signed by whoever made it); the log decides
+        // that it is for the role it gives the member now.
+        if (typeof v.envelope !== 'string') continue;
+        const d = await deliverable(v.envelope, rootDid, state);
+        if (d === null || applied.has(d.cid)) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
+        await record({ t: 'deliver', ...d, envelope: v.envelope });
       } else if (v.t === 'device' && !node.optimistic && isDid(v.did) && typeof v.membership === 'string') {
         // A member vouches for another device. Never optimistic, so only a
         // writer's block; the writer must be a member admitted itself, so what
@@ -540,6 +594,68 @@ export const SETTINGS_RELAYS = '/workspace/manage/settings/relays';
 export const JOIN = '/workspace/files/edit/join';
 export const ATTRIBUTE = '/workspace/files/edit/attribute';
 export const SHARE = '/workspace/files/share';
+
+/** The longest delivery a `deliver` record may carry, in base64 characters. */
+const MAX_DELIVERY_CHARS = 32_768;
+
+/**
+ * Who a delivery (base64) is for, from whom, for which role, when the log
+ * takes it: a member admitted itself and not removed, a chain from the root to
+ * it for each command, every one issued by `by`, giving exactly the role the
+ * log gives the member now, by someone who manages and reaches that role.
+ * `cid` names it, so a copy is applied once.
+ */
+async function deliverable(text: string, rootDid: Did, state: Membership): Promise<{ to: Did; by: Did; role: Role; cid: string } | null> {
+  if (text.length > MAX_DELIVERY_CHARS) return null;
+  const envelope = decodeDelivery(b4a.from(text, 'base64'));
+  if (envelope === null || !isDid(envelope.recipient)) return null;
+  const to = envelope.recipient;
+  if (to === rootDid || !state.members.has(to) || state.removed.has(to) || state.via.has(to)) return null;
+  try {
+    const chains = await readChains(envelope.ucan);
+    if (chains.length === 0) return null;
+    const by = chains[0]!.at(-1)!.issuer;
+    for (const chain of chains) {
+      const leaf = chain.at(-1)!;
+      if (leaf.audience !== to || leaf.issuer !== by) return null;
+      if (!(await checkChain(chain, { holder: to, subject: rootDid, cmd: leaf.cmd, now: 0 })).ok) return null;
+    }
+    const role = grantRole(chains.map((c) => c.at(-1)!.cmd));
+    if (role === null || role !== roleOf(state, to)) return null;
+    const reach = by === rootDid ? OWNER_RANK : rankNow(state, rootDid, state.via.get(by) ?? by);
+    if (reach < RANK.manager || RANK[role] > reach) return null;
+    return { to, by, role, cid: chains.map((c) => c.at(-1)!.cid).sort().join(',') };
+  } catch {
+    return null;
+  }
+}
+
+/** The role of the newest grant delivered in the base to each member, from records in order. */
+export function deliveredRoles(records: readonly SystemRecord[]): Map<Did, Role> {
+  const out = new Map<Did, Role>();
+  for (const r of records) if (r.t === 'deliver') out.set(r.to, r.role);
+  return out;
+}
+
+/**
+ * A `remove` invocation a peer sent as its reason for refusing this device,
+ * when it holds: a valid invocation chained to this workspace's root, removing
+ * one of `about` (this device, or the member that vouched for it), by someone
+ * who reaches that far as far as this device's own copy of the log knows.
+ * `at` is when it was made, whole seconds, if it says.
+ */
+export async function removalHolds(
+  container: Uint8Array,
+  rootDid: Did,
+  about: readonly Did[],
+  records: readonly SystemRecord[],
+): Promise<{ did: Did; cid: string; at: number | null } | null> {
+  const a = await authorised({ ucan: b4a.toString(container, 'base64') }, rootDid, MEMBERS_REMOVE);
+  if (a === null || !isDid(a.args.did) || !about.includes(a.args.did)) return null;
+  const state = membership(records);
+  if (rankNow(state, rootDid, a.args.did) > reachOf(a, rootDid, state)) return null;
+  return { did: a.args.did, cid: a.cid, at: typeof a.args.at === 'number' ? a.args.at : null };
+}
 
 /** Whether `membership` (base64 container) holds delegations to `did` issued by `by` on its own chains from the root. */
 async function delegatedBy(membership: string, by: Did, did: Did, rootDid: Did): Promise<boolean> {
@@ -739,10 +855,10 @@ export async function nameDevice(base: MultiLog, name: string): Promise<void> {
 
 /**
  * A record that manages members or settings: from a writer as any record, or
- * optimistically from a device that doesn't write files (a Manager's), which
+ * optimistically from a managing device that isn't a writer yet, which
  * `apply` takes when its invocation holds.
  */
-async function appendManaging(base: MultiLog, record: Authorised & { t: string }): Promise<void> {
+async function appendManaging(base: MultiLog, record: { t: string } & Record<string, unknown>): Promise<void> {
   await base.append(tagged(SYSTEM, enc(record)), base.writable ? {} : { optimistic: true });
 }
 
@@ -790,10 +906,23 @@ export async function setRelaysAllowed(base: MultiLog, signer: Signer, rootDid: 
   await appendManaging(base, { t: 'relays', ucan });
 }
 
-/** Stop `did` writing: the admin's record, which removes every writer key it has. */
+/**
+ * Remove `did`: the record that takes away every writer key it has, and that
+ * every member's gate refuses it, and the devices it vouched for, on. `at`,
+ * signed with it, is when.
+ */
 export async function removeMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did): Promise<void> {
-  const ucan = await signed(signer, rootDid, MEMBERS_REMOVE, { did });
+  const ucan = await signed(signer, rootDid, MEMBERS_REMOVE, { did, at: Math.floor(Date.now() / 1000) });
   await appendManaging(base, { t: 'remove', ucan });
+}
+
+/**
+ * Deliver a grant in the base, where every member replicates it: from a writer
+ * as any record, or optimistically from a manager that isn't a writer yet. `apply` takes it only for
+ * a member, for the role the log gives that member.
+ */
+export async function deliverGrant(base: MultiLog, envelope: Envelope): Promise<void> {
+  await appendManaging(base, { t: 'deliver', envelope: b4a.toString(encodeDelivery(envelope), 'base64') });
 }
 
 /** Record a live share, or a change to one: what, with whom, and how (workspace#1088). */
@@ -840,7 +969,7 @@ export async function askToWrite(base: MultiLog, signer: Signer, rootDid: Did, b
   const state = membership(await systemRecords(base));
   const { members, removed, writers } = state;
   if (!members.has(did) || removed.has(did)) return false;
-  // A Viewer's or Manager's join would not be applied; it asks once its role writes files.
+  // A Viewer's join would not be applied; it asks once its role writes files.
   if (!writesFiles(roleOf(state, did))) return false;
   if ((writers.get(did) ?? []).some((w) => w.key === base.localWriterKey)) return false;
   const ucan = await signed(signer, rootDid, JOIN, { base: base.key, writerKey: base.localWriterKey, ...(blobs ? { blobs } : {}) });

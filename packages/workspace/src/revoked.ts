@@ -9,9 +9,23 @@
 // when its revocation arrives is dropped by the gate's `watchAdmitted`, which
 // hears `onChange` and ends every connection whose membership rests on a
 // revoked CID. It meets the gate again on its next connection, and is refused.
+//
+// It also holds who the workspace's log has removed (a `remove` record, which
+// any Admin or Manager may make, where a `/ucan/revoke` may only come from an
+// issuer in the revoked chain): the gate refuses those too, by DID.
 
 import { scanRevocations, type Revocation } from '@workspace.sh/portable-bootstrap';
 import type { Did, Log } from '@workspace.sh/p2p-runtime';
+
+/** A removal the log made, as the gate and status read it. */
+export interface Removal {
+  /** The CID of the invocation that removed them. */
+  cid: string;
+  /** That invocation, in a container: what a refusing gate sends as its reason. Absent for a record made before it was kept. */
+  container?: Uint8Array;
+  /** When, whole seconds since epoch, if the invocation says. */
+  at?: number;
+}
 
 export class RevokedMembers {
   /** By the revoked delegation's CID. */
@@ -30,6 +44,12 @@ export class RevokedMembers {
    * for good, so this is what lets a device come back without new keys.
    */
   private readmitted = new Set<Did>();
+  /** Who the log has removed, and the devices they vouched for, by DID: replaced whenever the log is read. */
+  private removedInLog = new Map<Did, Removal>();
+  /** Removals of this device another device told it of, before its own log says so. */
+  private readonly heard = new Map<Did, Removal>();
+  /** Reads the log's removals again when the gate asks, once a base exists. */
+  private readRemovals: (() => Promise<void>) | null = null;
 
   /** The earliest revocation of a delegation to `did`, if one has been read. */
   of(did: Did): Revocation | undefined {
@@ -46,6 +66,95 @@ export class RevokedMembers {
     if (same) return;
     this.readmitted = new Set(dids);
     for (const cb of this.listeners) cb();
+  }
+
+  /**
+   * Who the log has removed now, and the CID of every removal it holds
+   * (applied or since undone). Replaces what was known; anyone new in it is a
+   * change (the gate drops their connections), as is anyone let back in. A
+   * removal heard from a peer stands until the log holds it: from then on the
+   * log decides.
+   */
+  setRemovals(removals: ReadonlyMap<Did, Removal>, known: ReadonlySet<string>): void {
+    let changed = removals.size !== this.removedInLog.size || [...removals].some(([did, r]) => this.removedInLog.get(did)?.cid !== r.cid);
+    for (const [did, r] of this.heard) {
+      if (!known.has(r.cid)) continue;
+      this.heard.delete(did);
+      changed = true;
+    }
+    if (!changed) return;
+    this.removedInLog = new Map(removals);
+    for (const cb of this.listeners) cb();
+  }
+
+  /** Whether the gate refuses `did` because the log removed it (or the member that vouched for it). */
+  isRemoved(did: Did): boolean {
+    return this.removedInLog.has(did);
+  }
+
+  /** The log's removal of `did`, if it is removed. */
+  removal(did: Did): Removal | undefined {
+    return this.removedInLog.get(did);
+  }
+
+  /** Everyone the log has removed now, with the removal. */
+  removals(): ReadonlyMap<Did, Removal> {
+    return this.removedInLog;
+  }
+
+  /** Take in a removal of `did` (this device) a peer sent as its reason, once it has been checked. */
+  hear(did: Did, removal: Removal): void {
+    if (this.heard.get(did)?.cid === removal.cid) return;
+    this.heard.set(did, removal);
+    for (const cb of this.listeners) cb();
+  }
+
+  /**
+   * When `did` was removed from the log, whole seconds, if it is: as its own
+   * log says, else as a peer that refused it said (until the log holds that
+   * removal and says otherwise). `at` falls back to when it was learnt.
+   */
+  removedAt(did: Did): number | undefined {
+    const r = this.removedInLog.get(did) ?? this.heard.get(did);
+    return r === undefined ? undefined : r.at ?? this.learnt.get(r.cid) ?? this.note(r.cid);
+  }
+
+  private readonly learnt = new Map<string, number>();
+  private note(cid: string): number {
+    const now = Math.floor(Date.now() / 1000);
+    this.learnt.set(cid, now);
+    return now;
+  }
+
+  /** Checks a removal a peer sent as its reason, against this device's log; set once the workspace has a base. */
+  private judge: ((container: Uint8Array) => Promise<void>) | null = null;
+
+  /** How a removal a peer sends as its reason is checked, once the workspace has a base. */
+  judgeRemovalsWith(judge: (container: Uint8Array) => Promise<void>): void {
+    this.judge = judge;
+  }
+
+  /** A reason a peer sent that is not a revocation: perhaps a removal, believed only as far as it checks. */
+  async consider(container: Uint8Array): Promise<void> {
+    await this.judge?.(container);
+  }
+
+  /** The newest grant delivered in the log to a DID whose chain still holds, as a delivery's bytes; set once the workspace has a base. */
+  private offer: ((did: Did) => Uint8Array | undefined) | null = null;
+
+  /** How the gate finds a fresh grant to send a device it refuses for a revoked or removed chain. */
+  offerGrantsWith(offer: (did: Did) => Uint8Array | undefined): void {
+    this.offer = offer;
+  }
+
+  /** A fresh grant for `did`, if the log holds one whose chain still holds. */
+  freshGrant(did: Did): Uint8Array | undefined {
+    return this.offer?.(did);
+  }
+
+  /** How the gate reads the log's removals again before it decides; set once the workspace has a base. */
+  followRemovals(read: () => Promise<void>): void {
+    this.readRemovals = read;
   }
 
   /** Hear when someone new is known to be revoked. Returns an unsubscribe. */
@@ -90,11 +199,17 @@ export class RevokedMembers {
    * locally.
    */
   async catchUp(): Promise<void> {
+    await this.readRemovals?.();
     const log = this.log;
     if (log === null) return;
     const readable = log.contiguousLength ?? log.length;
     if (readable <= this.cursor) return;
     await this.refresh();
+  }
+
+  /** How many revocations have been read: a change in it is a change in which chains hold. */
+  revokedCount(): number {
+    return this.revocations.size;
   }
 
   /** The revocation of the delegation with this CID, if one has been read. */

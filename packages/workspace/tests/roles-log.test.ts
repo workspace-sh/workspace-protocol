@@ -44,7 +44,7 @@ test('each of the four roles is recorded as itself; a member admitted with none 
   assert.equal(records.find((r) => r.t === 'member' && r.did === did(BOB) && 'role' in r && r.role !== undefined), undefined, 'no role written for a Collaborator, as before roles');
 });
 
-test('a Manager, who writes no files, manages members from its own device', async () => {
+test('a Manager that isn’t a writer yet manages members from its own device', async () => {
   const { owner, other, max } = await workspace();
   assert.equal(other.writable, false);
   await admitMember(other, max, ROOT_DID, did(BOB), 'editor');
@@ -56,7 +56,7 @@ test('a Manager, who writes no files, manages members from its own device', asyn
   await removeMember(other, max, ROOT_DID, did(BOB));
   await owner.update();
   assert.deepEqual(await roles(owner, BOB), [null]);
-  // The block that carried them was managing; the Manager is still no writer.
+  // The blocks that carried them were managing: they made the Manager no writer.
   assert.equal(membership(await systemRecords(owner)).writers.has(did(MAX)), false);
 });
 
@@ -126,18 +126,21 @@ test('a Manager sets the workspace’s relays; its optimistic data blocks are st
   assert.equal(owner.length, 0);
 });
 
-test('Admins and Collaborators write files; Managers and Viewers don’t', async () => {
+test('Admins, Managers and Collaborators write files; Viewers don’t', async () => {
   const { owner, other } = await workspace();
-  await admitMember(owner, await asRoot(), ROOT_DID, did(BOB), 'manager');
+  await admitMember(owner, await asRoot(), ROOT_DID, did(BOB), 'viewer');
   await other.update();
-  assert.equal(await askToWrite(other, await member(BOB, 'manager'), ROOT_DID, undefined), false);
+  assert.equal(await askToWrite(other, await member(BOB, 'viewer'), ROOT_DID, undefined), false);
   const key = owner.key;
-  const third = await fakeBases('third').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
-  await third.update();
-  assert.equal(await askToWrite(third, await member(ADA, 'admin'), ROOT_DID, undefined), true);
+  for (const [name, seed, role] of [['third', ADA, 'admin'], ['fourth', MAX, 'manager']] as const) {
+    const base = await fakeBases(name).openBase(key, { encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
+    await base.update();
+    assert.equal(await askToWrite(base, await member(seed, role), ROOT_DID, undefined), true, role);
+    assert.equal(base.writable, true, role);
+  }
 });
 
-test('demoting an Admin to Manager takes away its writer keys', async () => {
+test('demoting an Admin to Viewer takes away its writer keys; to Manager, it keeps them', async () => {
   const { owner } = await workspace();
   const key = owner.key;
   const third = await fakeBases('third').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
@@ -145,5 +148,7 @@ test('demoting an Admin to Manager takes away its writer keys', async () => {
   await askToWrite(third, await member(ADA, 'admin'), ROOT_DID, undefined);
   assert.equal(membership(await systemRecords(owner)).writers.has(did(ADA)), true);
   await setRole(owner, await asRoot(), ROOT_DID, did(ADA), 'manager');
+  assert.equal(membership(await systemRecords(owner)).writers.has(did(ADA)), true);
+  await setRole(owner, await asRoot(), ROOT_DID, did(ADA), 'viewer');
   assert.equal(membership(await systemRecords(owner)).writers.has(did(ADA)), false);
 });

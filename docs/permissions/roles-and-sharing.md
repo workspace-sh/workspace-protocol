@@ -13,15 +13,18 @@ semantics (`read` / `edit` / `admin`) and settles open question 3 of
 
 ## Roles
 
-A person has one role on the workspace. They can be given more on a folder or a
-file (see [Levels](#levels)).
+The model follows Google Drive's shared drives (its Manager, Content manager
+and Viewer are Manager, Collaborator and Viewer here), enforced with UCAN
+rather than by a server. A person has
+one role on the workspace. They can be given more on a folder or a file (see
+[Levels](#levels)).
 
 | Role | Reads | Creates, edits, deletes | Shares with existing members | Invites people, changes roles | Workspace settings |
 |---|---|---|---|---|---|
 | **Owner** | Everything | Everything | Yes | Yes, Admins included | Yes, and transfers or deletes the workspace |
 | **Admin** | Everything | Everything | Yes | Yes, except the Owner | Yes |
-| **Manager** | What they are given | What they are given | Yes, what they hold | Yes | Yes, except transfer and delete |
-| **Collaborator** | What they are given | What they are given | Yes, what they hold | No | No |
+| **Manager** | What they are given | What they are given | Yes, what they hold, and makes links for it | Yes | Yes, except transfer and delete |
+| **Collaborator** | What they are given | What they are given | Yes, what they hold, and makes links for it | No | No |
 | **Viewer** | What they are given | No | No | No | No |
 
 - **Owner** created the workspace and holds its root key. There is one. The
@@ -29,9 +32,11 @@ file (see [Levels](#levels)).
   transfer (a signed record naming the new root, below).
 - **Admin** is given owner rights by the Owner, and the Owner can take them
   back. An Admin holds every content key.
-- **Manager** runs people and settings without reading everything: a Manager
-  holds only the content keys they were given, like a Google Workspace
-  administrator who cannot open your Docs.
+- **Manager** is everything a Collaborator is on what they were given
+  (creating, editing, sharing it, making links for it), plus managing people
+  and settings, as a shared drive's Manager is in Google Drive. A Manager
+  holds only the content keys they were given, so they run people without
+  reading everything.
 - **Collaborator** works in what they were given. They can share it with
   people already in the workspace, at their own role or below, and cannot
   invite anyone new.
@@ -59,6 +64,10 @@ Collaborator and Viewer.
 Rules:
 
 1. **Access flows down.** A role on a folder applies to everything beneath it.
+   Editing a folder covers creating, editing, moving and deleting inside it,
+   subfolders included. Renaming, moving or deleting the folder itself belongs
+   to whoever can edit the folder above it
+   ([#58](https://github.com/workspace-sh/workspace-protocol/issues/58)).
 2. **A grant only adds.** A person's access to a path is the highest role any
    of their grants gives on it or on a folder above it. There is no "everything
    except this subfolder" in v1: taking a subfolder away from someone who holds
@@ -68,15 +77,61 @@ Rules:
    `/Projects` can make someone a Viewer or a Collaborator on `/Projects` or
    anything in it, and nothing else.
 4. **Roles are not POSIX permissions.** There are no per-user read, write and
-   execute bits and no groups in v1; a role at a level is the whole statement.
+   execute bits; a role at a level is the whole statement.
 
 ## Changing access
 
 Access can be changed or taken back at any time, by anyone who could have
-given it. Taking access back is forward-only: the person receives no new
-changes and cannot write again, but whatever reached their device before is
-theirs, as it would be after leaving a shared Dropbox folder. Apps say so in
-those words when access is taken back. The mechanisms are
+given it, from their own device, whether or not the Owner's device is online:
+the Owner for anyone, an Admin for anyone but the Owner, a Manager for
+Managers, Collaborators and Viewers (Levels rule 3). Each change is a record
+in the workspace's log, carrying the UCAN invocation that makes it, and every
+device checks it in `apply` against the same rule.
+
+- **Removing someone** is a `remove` record (an invocation of
+  `/workspace/manage/members/remove`). Every member's connection gate refuses
+  a device the log has removed, every device that member vouched for, and any
+  device whose grant passes through someone removed (a removed Manager or
+  Admin lets nobody in, whatever it delegated), and ends their open
+  connections once the record reaches it. The refusing device
+  sends the signed invocation as its reason, and the removed device believes it
+  only if it is a valid removal of itself (or of the member that vouched for
+  it) by someone its own copy of the log says may make it. Admitting the person
+  again, a later `member` record, lets the same devices back in on the grants
+  they already hold. On the Owner's device, removing also revokes the person's
+  delegations with `/ucan/revoke`, as before.
+
+  The record, not UCAN revocation, is what removes, because
+  [UCAN Revocation](https://github.com/ucan-wg/revocation) (1.0.0-rc.1) lets
+  only an issuer in a delegation's chain revoke it: an Admin can't revoke a
+  membership the root delegated, and a Manager can't revoke one an Admin did.
+  The log is the authority every member already holds and checks alike.
+- **Changing a role** is a `role` record, then a fresh grant for the new role,
+  delivered in the log as a `deliver` record (the sealed envelope the key
+  delivery log used to carry), which the member's device takes up and presents
+  from then on. Admitting someone is the same pair: a `member` record, then
+  their grant. The log takes a grant only for a current member, for the role
+  it gives that member at that point, from someone who manages and reaches that
+  role, sealed with the workspace's key.
+- **Who seals the grant.** Whoever changes the role, from its own chain: a
+  Manager seals a Viewer's, Collaborator's or Manager's grant, an Admin any.
+  Should the device that recorded a role not deliver its grant, the record
+  still stands, since the log is the authority for the role, and the next
+  Admin's or Owner's device that sees a member whose newest grant is not for
+  the role the log gives it delivers one ("regrant on sight").
+- **Grants that stop holding.** Removing or revoking an Admin or Manager cuts
+  off every grant it made, since each passes through it. The same on-sight
+  check repairs them: a member whose newest grant was revoked, or passes
+  through someone removed, gets a fresh one from the Owner's device (straight
+  from the root) or another Admin's. The Owner's device acts first, an Admin's
+  a moment later, and each reads the log again just before it delivers. A gate
+  that refuses such a member sends the fresh grant with the refusal, so the
+  member comes back on it without reaching the log first.
+
+Taking access back is forward-only: the person receives no new changes and
+cannot write again, but whatever reached their device before is theirs, as it
+would be after leaving a shared Dropbox folder. Apps say so in those words when
+access is taken back. The mechanisms are
 [`permissions-model.md`](./permissions-model.md) § Revocation.
 
 ## How each rule is enforced
@@ -107,12 +162,12 @@ command their role carries, all in one UCAN container.
 | Role | Commands | Policy |
 |---|---|---|
 | Admin | `/workspace` | none |
-| Manager | `/workspace/manage`, `/workspace/files/read` | none |
+| Manager | `/workspace/manage`, `/workspace/files` | none on `/workspace/manage`; `.path` on `/workspace/files` for a folder or file |
 | Collaborator | `/workspace/files` | `.path` for a folder or file |
 | Viewer | `/workspace/files/read` | `.path` for a folder or file |
 
 Most roles are one delegation, because a grant has to fit one DHT record for
-join-by-link: about 470 bytes for one, about 800 for a Manager's two.
+join-by-link: about 470 bytes for one, about 810 for a Manager's two.
 
 Every use of a grant is an invocation (UCAN Invocation 1.0) of a command the
 grant covers, signed by the device using it, carrying the chain as proofs:
@@ -121,14 +176,15 @@ grant covers, signed by the device using it, carrying the chain as proofs:
 |---|---|---|
 | `/workspace/files/read/connect` | none | every role |
 | `/workspace/files/read` | `{path}` | Viewer, Collaborator, Manager, Admin |
-| `/workspace/files/edit` | `{path}` | Collaborator, Admin |
-| `/workspace/files/edit/join` | `{base, writerKey, blobs?}` | Collaborator, Admin |
+| `/workspace/files/edit` | `{path}` | Collaborator, Manager, Admin |
+| `/workspace/files/edit/join` | `{base, writerKey, blobs?}` | Collaborator, Manager, Admin |
 | `/workspace/files/read/form` | `{share}` | a form link |
 | `/workspace/files/edit/add` | `{share, entry, digest}` | a form link, through the visitor's own key |
-| `/workspace/files/share` | `{share, scope, access, guest, expiresAt, updatedAt, meet?, grant?}` to record a link; `{share, updatedAt, revoke}` to turn it off | Collaborator, Admin |
-| `/workspace/manage/members/add`, `/remove`, `/role`, `/invite` | `{did, role?}` | Manager, Admin |
+| `/workspace/files/share` | `{share, scope, access, guest, expiresAt, updatedAt, meet?, grant?}` to record a link; `{share, updatedAt, revoke}` to turn it off | Collaborator, Manager, Admin |
+| `/workspace/manage/members/add`, `/role`, `/invite` | `{did, role?}` | Manager, Admin, up to its own role |
+| `/workspace/manage/members/remove` | `{did, at}`: the `remove` record every member's gate refuses the device on | Manager, Admin, up to its own role |
 | `/workspace/manage/settings/relays` | `{allow, only?}` | Manager, Admin |
-| `/ucan/revoke` | `{revoke, path}` | an issuer in the revoked chain |
+| `/ucan/revoke` | `{revoke, path}` | an issuer in the revoked chain: the Owner's device for a membership the root gave, a member for a device it linked |
 
 A command covers the commands beneath it (`/workspace` covers every one), and
 an invocation is accepted only when every delegation in its chain admits its
@@ -147,16 +203,15 @@ naming the share instead of a path
 
 | Link | Commands | Policy | Who can make it |
 |---|---|---|---|
-| View | `/workspace/files/read` | `["==", ".share", <id>]` | Collaborator, Admin |
-| Edit | `/workspace/files/read`, `/workspace/files/edit` | the same | Collaborator, Admin |
-| Form | `/workspace/files/read/form`, `/workspace/files/edit/add` | the same | Collaborator, Admin |
+| View | `/workspace/files/read` | `["==", ".share", <id>]` | Collaborator, Manager, Admin |
+| Edit | `/workspace/files/read`, `/workspace/files/edit` | the same | Collaborator, Manager, Admin |
+| Form | `/workspace/files/read/form`, `/workspace/files/edit/add` | the same | Collaborator, Manager, Admin |
 
 The form link's two commands sit under the first two
 ([UCAN spec § Segment Structure](https://github.com/ucan-wg/spec#segment-structure)),
 so an edit grant covers adding, and a form grant covers neither reading nor
 editing a file. A Viewer holds `/workspace/files/read` alone, which covers the
-first of the two and not the second, and can't make a form link. Nor can a
-Manager, for the same reason.
+first of the two and not the second, and can't make a form link.
 
 ### Content keys
 
@@ -208,6 +263,9 @@ a person can see a cell is whether they can see its row and its column.
 - **A view's filter is not a permission.** A filter hides rows from a view and
   protects nothing; only an audience or a tier does. Apps don't present a
   filter as access control.
+- **A form's answers** are rows of its table, read by the Owner, the Admins,
+  and any group given the table. The member who made the form reads them only
+  through such a role, not because they made it.
 
 ### Members
 
@@ -258,9 +316,17 @@ isn't listed among the workspace's files.
 ### Groups
 
 A group is a named set of members (a team, an agency), kept as records in the
-log and changed by a Manager or above. Each group has a key, delivered to its
-members and rotated when someone leaves it. A group can be a row audience or
-be given a role at any level, as a person can.
+log and changed by a Manager or above. A group can be a row audience or be
+given a role at any level, as a person can.
+
+- **Who changes a group.** Changing a group's members needs reach over every
+  role the group holds (Levels rule 3): a group given Admin anywhere is
+  changed only by Admins and the Owner.
+- **A group's key.** Each group has a key, delivered to its members, each
+  delivery a UCAN envelope as any grant is. It is not rotated the moment
+  someone leaves: the next member to write for the group makes a new key and
+  delivers it to the remaining members, and nothing is written under the old
+  key after a removal.
 
 ### Example: an employee directory
 
@@ -350,6 +416,17 @@ that nothing waits on another document or device:
   (`.table` large-table index), so a restricted large table costs one unseal
   per block read, not per row.
 
+## Embeds
+
+An embed never gives more than the embedded file does. Each reader sees an
+embedded file (a table, a document, a canvas) as their own access to it
+allows: all of it, only the rows and columns they can see, or a placeholder
+naming the file with a way to request access. When a document is shared with
+people who can't see a file it embeds, the app says so and offers to share that
+file with them too, as Google Drive does for linked files. Publishing a
+snapshot of an embed to the document's readers is not in v1 (see
+[Open questions](#open-questions), published totals).
+
 ## What is built
 
 As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
@@ -365,23 +442,35 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
   admits, changes and removes Managers, Collaborators and Viewers, an Admin
   anyone but the Owner, and nobody changes or removes the Owner. The role
   counted is the lower of the issuer's delegation and the role the log last
-  gave it. A Manager, who writes no files, appends these records
-  optimistically from its own device, and `apply` takes them when the
-  invocation holds; its data blocks are still refused.
+  gave it. A device that manages but isn't a writer yet appends these records
+  optimistically, and `apply` takes them when the invocation holds; its data
+  blocks are still refused.
+- Managers write files and make share links, as Collaborators do: a
+  Manager's grant is `/workspace/manage` and `/workspace/files`, and a
+  Manager seals any grant but an Admin's from its own chain.
 - Live shares of a file or folder to a guest, as a chain workspace → member →
   guest, recorded in the log.
 - Grants for the whole workspace only, with no policy. Grants on a folder
   or file (a `.path` policy) are specified above, not built. Today the read
   and edit invocations come only from a link's guest, with `{share, path}`.
-- The SDK gives a member one of two roles: Collaborator (`editor`) or
-  Viewer. `invite`, invite links and `setMemberRole` take only those. An Admin
-  or Manager grant is made with `createEnvelope` in
-  `@workspace.sh/portable-bootstrap`. Only the Owner's device makes invite
-  links.
+- Managing from any Admin's or Manager's device: `invite`, `setMemberRole`,
+  `revokeMember` and `listMembers` in the SDK, each up to the device's own
+  role, with or without the Owner's device online. `invite` and
+  `setMemberRole` take any of the four roles. Invite links take Collaborator
+  or Viewer, and only the Owner's device makes them and answers requests to
+  join.
+- Grants delivered in the log (`deliver` records), which any Admin's or
+  Manager's device publishes and every member replicates; a member's device
+  also takes up grants on the key delivery log of a workspace made before
+  that. An Admin's or the Owner's device regrants on sight a member whose
+  newest grant doesn't match the role the log gives it, or no longer holds
+  (revoked, or through someone removed); a gate refusing such a member sends
+  it the fresh grant.
 - One content key (`K0`) for the whole workspace.
-- Taking access back revokes the person's delegations (`/ucan/revoke`):
-  their open connections end as each member reads the revocation, their
-  devices are refused from then on, and so are their writes.
+- Taking access back is the log's `remove` record: every member's gate
+  refuses the device, and those it vouched for, and ends their open
+  connections as the record reaches it, and their writes stop counting. The
+  Owner's device also revokes the person's delegations (`/ucan/revoke`).
 
 ## Order of work
 
