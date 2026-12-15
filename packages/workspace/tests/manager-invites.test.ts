@@ -352,6 +352,7 @@ test('an invite an Admin made is answered by a Manager that learnt of it from th
     // A third device lists it, with who made it.
     await until('the Owner’s device to list it', () => owner.listInvites().some((i) => i.id === record.id));
     assert.equal(owner.listInvites().find((i) => i.id === record.id)?.maker, ada.did);
+    assert.equal(bob.listInvites().length, 0, 'a Collaborator sees no invites');
 
     const wire = channelTo(net, max, CAROL_S);
     wire.say(encodeRequestMessage({ kind: 'claim', name: 'Carol', invitation: await claimOf(link, owner.rootDid, CAROL_S) }));

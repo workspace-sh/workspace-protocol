@@ -2849,7 +2849,8 @@ export class Workspace {
     const now = Date.now();
     const out = new Map(this.invites.list(now).map((r) => [r.id, r]));
     const state = this.logState;
-    if (state === null) return [...out.values()];
+    // Only the Owner, Admins and Managers see the workspace's invites, as in a shared drive.
+    if (state === null || !this.isAdmin) return [...out.values()];
     for (const i of state.invites.values()) {
       const expiresAt = i.expiresAt * 1000;
       if (expiresAt <= now - INVITE_LIFETIME_MS) continue;
