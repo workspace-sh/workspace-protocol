@@ -86,6 +86,7 @@ import {
   writeBundleFolder,
   readBundleFolder,
   decodeDelivery,
+  publishDelivery,
   scanDeliveries,
   ROLE_COMMANDS,
   type MemberRole,
@@ -594,11 +595,16 @@ function membershipGate(args: {
       replayStore: seen,
       isRevoked: (cid) => args.revoked.isRevoked(cid),
     }).then((verdict) => {
+      // A chain through someone the log removed: a removed Manager or Admin
+      // lets nobody in, whatever it delegated before or since.
+      if (verdict.ok && throughRemoved(verdict.holders ?? [])) {
+        verdict = { ok: false, reason: 'its membership runs through someone removed from this workspace' };
+      }
       // Said on stderr: a peer that never connects looks like no peer at all,
       // and the reason is the one thing worth knowing.
       // eslint-disable-next-line no-console
       if (!verdict.ok) console.warn(`[workspace] refused a connection: ${verdict.reason}`);
-      if (verdict.ok) admitted.set(keyHex, verdict.proofs ?? []);
+      if (verdict.ok) admitted.set(keyHex, { proofs: verdict.proofs ?? [], holders: verdict.holders ?? [] });
       return verdict.ok ? true : proofCids(remoteProof).then((cids) => {
         refused.set(keyHex, cids);
         return false;
@@ -607,6 +613,8 @@ function membershipGate(args: {
   };
   // The log's removal of a peer, by the DID its key is: it, or the member that vouched for it.
   const removalOf = (remotePublicKey: Uint8Array) => args.revoked.removal(didFromPublicKey(b4a.from(remotePublicKey)));
+  // Whether a membership passes through someone the log removed: any holder on its chain but the root.
+  const throughRemoved = (holders: readonly Did[]) => holders.some((did) => did !== args.rootDid && args.revoked.isRemoved(did));
   // The signed revocations a chain runs through, and the signed removal of
   // the peer: what a peer refused or dropped for one is sent, so it can tell
   // for itself that it was revoked or removed.
@@ -616,6 +624,10 @@ function membershipGate(args: {
       return r === undefined ? [] : [r.container];
     }),
     ...(removalOf(remotePublicKey)?.container ? [removalOf(remotePublicKey)!.container!] : []),
+    // And a grant that still holds, when the log has delivered one since: a
+    // member cut off because whoever granted it was revoked or removed comes
+    // back on it without waiting to replicate a log it can no longer reach.
+    ...(removalOf(remotePublicKey) === undefined ? [args.revoked.freshGrant(didFromPublicKey(b4a.from(remotePublicKey)))].filter((g): g is Uint8Array => g !== undefined) : []),
   ];
   // The chain CIDs of the last refused proof, by connection key, until `refusal` asks.
   const refused = new Map<string, string[]>();
@@ -630,6 +642,11 @@ function membershipGate(args: {
   // device by someone its own log says reaches that far. Anything else is
   // ignored; a peer cannot talk a device out of its access.
   const onRefused = (_from: Uint8Array, why: Uint8Array) => {
+    // A delivery (JSON) is a fresh grant, checked as any grant is before it is taken up.
+    if (why[0] === 0x7b) {
+      void args.revoked.consider(why).catch(() => {});
+      return;
+    }
     void revocationHolds(why, args.rootDid)
       .then(async (revocation) => {
         if (revocation === null) await args.revoked.consider(why);
@@ -641,12 +658,12 @@ function membershipGate(args: {
   // gate decides once, when a connection opens, so a revocation learnt later
   // is checked against these and ends the connections it covers. Kept per
   // key, replaced when the peer connects again.
-  const admitted = new Map<string, string[]>();
+  const admitted = new Map<string, { proofs: string[]; holders: Did[] }>();
   const watchAdmitted = (drop: (remotePublicKey: Uint8Array, why: Uint8Array[]) => void) =>
     args.revoked.onChange(() => {
-      for (const [key, proofs] of admitted) {
+      for (const [key, { proofs, holders }] of admitted) {
         const remotePublicKey = b4a.from(key, 'hex');
-        if (!proofs.some((cid) => args.revoked.isRevoked(cid)) && removalOf(remotePublicKey) === undefined) continue;
+        if (!proofs.some((cid) => args.revoked.isRevoked(cid)) && removalOf(remotePublicKey) === undefined && !throughRemoved(holders)) continue;
         admitted.delete(key);
         // eslint-disable-next-line no-console
         console.warn(`[workspace] dropped a connection whose membership was revoked or removed`);
@@ -788,6 +805,19 @@ function announceInBackground(runtime: P2PRuntime, topic: string): Promise<void>
   return announced;
 }
 
+/** A member's grant as another device sees it: the role it gives, and its chains, to check they still hold. */
+interface KnownGrant {
+  role: Role;
+  chains: Awaited<ReturnType<typeof readChains>>;
+}
+
+/** A grant's role and chains from its container, or null if it gives no role. */
+async function knownGrant(ucan: Uint8Array): Promise<KnownGrant | null> {
+  const chains = await readChains(ucan);
+  const role = grantRole(chains.map((c) => c.at(-1)!.cmd));
+  return role === null ? null : { role, chains };
+}
+
 export class Workspace {
   /** Stable workspace identifier — the root DID's multibase key. */
   readonly id: string;
@@ -866,6 +896,8 @@ export class Workspace {
   /** Who the root has said is no longer a member; the same object the gate reads. */
   private readonly revoked: RevokedMembers;
   private readonly membershipNow: () => Uint8Array;
+  /** Hands the gate a grant this device took up, so it presents that one from then on. */
+  private readonly presentAtGate: ((ucan: Uint8Array) => void) | null;
 
   /**
    * This device's membership: its delegations from the workspace root, in a
@@ -908,10 +940,13 @@ export class Workspace {
     revoked: RevokedMembers;
     /** This device's membership as it presents it now: its chains from the root, in a UCAN container. */
     membership: () => Uint8Array;
+    /** Present `ucan` at the gate from now on: a grant this device took up. Absent where it never takes one up (the root's device). */
+    present?: (ucan: Uint8Array) => void;
     invites: InviteStore;
     members: MemberStore;
   }) {
     this.membershipNow = args.membership;
+    this.presentAtGate = args.present ?? null;
     this.runtime = args.runtime;
     this.id = args.id;
     this.did = args.did;
@@ -932,11 +967,16 @@ export class Workspace {
     this.revoked = args.revoked;
     // Hearing this device's own revocation changes what it should say about
     // itself; anyone else's changes nothing in `status()`, and costs one call.
-    this.revoked.onChange(() => this.emitStatus());
+    this.revoked.onChange(() => {
+      this.emitStatus();
+      // A revocation or removal may leave members on grants that no longer hold.
+      this.regrantOnSightSoon();
+    });
     // The log's removals, for the gate: read again before it decides, and a
     // removal a refusing peer sends this device checked against this log.
     this.revoked.followRemovals(() => this.readRemovals());
-    this.revoked.judgeRemovalsWith((container) => this.judgeRemoval(container));
+    this.revoked.judgeRemovalsWith((container) => (container[0] === 0x7b ? this.takeUpOffered(container) : this.judgeRemoval(container)));
+    this.revoked.offerGrantsWith((did) => this.freshGrantFor(did));
     this.invites = args.invites;
     this.members = args.members;
     this.requestHolder = args.requestHolder ?? null;
@@ -1062,10 +1102,12 @@ export class Workspace {
 
   private noteReadmissions(): void {
     if (this.closed) return;
+    const length = this.base.systemLength;
     systemRecords(this.base)
       .then((records) => {
         this.revoked.readmit(readmitted(records));
-        this.noteRemovals(records);
+        this.noteRemovals(records, length);
+        void this.noteDeliveries(records);
         this.takeUpGrantInBackground(records);
         const state = membership(records);
         this.noteRelayPeers(state);
@@ -1088,13 +1130,17 @@ export class Workspace {
       });
   }
 
+  /** The log's membership as last read for the gate. */
+  private stateNow: Membership | null = null;
+
   /** The system view's length when the log's removals were last read. */
   private removalsAt = -1;
 
   /** Read the log's removals again, if its records have changed: the gate asks before it decides. */
   private async readRemovals(): Promise<void> {
     if (this.closed || this.base.systemLength === this.removalsAt) return;
-    this.noteRemovals(await systemRecords(this.base));
+    const length = this.base.systemLength;
+    this.noteRemovals(await systemRecords(this.base), length);
   }
 
   /**
@@ -1102,9 +1148,10 @@ export class Workspace {
    * it had vouched for), with the signed removal each refusal sends. Someone
    * let back in since is tried again on the connections this device has.
    */
-  private noteRemovals(records: readonly SystemRecord[]): void {
-    this.removalsAt = records.length;
+  private noteRemovals(records: readonly SystemRecord[], length: number): void {
+    this.removalsAt = length;
     const state = membership(records);
+    this.stateNow = state;
     const removals = new Map<Did, Removal>();
     for (const [did, r] of state.removals) {
       removals.set(did, {
@@ -1610,6 +1657,9 @@ export class Workspace {
       requestHolder: root === null ? null : requestHolder,
       revoked,
       membership: () => localProof,
+      present: (ucan) => {
+        localProof = ucan;
+      },
       invites,
       members,
     });
@@ -1791,6 +1841,9 @@ export class Workspace {
         rootKeyPair: null,
         revoked,
         membership: () => proof,
+        present: (ucan) => {
+          proof = ucan;
+        },
         invites,
         members,
       });
@@ -2072,6 +2125,9 @@ export class Workspace {
         rootKeyPair: null,
         revoked,
         membership: () => proof,
+        present: (ucan) => {
+          proof = ucan;
+        },
         invites,
         members,
       });
@@ -2137,14 +2193,19 @@ export class Workspace {
 
   /**
    * Admit `recipientDid` as `role` (a Collaborator when none is given): the
-   * record in the base, and its grant delivered there when this device can
-   * make it. From an Admin or a Manager too, up to its own role; a grant a
-   * Manager can't make (a Collaborator's, which writes files) is delivered by
-   * the next Admin's or the Owner's device that sees the member without it.
+   * record in the base, and its grant delivered there. From an Admin or a
+   * Manager too, up to its own role.
+   *
+   * Returns the grant (null when this device can't make it, in which case an
+   * Admin's or the Owner's device delivers one on sight). A device that is
+   * not yet a member can't read the base, so from any device but the
+   * Owner's, whose folder and grant records a link finds carry it, the grant
+   * reaches the invitee only if the caller hands it over on a channel it has
+   * to that device (`Workspace.join`'s `grant`).
    */
-  async invite(recipientDid: Did, role?: Role): Promise<void> {
-    if (this.root) await this.sealAndPersist(recipientDid, { via: 'share' }, role);
-    else await this.admitAndDeliver(recipientDid, role ?? 'editor');
+  async invite(recipientDid: Did, role?: Role): Promise<Envelope | null> {
+    if (this.root) return this.sealAndPersist(recipientDid, { via: 'share' }, role);
+    return this.admitAndDeliver(recipientDid, role ?? 'editor');
   }
 
   /**
@@ -2234,6 +2295,16 @@ export class Workspace {
     }
   }
 
+  /**
+   * Deliver a grant in the base, and on the key delivery log too when this
+   * device can write it (the root's, which made it): a member's device from
+   * before deliveries moved into the base reads only that log.
+   */
+  private async deliver(envelope: Envelope): Promise<void> {
+    await deliverGrant(this.base, envelope);
+    if (this.keyDeliveryLog.writable) await publishDelivery(this.keyDeliveryLog, envelope);
+  }
+
   /** Members a grant is being made for here right now: the on-sight check leaves them to it. */
   private readonly delivering = new Set<Did>();
 
@@ -2255,12 +2326,14 @@ export class Workspace {
       await writeBundleFolder(bundle, this.folder);
       this.folderGrants = null;
     }
-    await deliverGrant(this.base, envelope);
+    await this.deliver(envelope);
     if (this.publishesGrants()) this.publishGrantsInBackground();
   }
 
   /** How long a device that may regrant waits after seeing a member without the grant its role needs, for the device that changed it to deliver one. */
   private static readonly REGRANT_GRACE_MS = 1_000;
+  /** How much longer an Admin's device waits than the Owner's, so an online Owner's device delivers and the Admin's finds nothing to do. */
+  private static readonly ADMIN_REGRANT_DELAY_MS = 2_000;
   private regrantTimer: ReturnType<typeof setTimeout> | null = null;
   private regranting = false;
   /** The on-sight check running now, which closing waits for. */
@@ -2274,41 +2347,48 @@ export class Workspace {
         // eslint-disable-next-line no-console
         if (!this.closed) console.warn(`[workspace] could not regrant: ${e instanceof Error ? e.message : String(e)}`);
       });
-    }, Workspace.REGRANT_GRACE_MS);
+    }, this.root ? Workspace.REGRANT_GRACE_MS : Workspace.REGRANT_GRACE_MS + Workspace.ADMIN_REGRANT_DELAY_MS);
     (this.regrantTimer as { unref?: () => void }).unref?.();
   }
 
   /**
    * Regrant on sight: from the Owner's device or an Admin's, deliver a fresh
    * grant to each member whose newest known grant is not for the role the log
-   * gives it. A Manager may give a role it can't make a grant for (a
-   * Collaborator's), and the log is the authority for the role, so whoever
-   * can make one does. Known grants: those delivered in the base, then those
-   * on the key delivery log of a workspace made before deliveries moved into
-   * the base, then (on the root's device) those in its folder.
+   * gives it, or no longer holds: a delegation on its chain was revoked, or it
+   * passes through someone the log removed (an Admin the Owner revoked, a
+   * Manager another Admin removed), so every gate refuses it. The log is the
+   * authority for the role, so whoever can make the grant does, and the
+   * Owner's device makes it straight from the root. Known grants: those
+   * delivered in the base, then those on the key delivery log, then (on the
+   * root's device) those in its folder.
+   *
+   * Several such devices may be online. The Owner's acts first; an Admin's
+   * waits longer, and each reads the log again just before it delivers and
+   * leaves alone a member that has a good grant by then.
    */
   private async regrantOnSight(): Promise<void> {
-    // Grants and roles are system records: a data write changes nothing here.
-    if (this.closed || this.regranting || this.base.systemLength === this.sightedAt) return;
+    // Grants and roles are system records, and revocations change what holds: a data write changes nothing here.
+    if (this.closed || this.regranting || this.base.systemLength + this.revoked.revokedCount() === this.sightedAt) return;
     this.regranting = true;
     try {
-      const length = this.base.systemLength;
+      const length = this.base.systemLength + this.revoked.revokedCount();
       const records = await systemRecords(this.base);
       const state = membership(records);
-      if ((await this.reach(state)) < RANK.admin || !(await this.mints('admin'))) {
+      // An Admin whose own chain no longer holds is the one being repaired, not the one repairing.
+      const own = this.root ? [] : await readChains(this.membership()).catch(() => null);
+      if ((await this.reach(state)) < RANK.admin || !(await this.mints('admin')) || own === null || !this.chainsHold(own)) {
         this.sightedAt = length;
         return;
       }
-      let known: Map<Did, Role> | null = null;
-      for (const did of state.members) {
+      for (const did of this.needingGrants(state, await this.knownGrants(records))) {
         if (this.closed) return;
-        if (did === this.did || did === this.rootDid || state.removed.has(did) || state.via.has(did) || this.delivering.has(did)) continue;
-        const role = roleOf(state, did);
-        known ??= await this.knownGrants(records);
-        if (known.get(did) === role) continue;
+        // Read again: another device may have delivered one since.
+        const now = await systemRecords(this.base);
+        const nowState = membership(now);
+        if (!this.needingGrants(nowState, await this.knownGrants(now)).includes(did)) continue;
         this.delivering.add(did);
         try {
-          await this.regrant(did, role);
+          await this.regrant(did, roleOf(nowState, did));
         } finally {
           this.delivering.delete(did);
         }
@@ -2319,38 +2399,70 @@ export class Workspace {
     }
   }
 
-  /** The system view's length when the on-sight check last found nothing left to deliver. */
+  /** The members admitted themselves whose newest known grant is missing, for another role, or no longer holds. */
+  private needingGrants(state: Membership, known: ReadonlyMap<Did, KnownGrant>): Did[] {
+    const out: Did[] = [];
+    for (const did of state.members) {
+      if (did === this.did || did === this.rootDid || state.removed.has(did) || state.via.has(did) || this.delivering.has(did)) continue;
+      const grant = known.get(did);
+      if (grant !== undefined && grant.role === roleOf(state, did) && this.chainsHold(grant.chains)) continue;
+      out.push(did);
+    }
+    return out;
+  }
+
+  /**
+   * Whether a grant's chains still hold, as far as this device knows: no
+   * delegation on them revoked, and nobody on them but the root removed in
+   * the log.
+   */
+  private chainsHold(chains: ReadonlyArray<ReadonlyArray<{ cid: string; issuer: Did; audience: Did }>>): boolean {
+    return chains.every((chain) =>
+      chain.every(
+        (d) =>
+          !this.revoked.isRevoked(d.cid) &&
+          (d.issuer === this.rootDid || !this.revoked.isRemoved(d.issuer)) &&
+          !this.revoked.isRemoved(d.audience),
+      ),
+    );
+  }
+
+  /** The system view's length, plus revocations, when the on-sight check last found nothing left to deliver. */
   private sightedAt = -1;
 
-  /** The role of each member's newest grant this device can see; see `regrantOnSight`. */
-  private async knownGrants(records: readonly SystemRecord[]): Promise<Map<Did, Role>> {
-    const out = new Map<Did, Role>();
+  /** Each member's newest grant this device can see; see `regrantOnSight`. */
+  private async knownGrants(records: readonly SystemRecord[]): Promise<Map<Did, KnownGrant>> {
+    const out = new Map<Did, KnownGrant>();
     if (this.root) {
       if (this.folderGrants === null) {
-        const grants = new Map<Did, Role>();
+        const grants = new Map<Did, KnownGrant>();
         try {
           for (const e of (await readBundleFolder(this.folder)).envelopes) {
-            const role = grantRole((await readChains(e.ucan)).map((c) => c.at(-1)!.cmd));
-            if (role) grants.set(e.recipient, role);
+            const grant = await knownGrant(e.ucan);
+            if (grant) grants.set(e.recipient, grant);
           }
         } catch {
           /* a folder that can't be read names no grants */
         }
         this.folderGrants = grants;
       }
-      for (const [did, role] of this.folderGrants) out.set(did, role);
+      for (const [did, grant] of this.folderGrants) out.set(did, grant);
     }
     await this.readKeyLogGrants();
-    for (const [did, role] of this.keyLogGrants) out.set(did, role);
-    for (const [did, role] of deliveredRoles(records)) out.set(did, role);
+    for (const [did, grant] of this.keyLogGrants) out.set(did, grant);
+    await this.noteDeliveries(records);
+    for (const [did, list] of this.baseGrants) {
+      const newest = list.at(-1);
+      if (newest) out.set(did, newest);
+    }
     return out;
   }
 
-  /** The role of each grant in the root's folder, read once: only this device adds to it, and forgets this when it does. */
-  private folderGrants: Map<Did, Role> | null = null;
+  /** The grants in the root's folder, read once: only this device adds to it, and forgets this when it does. */
+  private folderGrants: Map<Did, KnownGrant> | null = null;
 
-  /** The role of each member's newest grant on the key delivery log, read once per block. */
-  private readonly keyLogGrants = new Map<Did, Role>();
+  /** Each member's newest grant on the key delivery log, read once per block. */
+  private readonly keyLogGrants = new Map<Did, KnownGrant>();
   private keyLogGrantsAt = 0;
   private async readKeyLogGrants(): Promise<void> {
     const log = this.keyDeliveryLog;
@@ -2359,12 +2471,47 @@ export class Workspace {
       try {
         const envelope = decodeDelivery(await log.get(this.keyLogGrantsAt));
         if (envelope === null) continue;
-        const role = grantRole((await readChains(envelope.ucan)).map((c) => c.at(-1)!.cmd));
-        if (role) this.keyLogGrants.set(envelope.recipient, role);
+        const grant = await knownGrant(envelope.ucan);
+        if (grant) this.keyLogGrants.set(envelope.recipient, grant);
       } catch {
         /* not a delivery this device can read */
       }
     }
+  }
+
+  /** The grants delivered in the base, by member, oldest first, each with its bytes as a delivery: read once each. */
+  private readonly baseGrants = new Map<Did, Array<KnownGrant & { cid: string; bytes: Uint8Array }>>();
+  private readonly baseGrantsRead = new Set<string>();
+  private async noteDeliveries(records: readonly SystemRecord[]): Promise<void> {
+    for (const r of records) {
+      if (r.t !== 'deliver' || this.baseGrantsRead.has(r.cid)) continue;
+      this.baseGrantsRead.add(r.cid);
+      const bytes = new Uint8Array(b4a.from(r.envelope, 'base64'));
+      const envelope = decodeDelivery(bytes);
+      const grant = envelope === null ? null : await knownGrant(envelope.ucan).catch(() => null);
+      if (grant === null) continue;
+      const list = this.baseGrants.get(r.to) ?? [];
+      list.push({ ...grant, role: r.role, cid: r.cid, bytes });
+      this.baseGrants.set(r.to, list);
+    }
+  }
+
+  /**
+   * The newest grant the base delivered to `did`, for the role the log gives
+   * it now, whose chain still holds, as a delivery: what the gate sends a device it refuses for a revoked or
+   * removed chain, so it comes back on it.
+   */
+  private freshGrantFor(did: Did): Uint8Array | undefined {
+    const state = this.stateNow;
+    if (state === null || !state.members.has(did) || state.removed.has(did)) return undefined;
+    const role = roleOf(state, did);
+    const list = this.baseGrants.get(did) ?? [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      const grant = list[i]!;
+      // Only one for the role the log gives it now: an older one would take its role back.
+      if (grant.role === role && this.chainsHold(grant.chains)) return grant.bytes;
+    }
+    return undefined;
   }
 
   /** A grant delivered to this device since it opened, newer than the one it presents. */
@@ -2426,13 +2573,39 @@ export class Workspace {
       }
     }
     // A grant whose key is not this workspace's would leave the folder unopenable: never taken up.
-    const fresh = found
-      .filter((d) => d.resource === this.resource && b4a.equals(d.key, this.k0) && !d.chains.some((c) => c.some((x) => this.revoked.isRevoked(x.cid))))
-      .at(-1);
+    const fresh = found.filter((d) => d.resource === this.resource && b4a.equals(d.key, this.k0) && this.chainsHold(d.chains)).at(-1);
     if (!fresh || this.closed) return false;
+    return this.adoptGrant(fresh);
+  }
+
+  /**
+   * A grant a refusing peer sent this device (see the gate's `refusal`):
+   * taken up only if it is addressed here, verifies to the root, carries this
+   * workspace's key, and its chains hold; then this device presents it.
+   */
+  private async takeUpOffered(bytes: Uint8Array): Promise<void> {
+    if (this.closed || this.root !== null) return;
+    const envelope = decodeDelivery(bytes);
+    if (envelope === null || envelope.recipient !== this.did) return;
+    const next = this.takingUp.then(async () => {
+      try {
+        const consumed = await consumeEnvelope(envelope, this.did, this.identitySecretKey, this.rootDid);
+        if (consumed.resource !== this.resource || !b4a.equals(consumed.key, this.k0) || !this.chainsHold(consumed.chains)) return false;
+        return this.closed ? false : await this.adoptGrant(consumed);
+      } catch {
+        return false;
+      }
+    });
+    this.takingUp = next.catch(() => false);
+    if (await next) this.askToWriteInBackground();
+  }
+
+  /** Present `fresh` from now on, and keep it in the folder. True when it differs from what this device presented. */
+  private async adoptGrant(fresh: { key: Uint8Array; chains: Awaited<ReturnType<typeof readChains>> }): Promise<boolean> {
     const ucan = chainContainer(fresh.chains.flat());
     if (b4a.equals(ucan, this.membership())) return false;
     this.membershipOverride = ucan;
+    this.presentAtGate?.(ucan);
     const bundle: Bundle = await readBundleFolder(this.folder);
     bundle.envelopes.push({ recipient: this.did, resource: this.resource, ucan, wrappedKey: wrap(fresh.key, publicKeyFromDid(this.did)) });
     await writeBundleFolder(bundle, this.folder);
@@ -2724,7 +2897,7 @@ export class Workspace {
     try {
       await admitMember(this.base, signer, this.rootDid, did, role);
       // The live carrier, after the record: the log takes a grant only for a member.
-      if (envelope) await deliverGrant(this.base, envelope);
+      if (envelope) await this.deliver(envelope);
     } finally {
       this.delivering.delete(did);
     }

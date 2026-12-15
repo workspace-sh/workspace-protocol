@@ -214,7 +214,9 @@ gives exactly the role the log gives that member at that point, and its issuer
 manages and reaches that role. A member's device takes up the newest grant
 addressed to it, from the base or, for a workspace made before deliveries
 moved, from the key delivery log, and only one sealed with the workspace's
-key. The key delivery log still carries revocation blocks (below).
+key and whose chains still hold. The root's device publishes each delivery
+on the key delivery log as well, for members on builds that read only that
+log, and the log still carries revocation blocks (below).
 
 #### Properties shared by both carriers
 
@@ -461,9 +463,17 @@ authority, and every member holds it:
 - **The gate refuses on it.** Each device reads from its copy of the log who is
   removed: the member, and every device that member had vouched for. Its
   connection gate refuses those devices whatever their delegations say, and
-  ends their open connections as the record arrives, as it does for a
-  revocation. Removing is also what the Owner's device does, alongside its
-  `/ucan/revoke`.
+  any device whose chain passes through one of them (a grant a removed
+  Manager made, before or after its removal), and ends their open connections
+  as the record arrives, as it does for a revocation. Removing is also what
+  the Owner's device does, alongside its `/ucan/revoke`.
+- **Members downstream are regranted.** A member whose grant was made by
+  the removed or revoked member is cut off with it. The Owner's device, or
+  another Admin's, sees that member's newest grant no longer holds and
+  delivers a fresh one in the log; a gate refusing the member sends it that
+  grant with the refusal, and the member checks it (addressed to it, chained
+  to the root, sealed with the workspace's key, every link still holding)
+  before presenting it.
 - **The removed device is told why.** The refusing side sends the signed
   invocation the record carries. The device believes it only if it is a valid
   removal, chained to this workspace's root, of itself or of the member that

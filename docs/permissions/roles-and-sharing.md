@@ -81,8 +81,10 @@ device checks it in `apply` against the same rule.
 
 - **Removing someone** is a `remove` record (an invocation of
   `/workspace/manage/members/remove`). Every member's connection gate refuses
-  a device the log has removed, and every device that member vouched for, and
-  ends their open connections once the record reaches it. The refusing device
+  a device the log has removed, every device that member vouched for, and any
+  device whose grant passes through someone removed (a removed Manager or
+  Admin lets nobody in, whatever it delegated), and ends their open
+  connections once the record reaches it. The refusing device
   sends the signed invocation as its reason, and the removed device believes it
   only if it is a valid removal of itself (or of the member that vouched for
   it) by someone its own copy of the log says may make it. Admitting the person
@@ -109,6 +111,14 @@ device checks it in `apply` against the same rule.
   that sees a member whose newest grant is not for the role the log gives it
   delivers one ("regrant on sight"). A Viewer's or Manager's grant a Manager
   seals itself, from its own chain.
+- **Grants that stop holding.** Removing or revoking an Admin or Manager cuts
+  off every grant it made, since each passes through it. The same on-sight
+  check repairs them: a member whose newest grant was revoked, or passes
+  through someone removed, gets a fresh one from the Owner's device (straight
+  from the root) or another Admin's. The Owner's device acts first, an Admin's
+  a moment later, and each reads the log again just before it delivers. A gate
+  that refuses such a member sends the fresh grant with the refusal, so the
+  member comes back on it without reaching the log first.
 
 Taking access back is forward-only: the person receives no new changes and
 cannot write again, but whatever reached their device before is theirs, as it

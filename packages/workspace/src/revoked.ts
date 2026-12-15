@@ -139,6 +139,19 @@ export class RevokedMembers {
     await this.judge?.(container);
   }
 
+  /** The newest grant delivered in the log to a DID whose chain still holds, as a delivery's bytes; set once the workspace has a base. */
+  private offer: ((did: Did) => Uint8Array | undefined) | null = null;
+
+  /** How the gate finds a fresh grant to send a device it refuses for a revoked or removed chain. */
+  offerGrantsWith(offer: (did: Did) => Uint8Array | undefined): void {
+    this.offer = offer;
+  }
+
+  /** A fresh grant for `did`, if the log holds one whose chain still holds. */
+  freshGrant(did: Did): Uint8Array | undefined {
+    return this.offer?.(did);
+  }
+
   /** How the gate reads the log's removals again before it decides; set once the workspace has a base. */
   followRemovals(read: () => Promise<void>): void {
     this.readRemovals = read;
@@ -192,6 +205,11 @@ export class RevokedMembers {
     const readable = log.contiguousLength ?? log.length;
     if (readable <= this.cursor) return;
     await this.refresh();
+  }
+
+  /** How many revocations have been read: a change in it is a change in which chains hold. */
+  revokedCount(): number {
+    return this.revocations.size;
   }
 
   /** The revocation of the delegation with this CID, if one has been read. */

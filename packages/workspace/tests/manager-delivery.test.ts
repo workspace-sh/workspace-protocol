@@ -24,6 +24,7 @@ import {
 import {
   consumeBundle,
   createEnvelope,
+  presentMembership,
   principalFromSeed,
   publishDelivery,
   readBundleFolder,
@@ -378,5 +379,63 @@ test('a workspace made before deliveries moved into the base: a grant on the roo
     await until('Eve to take up the grant and write', () => eve.writable);
     assert.deepEqual(await leaves(eve), [{ cmd: '/workspace/files', by: owner.rootDid }]);
     await Promise.all(all.slice(1).map((w) => w.close()));
+  });
+});
+
+test('a Manager another Admin removed lets nobody in: a grant it makes for a new device is refused at every gate', async () => {
+  await inFolder(async (folder) => {
+    const { net, owner, ada, max, bob, all } = await team(folder);
+    const zed = seed(65);
+    const { manifest } = await readBundleFolder(folder);
+    const { mine } = await consumeBundle(await readBundleFolder(folder), owner.did, keyPairFromSeed(OWNER_S).secretKey);
+    const minted = await createEnvelope({ did: did(zed), resource: mine!.resource, key: mine!.key, role: 'viewer' }, await principalFromSeed(MAX_S), max.membership());
+    const zedAt = async (gate: Did) =>
+      net.gates.get(gate)!.verify(
+        publicKeyFromDid(did(zed)),
+        await presentMembership({ self: await principalFromSeed(zed), membership: minted.ucan, rootDid: manifest.rootDid, remotePublicKey: publicKeyFromDid(gate) }),
+      );
+    assert.equal(await zedAt(owner.did), true, 'while the Manager is a member, what it grants holds');
+
+    // Removed by an Admin: no `/ucan/revoke` (the root issued its delegation), only the log's record.
+    await ada.revokeMember(max.did);
+    assert.deepEqual(owner.revokedMembers(), []);
+    await until('every gate to refuse what the removed Manager granted', async () => !(await zedAt(owner.did)) && !(await zedAt(bob.did)));
+    const late = await createEnvelope({ did: did(seed(66)), resource: mine!.resource, key: mine!.key, role: 'viewer' }, await principalFromSeed(MAX_S), max.membership());
+    assert.equal(
+      await net.gates.get(owner.did)!.verify(
+        publicKeyFromDid(did(seed(66))),
+        await presentMembership({ self: await principalFromSeed(seed(66)), membership: late.ucan, rootDid: manifest.rootDid, remotePublicKey: publicKeyFromDid(owner.did) }),
+      ),
+      false,
+      'nor one it makes after',
+    );
+    await Promise.all(all.map((w) => w.close()));
+  });
+});
+
+test('the Owner revokes an Admin: a member that Admin regranted is regranted on sight from the root, and comes back on the grant its refusal carries', async () => {
+  await inFolder(async (folder) => {
+    const { net, owner, ada, max, eve, all } = await team(folder);
+    await ada.setMemberRole(eve.did, 'editor');
+    await until('Eve to hold the Admin’s grant', async () => (await leaves(eve))[0]?.by === ada.did);
+    assert.equal(await net.meet(owner.did, eve.did), true);
+
+    // Eve is cut off as it happens: she gets her new grant from a gate that refuses her, not from the log.
+    cutOff(eve.did);
+    await owner.revokeMember(ada.did);
+    assert.equal(await net.meet(max.did, eve.did), false, 'a chain through the revoked Admin is refused');
+    await until(
+      'Eve to be let in on a grant from the root',
+      async () => {
+        if (await net.meet(owner.did, eve.did, (why) => why.forEach((w) => net.gates.get(eve.did)!.onRefused!(publicKeyFromDid(owner.did), w)))) return true;
+        await new Promise((r) => setTimeout(r, 100));
+        return false;
+      },
+      10_000,
+    );
+    assert.deepEqual(await leaves(eve), [{ cmd: '/workspace/files', by: owner.rootDid }]);
+    assert.equal(await net.meet(max.did, eve.did), true);
+    await reconnect(eve.did);
+    await Promise.all(all.map((w) => w.close()));
   });
 });
