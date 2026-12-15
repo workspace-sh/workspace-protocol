@@ -249,6 +249,20 @@ would replace.
    unwraps K0, then joins as a device with a grant: topic, gate, welcome —
    the identical tail.
 
+**Invites to a path.** An invite may name a folder (ending `/`) or a file:
+`createInvite({ role, path })`. Its policy pins `.path` as it pins `.role`,
+and the claim names both. Its maker must be a Manager or above on that path,
+at the role it gives (never Admin), so a Manager given `Projects/` invites to
+`Projects/` and nowhere else, and never to the whole workspace. The log
+keeps the invite with its path, `listInvites` shows it, and taking it back
+names it, which a Manager given that path alone needs to sign. A device
+answers the claim only where it reaches that role on that path. It admits
+the joiner as a member of that path alone (`scoped`, the admission naming the
+path), shares the path with it, and sends that grant as the envelope: the
+joiner opens the workspace with it, holding no root key. Requests to join
+stay whole-workspace. A member given paths alone links its other devices as
+any member does once it writes, and each path key it holds is boxed to them.
+
 No code is compared, and that is the difference between being invited and
 asking: possession of the seed is the whole claim. Without it there is no
 invocation to sign. Taking an invite back is a `/ucan/revoke` of its

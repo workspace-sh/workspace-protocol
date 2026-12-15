@@ -54,6 +54,9 @@ import type {
   WsRevokeInviteResult,
   WsRevokedMembersResult,
   WsListMembersResult,
+  WsGroupResult,
+  WsListGroupsResult,
+  WireGroup,
   WsAuthoredEntriesResult,
   WsDeviceNamesResult,
   WsCertificateResult,
@@ -298,13 +301,14 @@ export class RemoteWorkspace {
   }
 
   /** Append an entry to the workspace's data log (sealed under K0_org). */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[] } = {}): Promise<void> {
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[]; group?: string } = {}): Promise<void> {
     await this.rpc({
       method: 'wsWrite',
       handle: this.handle,
       entryHex: bytesToHex(entry),
       ...(opts.paths ? { paths: [...opts.paths] } : {}),
       ...(opts.readers ? { readers: [...opts.readers] } : {}),
+      ...(opts.group !== undefined ? { group: opts.group } : {}),
     });
   }
 
@@ -404,7 +408,7 @@ export class RemoteWorkspace {
    * mints a new one rather than reopening an old one.
    */
   async createInvite(
-    opts: { uses?: number; expiresInMs?: number; label?: string; role?: Role } = {},
+    opts: { uses?: number; expiresInMs?: number; label?: string; role?: Role; path?: string } = {},
   ): Promise<WsCreateInviteResult> {
     return (await this.rpc({
       method: 'wsCreateInvite',
@@ -413,6 +417,7 @@ export class RemoteWorkspace {
       ...(opts.expiresInMs === undefined ? {} : { expiresInMs: opts.expiresInMs }),
       ...(opts.label === undefined ? {} : { label: opts.label }),
       ...(opts.role === undefined ? {} : { role: opts.role }),
+      ...(opts.path === undefined ? {} : { path: opts.path }),
     })) as WsCreateInviteResult;
   }
 
@@ -454,9 +459,19 @@ export class RemoteWorkspace {
     await this.rpc({ method: 'wsUnshareWithMember', handle: this.handle, path, memberDid });
   }
 
+  /** Take a folder or file back from a group. */
+  async unshareWithGroup(path: string, group: string): Promise<void> {
+    await this.rpc({ method: 'wsUnshareWithGroup', handle: this.handle, path, group });
+  }
+
+  /** Give a folder (ending `/`) or a file to a group, at a role. */
+  async shareWithGroup(path: string, group: string, role: 'manager' | 'editor' | 'viewer'): Promise<void> {
+    await this.rpc({ method: 'wsShareWithGroup', handle: this.handle, path, group, role });
+  }
+
   /** Who holds a path, at what role, and through what: `workspace`, or the path of the grant that gives it. */
-  async holdersOf(path: string): Promise<Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string }>> {
-    return ((await this.rpc({ method: 'wsHoldersOf', handle: this.handle, path })) as { holders: Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string }> }).holders;
+  async holdersOf(path: string): Promise<Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string; group?: string }>> {
+    return ((await this.rpc({ method: 'wsHoldersOf', handle: this.handle, path })) as { holders: Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string; group?: string }> }).holders;
   }
 
   /** Allow or refuse relays for this workspace. Admin-only. Every member's device follows it once it has synced. */
@@ -483,6 +498,40 @@ export class RemoteWorkspace {
   async listMembers(): Promise<WireMember[]> {
     const result = (await this.rpc({ method: 'wsListMembers', handle: this.handle })) as WsListMembersResult;
     return result.members;
+  }
+
+  /** Make a group; returns its id. The Owner's, an Admin's or a Manager's device. */
+  async createGroup(name: string): Promise<string> {
+    const r = (await this.rpc({ method: 'wsGroup', handle: this.handle, op: 'create', name })) as WsGroupResult;
+    return r.id!;
+  }
+
+  async renameGroup(id: string, name: string): Promise<void> {
+    await this.rpc({ method: 'wsGroup', handle: this.handle, op: 'rename', id, name });
+  }
+
+  /** Put a member in a group. Needs reach over every role the group holds. */
+  async addToGroup(id: string, did: string): Promise<void> {
+    await this.rpc({ method: 'wsGroup', handle: this.handle, op: 'add', id, did });
+  }
+
+  /** Take a member out of a group. Needs reach over every role the group holds. */
+  async removeFromGroup(id: string, did: string): Promise<void> {
+    await this.rpc({ method: 'wsGroup', handle: this.handle, op: 'remove', id, did });
+  }
+
+  async deleteGroup(id: string): Promise<void> {
+    await this.rpc({ method: 'wsGroup', handle: this.handle, op: 'delete', id });
+  }
+
+  /** Give a group a role on the workspace, or none (null). */
+  async setGroupRole(id: string, role: Role | null): Promise<void> {
+    await this.rpc({ method: 'wsGroup', handle: this.handle, op: 'role', id, role });
+  }
+
+  /** The workspace's groups. */
+  async listGroups(): Promise<WireGroup[]> {
+    return ((await this.rpc({ method: 'wsListGroups', handle: this.handle })) as WsListGroupsResult).groups;
   }
 
   /** Hear a request arrive: both nonces are in, so it has a code to show. */

@@ -74,6 +74,10 @@ test('an Admin’s delegation admits as the root does, and each admission counts
   const { admin } = await admitted();
   const ada = new Uint8Array(32).fill(6);
   const { ucan } = await createEnvelope({ did: didFromSeed(ada), resource: 'workspace://v1/test', key: K, role: 'admin' }, await principalFromSeed(ROOT));
+  // Its delegation alone admits nobody: the log must have admitted Ada, as an Admin.
+  await admitMember(admin, { principal: await principalFromSeed(ada), membership: ucan }, ROOT_DID, didFromSeed(EVE));
+  assert.equal(membership(await systemRecords(admin)).members.has(didFromSeed(EVE)), false);
+  await admitMember(admin, await asRoot(), ROOT_DID, didFromSeed(ada), 'admin');
   await admitMember(admin, { principal: await principalFromSeed(ada), membership: ucan }, ROOT_DID, didFromSeed(EVE));
   assert.equal(membership(await systemRecords(admin)).members.has(didFromSeed(EVE)), true);
   // Removed, then the old admission copied into the log again: it does not let Eve back.

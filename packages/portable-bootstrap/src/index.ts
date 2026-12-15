@@ -328,7 +328,11 @@ export interface ConsumedEnvelope {
   key: Uint8Array;
   /** The membership, checked: one chain from the root to this peer per command, each root first. */
   chains: Delegated[][];
-  /** The commands it grants, e.g. `/workspace/files`. */
+  /**
+   * The commands it grants on the whole workspace, e.g. `/workspace/files`.
+   * A chain a policy limits (to a folder, say) grants its command only where
+   * each invocation's arguments meet the policy, and isn't listed here.
+   */
   commands: string[];
 }
 
@@ -417,10 +421,14 @@ export async function consumeEnvelope(
     if (leaf.audience !== selfDid) {
       throw new Error(`envelope UCAN audience mismatch: expected ${selfDid}, got ${leaf.audience}`);
     }
+    // Each policy limits what an invocation may name (a path, a role); a grant
+    // received has no arguments to hold it to, so its chain is checked without
+    // them, and each invocation it later makes is checked with its own.
     const validation = await checkChain(chain, {
       holder: selfDid,
       subject: rootDid,
       cmd: leaf.cmd,
+      policies: false,
       ...(opts.now !== undefined ? { now: opts.now } : {}),
     });
     if (!validation.ok) {
@@ -432,7 +440,7 @@ export async function consumeEnvelope(
     resource: envelope.resource,
     key,
     chains,
-    commands: chains.map((c) => c.at(-1)!.cmd),
+    commands: chains.filter((c) => c.every((d) => d.policy.length === 0)).map((c) => c.at(-1)!.cmd),
   };
 }
 
