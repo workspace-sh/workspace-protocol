@@ -8,6 +8,7 @@ import { createEnvelope, delegateEnvelope, principalFromSeed, workspaceIdForRoot
 
 import { type Signer, admitMember, askToWrite, baseDataLog, bindPerson, cleanDeviceName, DEVICE_NAME_MAX, deviceNames, membership, authorship, nameDevice, people, removeMember, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply } from '../src/base.ts';
 import { fakeBases } from './fake-base.ts';
+import { openedText, sealedEntry } from './signers.ts';
 
 const K = new Uint8Array(32).fill(9);
 const BOB = new Uint8Array(32).fill(2);
@@ -86,16 +87,16 @@ test('an Admin’s delegation admits as the root does, and each admission counts
 test('each data block is kept with the writer whose log it came from', async () => {
   const { admin, device, bob } = await admitted();
   await askToWrite(device, bob, ROOT_DID, undefined);
-  await baseDataLog(admin).append(new TextEncoder().encode('{"from":"admin"}'));
+  await baseDataLog(admin).append(sealedEntry('{"from":"admin"}'));
   await device.update();
-  await baseDataLog(device).append(new TextEncoder().encode('{"from":"bob"}'));
+  await baseDataLog(device).append(sealedEntry('{"from":"bob"}'));
   await admin.update();
 
   const read = [await admin.get(0), await admin.get(1)].map(unwrapData);
   assert.deepEqual(read.map((r) => r.by), [admin.localWriterKey, device.localWriterKey]);
-  assert.deepEqual(read.map((r) => new TextDecoder().decode(r.bytes)), ['{"from":"admin"}', '{"from":"bob"}']);
-  // The Log the package reads gets the entry alone, as before.
-  assert.equal(new TextDecoder().decode(await baseDataLog(admin).get(1)), '{"from":"bob"}');
+  assert.deepEqual(read.map((r) => openedText(r.bytes)), ['{"from":"admin"}', '{"from":"bob"}']);
+  // The Log the package reads gets the entry alone (still sealed), as before.
+  assert.equal(openedText(await baseDataLog(admin).get(1)), '{"from":"bob"}');
 });
 
 test('a block kept before attribution reads as it was, unattributed', () => {
@@ -236,16 +237,16 @@ test('a binding and a name say where in the log they took effect, and a device c
   const person = didFromSeed(PERSON);
   const cert = await certificate(PERSON, didFromSeed(BOB));
   await nameDevice(device, 'Old Phone');
-  await baseDataLog(device).append(new TextEncoder().encode('before linking'));
+  await baseDataLog(device).append(sealedEntry('before linking'));
   await bindPerson(device, bob, ROOT_DID, person, cert, 'Bob');
-  await baseDataLog(device).append(new TextEncoder().encode('while linked'));
+  await baseDataLog(device).append(sealedEntry('while linked'));
 
   // Someone else cannot end Bob's binding, even signing as Bob over another log.
   await unbindPerson(admin, bob, ROOT_DID);
   assert.equal(people(await systemRecords(admin)).devices.size, 1);
 
   await unbindPerson(device, bob, ROOT_DID);
-  await baseDataLog(device).append(new TextEncoder().encode('after unlinking'));
+  await baseDataLog(device).append(sealedEntry('after unlinking'));
   const records = await systemRecords(admin);
   assert.equal(people(records).devices.size, 0);
   const { names, bindings } = authorship(records);

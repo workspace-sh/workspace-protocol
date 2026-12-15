@@ -21,7 +21,7 @@
 
 import b4a from 'b4a';
 
-import { open, publicKeyFromDid, seal, sha256, unwrap, wrap, type Did } from '@workspace.sh/p2p-runtime';
+import { open, publicKeyFromDid, seal, sha256, unwrap, wrap, type Did, type Log, type LogKey } from '@workspace.sh/p2p-runtime';
 
 export type KeyScope = { kind: 'root' } | { kind: 'path'; path: string } | { kind: 'group'; id: string };
 
@@ -42,11 +42,47 @@ export interface KeyRecord extends KeyRef {
   cid: string;
 }
 
-/** The key a document block was sealed under, and anything else its header says (kept, and ignored here). */
+/**
+ * A key made for one block and sealed to each of its readers: what an entry
+ * whose writer may only add (a form's answer) is sealed under, since an
+ * answerer holds no key of the table's (#186, step 4).
+ */
+export interface SealedTo {
+  sealedTo: Array<{ to: Did; box: string }>;
+}
+
+/**
+ * A document block's open header: the paths its entry touches (a move lists
+ * both ends; none means the workspace as a whole), and the key its entry is
+ * sealed under. Anything else a header says is kept, and ignored here: later
+ * steps add to it (#186).
+ */
 export interface BlockHeader {
-  key: KeyRef;
+  paths: string[];
+  key: KeyRef | SealedTo;
   [more: string]: unknown;
 }
+
+/** The most paths one block may name, and the longest path. */
+export const MAX_PATHS = 64;
+
+/** Whether `path` reads as a workspace path: relative, `/`-separated, with no empty, `.` or `..` part and nothing hidden in `.workspace`. */
+export function isWorkspacePath(path: unknown): path is string {
+  if (typeof path !== 'string' || path.length === 0 || path.length > MAX_PATH_CHARS || path.includes('\\') || path.includes('\0')) return false;
+  const parts = path.split('/');
+  // A folder may end with one `/`.
+  if (parts.at(-1) === '') parts.pop();
+  return parts.length > 0 && parts.every((p) => p !== '' && p !== '.' && p !== '..') && parts[0] !== '.workspace';
+}
+
+/** Whether a scope's key may seal what touches `path`: the root's covers everything, a folder's (ending `/`) what is under it, a file's itself. */
+export function scopeCovers(scope: KeyScope, path: string): boolean {
+  if (scope.kind === 'root') return true;
+  if (scope.kind === 'path') return scope.path.endsWith('/') ? path.startsWith(scope.path) || `${path}/` === scope.path : path === scope.path;
+  return false;
+}
+
+const isSealedTo = (k: BlockHeader['key']): k is SealedTo => 'sealedTo' in k;
 
 const KEY_BYTES = 32;
 const ID_CONTEXT = b4a.from('workspace.sh content key id v1\0');
@@ -211,9 +247,20 @@ const SEALED = 0xb1;
 const MAX_HEADER_BYTES = 16 * 1024;
 
 /** A document entry sealed under `key`, with a header naming it. */
-export function sealBlock(entry: Uint8Array, ref: KeyRef, key: Uint8Array): Uint8Array {
-  const header = b4a.from(JSON.stringify({ key: ref } satisfies BlockHeader));
-  const body = seal(entry, key);
+export function sealBlock(entry: Uint8Array, ref: KeyRef, key: Uint8Array, paths: readonly string[] = []): Uint8Array {
+  return block({ paths: [...paths], key: ref }, seal(entry, key));
+}
+
+/** A document entry sealed under a fresh key, boxed to each of `readers` alone. */
+export function sealBlockTo(entry: Uint8Array, readers: readonly Did[], paths: readonly string[], random: (n: number) => Uint8Array): Uint8Array {
+  if (readers.length === 0 || readers.length > MAX_BOXES) throw new Error('an entry sealed to its readers needs between 1 and 256 of them');
+  const key = random(KEY_BYTES);
+  const sealedTo = readers.map((to) => ({ to, box: b4a.toString(wrap(key, publicKeyFromDid(to)), 'base64') }));
+  return block({ paths: [...paths], key: { sealedTo } }, seal(entry, key));
+}
+
+function block(head: BlockHeader, body: Uint8Array): Uint8Array {
+  const header = b4a.from(JSON.stringify(head));
   const out = new Uint8Array(5 + header.length + body.length);
   out[0] = SEALED;
   new DataView(out.buffer, out.byteOffset).setUint32(1, header.length);
@@ -229,23 +276,93 @@ export function readBlock(bytes: Uint8Array): { header: BlockHeader; sealed: Uin
   if (length > MAX_HEADER_BYTES || 5 + length > bytes.length) return null;
   try {
     const header = JSON.parse(b4a.toString(bytes.subarray(5, 5 + length))) as Record<string, unknown>;
-    const key = readKeyRef(header.key);
+    if (typeof header !== 'object' || header === null) return null;
+    const key = readKeyRef(header.key) ?? readSealedTo(header.key);
     if (key === null) return null;
-    return { header: { ...header, key }, sealed: bytes.subarray(5 + length) };
+    const paths = header.paths ?? [];
+    if (!Array.isArray(paths) || paths.length > MAX_PATHS || !paths.every(isWorkspacePath)) return null;
+    return { header: { ...header, paths: paths as string[], key }, sealed: bytes.subarray(5 + length) };
   } catch {
     return null;
   }
 }
 
-/** A block's entry, opened with this device's keys, or null when it holds no key for it (or it isn't a sealed block). */
-export function openBlock(bytes: Uint8Array, ring: Keyring): Uint8Array | null {
+function readSealedTo(v: unknown): SealedTo | null {
+  if (typeof v !== 'object' || v === null) return null;
+  const boxes = readBoxes((v as Record<string, unknown>).sealedTo);
+  if (boxes === null || boxes.some((b) => !('to' in b))) return null;
+  return { sealedTo: boxes as SealedTo['sealedTo'] };
+}
+
+/**
+ * A block's entry, opened with this device's keys (and, for one sealed to its
+ * readers, `selves`' secret keys), or null when it holds no key for it or it
+ * isn't a sealed block.
+ */
+export function openBlock(bytes: Uint8Array, ring: Keyring, selves: ReadonlyArray<{ did: Did; secretKey: Uint8Array }> = []): Uint8Array | null {
   const block = readBlock(bytes);
   if (block === null) return null;
-  const key = ring.get(block.header.key);
+  const ref = block.header.key;
+  let key: Uint8Array | null = null;
+  if (isSealedTo(ref)) {
+    for (const b of ref.sealedTo) {
+      const self = selves.find((s) => s.did === b.to);
+      if (!self) continue;
+      try {
+        key = unwrap(b4a.from(b.box, 'base64'), self.secretKey);
+        break;
+      } catch {
+        key = null;
+      }
+    }
+  } else {
+    key = ring.get(ref);
+  }
   if (key === null) return null;
   try {
     return open(block.sealed, key);
   } catch {
     return null;
   }
+}
+
+/**
+ * A log whose blocks are sealed under a content key on the way in and opened
+ * on the way out (blob chunks, #186). A block this device holds no key for
+ * throws on `get`, which a blob read reports as content it can't open.
+ */
+export function contentLog(log: Log, keys: { seal(block: Uint8Array): Promise<Uint8Array>; open(block: Uint8Array): Promise<Uint8Array | null> }): Log {
+  return {
+    get key(): LogKey {
+      return log.key;
+    },
+    get writable(): boolean {
+      return log.writable;
+    },
+    get length(): number {
+      return log.length;
+    },
+    get unshared(): number | undefined {
+      return log.unshared;
+    },
+    get contiguousLength(): number | undefined {
+      return log.contiguousLength;
+    },
+    async append(block: Uint8Array): Promise<number> {
+      return log.append(await keys.seal(block));
+    },
+    async get(index: number): Promise<Uint8Array> {
+      const opened = await keys.open(await log.get(index));
+      if (opened === null) throw new Error('this device holds no key for that content');
+      return opened;
+    },
+    on(event: 'append', cb: () => void): () => void {
+      return log.on(event, cb);
+    },
+    close(): Promise<void> {
+      return log.close();
+    },
+    ...(log.keepDownloaded ? { keepDownloaded: (cb: () => void) => log.keepDownloaded!(cb) } : {}),
+    ...(log.catchUp ? { catchUp: () => log.catchUp!() } : {}),
+  };
 }

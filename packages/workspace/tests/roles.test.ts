@@ -7,7 +7,7 @@ import b4a from 'b4a';
 import { didFromSeed } from '@workspace.sh/p2p-runtime';
 import { chainFor, invocationContainer, invoke, readChains } from '@workspace.sh/ucan-boundary';
 
-import { ROOT_DID, asRoot, linked, member } from './signers.ts';
+import { ROOT_DID, asRoot, linked, member, sealedEntry } from './signers.ts';
 
 import { admitMember, askToWrite, baseDataLog, membership, roleOf, setRole, systemRecords, vouchForDevice, workspaceApply, JOIN, type Role } from '../src/base.ts';
 import { fakeBases } from './fake-base.ts';
@@ -65,7 +65,7 @@ test('a viewer made an editor asks to write and writes', async () => {
   await device.update();
   assert.equal(await ask(device, BOB), true);
   assert.equal(device.writable, true);
-  await baseDataLog(device).append(new TextEncoder().encode('{"from":"bob"}'));
+  await baseDataLog(device).append(sealedEntry('{"from":"bob"}'));
   await admin.update();
   assert.equal(admin.length, 1);
 });

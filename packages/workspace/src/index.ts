@@ -35,7 +35,7 @@ const sodium = sodiumModule as any;
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
 import { appendKey, keyRecords } from './base.ts';
-import { boxTo, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, type Keyring } from './keys.ts';
+import { boxTo, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, sealBlockTo, type Keyring } from './keys.ts';
 import { admitMember, answeringDevices, askToWrite, isRole, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
@@ -966,7 +966,7 @@ export class Workspace {
     this.dataLog = baseDataLog(args.base);
     this.identitySecretKey = args.identitySecretKey;
     this.keyDeliveryLog = args.keyDeliveryLog;
-    this.blobLog = args.blobLog;
+    this.blobLog = args.blobLog === null ? null : contentLog(args.blobLog, this.blobKeys);
     this.manifestBlobKey = args.manifestBlobKey;
     this.root = args.root;
     this.rootKeyPair = args.rootKeyPair;
@@ -2295,13 +2295,28 @@ export class Workspace {
   /** This device's keyring, and the system view's length it was opened at. */
   private ring: { at: number; ring: Keyring } | null = null;
 
+  /** Who this device opens boxes as: itself, and the root when it holds the root key. */
+  private selves(): Array<{ did: Did; secretKey: Uint8Array }> {
+    const selves = [{ did: this.did, secretKey: this.identitySecretKey }];
+    if (this.rootKeyPair !== null && this.rootDid !== this.did) selves.push({ did: this.rootDid, secretKey: this.rootKeyPair.secretKey });
+    return selves;
+  }
+
+  /** How blob chunks are sealed under the content key and opened (#186): the workspace root's key, for now every blob's. */
+  private readonly blobKeys = {
+    seal: async (chunk: Uint8Array): Promise<Uint8Array> => {
+      const current = (await this.keyring()).current(ROOT_SCOPE);
+      if (current === null) throw new Error(NO_CONTENT_KEY_YET);
+      return sealBlock(chunk, current.ref, current.key);
+    },
+    open: async (block: Uint8Array): Promise<Uint8Array | null> => openBlock(block, await this.keyring()),
+  };
+
   /** The content keys this device holds, opened from the system view's key records (cached until the view grows). */
   private async keyring(): Promise<Keyring> {
     const at = this.base.systemLength;
     if (this.ring !== null && this.ring.at === at) return this.ring.ring;
-    const selves = [{ did: this.did, secretKey: this.identitySecretKey }];
-    if (this.rootKeyPair !== null && this.rootDid !== this.did) selves.push({ did: this.rootDid, secretKey: this.rootKeyPair.secretKey });
-    const ring = openKeyring(keyRecords(await systemRecords(this.base)), selves);
+    const ring = openKeyring(keyRecords(await systemRecords(this.base)), this.selves());
     this.ring = { at, ring };
     return ring;
   }
@@ -3210,12 +3225,25 @@ export class Workspace {
   // Data
   // -------------------------------------------------------------------------
 
-  /** Append an entry to the workspace's data log (sealed under K0_org). */
-  async write(entry: Uint8Array): Promise<void> {
-    // Sealed under the workspace root's content key: K0 alone opens no document (#186).
-    const current = (await this.keyring()).current(ROOT_SCOPE);
-    if (current === null) throw new Error(NO_CONTENT_KEY_YET);
-    await this.dataLog.append(sealBlock(entry, current.ref, current.key));
+  /**
+   * Append an entry to the workspace's data log, sealed under a content key
+   * (#186). `paths` are what it touches (a move: both ends); none means the
+   * workspace as a whole. Every device drops a block whose writer can't edit
+   * all of them. With `readers`, the entry is only added, never read back by
+   * its writer: it is sealed under a key made for it and boxed to each reader
+   * (a form's answer), and its writer needs only to add on its paths.
+   */
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[] } = {}): Promise<void> {
+    const paths = opts.paths ?? [];
+    if (!paths.every(isWorkspacePath)) throw new Error('a document entry names a path that isn’t one in a workspace');
+    if (opts.readers) {
+      await this.dataLog.append(sealBlockTo(entry, opts.readers, paths, randomBytesOf));
+    } else {
+      // The workspace root's content key, for now every document's: K0 alone opens none.
+      const current = (await this.keyring()).current(ROOT_SCOPE);
+      if (current === null) throw new Error(NO_CONTENT_KEY_YET);
+      await this.dataLog.append(sealBlock(entry, current.ref, current.key, paths));
+    }
     this.scheduleFlush();
   }
 
@@ -3287,11 +3315,12 @@ export class Workspace {
       : (this.dataLog.contiguousLength ?? this.dataLog.length);
     const out: Array<{ bytes: Uint8Array; by?: LogKey }> = [];
     const ring = await this.keyring();
+    const selves = this.selves();
     // An entry sealed under a key this device doesn't hold is left out and counted, never handed on as bytes.
     let unreadable = 0;
     for (let i = 0; i < readable; i++) {
       const { bytes, by } = unwrapData(await this.base.get(i));
-      const entry = openBlock(bytes, ring);
+      const entry = openBlock(bytes, ring, selves);
       if (entry === null) unreadable++;
       else out.push({ bytes: entry, ...(by === undefined ? {} : { by }) });
     }
@@ -3448,7 +3477,7 @@ export class Workspace {
     if (this.blobLog !== null && this.blobLog.key === key) return this.blobLog;
     let log = this.otherBlobLogs.get(key);
     if (log === undefined) {
-      log = encryptedLog(await this.runtime.openLog(key), this.k0);
+      log = contentLog(encryptedLog(await this.runtime.openLog(key), this.k0), this.blobKeys);
       this.otherBlobLogs.set(key, log);
     }
     return log;
@@ -3986,6 +4015,13 @@ async function isDirectory(path: string): Promise<boolean> {
 
 function randomSeed(): Uint8Array {
   return randomBytes32();
+}
+
+/** `n` random bytes, from sodium (see randomBytes32). */
+function randomBytesOf(n: number): Uint8Array {
+  const b = b4a.alloc(n);
+  sodium.randombytes_buf(b);
+  return b;
 }
 
 function randomBytes32(): Uint8Array {
