@@ -73,10 +73,47 @@ Rules:
 ## Changing access
 
 Access can be changed or taken back at any time, by anyone who could have
-given it. Taking access back is forward-only: the person receives no new
-changes and cannot write again, but whatever reached their device before is
-theirs, as it would be after leaving a shared Dropbox folder. Apps say so in
-those words when access is taken back. The mechanisms are
+given it, from their own device, whether or not the Owner's device is online:
+the Owner for anyone, an Admin for anyone but the Owner, a Manager for
+Managers, Collaborators and Viewers (Levels rule 3). Each change is a record
+in the workspace's log, carrying the UCAN invocation that makes it, and every
+device checks it in `apply` against the same rule.
+
+- **Removing someone** is a `remove` record (an invocation of
+  `/workspace/manage/members/remove`). Every member's connection gate refuses
+  a device the log has removed, and every device that member vouched for, and
+  ends their open connections once the record reaches it. The refusing device
+  sends the signed invocation as its reason, and the removed device believes it
+  only if it is a valid removal of itself (or of the member that vouched for
+  it) by someone its own copy of the log says may make it. Admitting the person
+  again, a later `member` record, lets the same devices back in on the grants
+  they already hold. On the Owner's device, removing also revokes the person's
+  delegations with `/ucan/revoke`, as before.
+
+  The record, not UCAN revocation, is what removes, because
+  [UCAN Revocation](https://github.com/ucan-wg/revocation) (1.0.0-rc.1) lets
+  only an issuer in a delegation's chain revoke it: an Admin can't revoke a
+  membership the root delegated, and a Manager can't revoke one an Admin did.
+  The log is the authority every member already holds and checks alike.
+- **Changing a role** is a `role` record, then a fresh grant for the new role,
+  delivered in the log as a `deliver` record (the sealed envelope the key
+  delivery log used to carry), which the member's device takes up and presents
+  from then on. Admitting someone is the same pair: a `member` record, then
+  their grant. The log takes a grant only for a current member, for the role
+  it gives that member at that point, from someone who manages and reaches that
+  role, sealed with the workspace's key.
+- **A grant a Manager can't make.** A Manager's delegations don't cover
+  `/workspace/files`, so it can't seal a Collaborator's grant (nor an
+  Admin's). When it makes someone a Collaborator, the record stands, since the
+  log is the authority for the role, and the next Admin's or Owner's device
+  that sees a member whose newest grant is not for the role the log gives it
+  delivers one ("regrant on sight"). A Viewer's or Manager's grant a Manager
+  seals itself, from its own chain.
+
+Taking access back is forward-only: the person receives no new changes and
+cannot write again, but whatever reached their device before is theirs, as it
+would be after leaving a shared Dropbox folder. Apps say so in those words when
+access is taken back. The mechanisms are
 [`permissions-model.md`](./permissions-model.md) § Revocation.
 
 ## How each rule is enforced
@@ -126,9 +163,10 @@ grant covers, signed by the device using it, carrying the chain as proofs:
 | `/workspace/files/read/form` | `{share}` | a form link |
 | `/workspace/files/edit/add` | `{share, entry, digest}` | a form link, through the visitor's own key |
 | `/workspace/files/share` | `{share, scope, access, guest, expiresAt, updatedAt, meet?, grant?}` to record a link; `{share, updatedAt, revoke}` to turn it off | Collaborator, Admin |
-| `/workspace/manage/members/add`, `/remove`, `/role`, `/invite` | `{did, role?}` | Manager, Admin |
+| `/workspace/manage/members/add`, `/role`, `/invite` | `{did, role?}` | Manager, Admin, up to its own role |
+| `/workspace/manage/members/remove` | `{did, at}`: the `remove` record every member's gate refuses the device on | Manager, Admin, up to its own role |
 | `/workspace/manage/settings/relays` | `{allow, only?}` | Manager, Admin |
-| `/ucan/revoke` | `{revoke, path}` | an issuer in the revoked chain |
+| `/ucan/revoke` | `{revoke, path}` | an issuer in the revoked chain: the Owner's device for a membership the root gave, a member for a device it linked |
 
 A command covers the commands beneath it (`/workspace` covers every one), and
 an invocation is accepted only when every delegation in its chain admits its
@@ -373,15 +411,22 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
 - Grants for the whole workspace only, with no policy. Grants on a folder
   or file (a `.path` policy) are specified above, not built. Today the read
   and edit invocations come only from a link's guest, with `{share, path}`.
-- The SDK gives a member one of two roles: Collaborator (`editor`) or
-  Viewer. `invite`, invite links and `setMemberRole` take only those. An Admin
-  or Manager grant is made with `createEnvelope` in
-  `@workspace.sh/portable-bootstrap`. Only the Owner's device makes invite
-  links.
+- Managing from any Admin's or Manager's device: `invite`, `setMemberRole`,
+  `revokeMember` and `listMembers` in the SDK, each up to the device's own
+  role, with or without the Owner's device online. `invite` and
+  `setMemberRole` take any of the four roles. Invite links take Collaborator
+  or Viewer, and only the Owner's device makes them and answers requests to
+  join.
+- Grants delivered in the log (`deliver` records), which any Admin's or
+  Manager's device publishes and every member replicates; a member's device
+  also takes up grants on the key delivery log of a workspace made before
+  that. An Admin's or the Owner's device regrants on sight a member whose
+  newest grant doesn't match the role the log gives it.
 - One content key (`K0`) for the whole workspace.
-- Taking access back revokes the person's delegations (`/ucan/revoke`):
-  their open connections end as each member reads the revocation, their
-  devices are refused from then on, and so are their writes.
+- Taking access back is the log's `remove` record: every member's gate
+  refuses the device, and those it vouched for, and ends their open
+  connections as the record reaches it, and their writes stop counting. The
+  Owner's device also revokes the person's delegations (`/ucan/revoke`).
 
 ## Order of work
 

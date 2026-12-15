@@ -484,14 +484,14 @@ test('open without an envelope is rejected', async () => {
   });
 });
 
-test('a member cannot invite (no root key)', async () => {
+test('a Collaborator cannot invite: only the Owner, an Admin or a Manager can', async () => {
   const createRuntime = makeRuntimeFactory();
   await withTmp(async (folder) => {
     const admin = await Workspace.create({ createRuntime, folder, rootSeed: ROOT_SEED });
     await admin.invite(didFromSeed(BOB_SEED));
     const bob = await Workspace.open({ createRuntime, folder, identitySeed: BOB_SEED });
 
-    await assert.rejects(() => bob.invite(didFromSeed(EVE_SEED)), /only an admin/);
+    await assert.rejects(() => bob.invite(didFromSeed(EVE_SEED)), /only the Owner, an Admin or a Manager/);
     // And reads: the logs belong to the store that created them.
     assert.equal(admin.writable, true);
     assert.equal(bob.writable, false);
@@ -849,13 +849,13 @@ test('how a member got in survives reopening, and one admitted before the record
   });
 });
 
-test('a member cannot list members', async () => {
+test('a Collaborator cannot list members', async () => {
   const createRuntime = makeRuntimeFactory();
   await withTmp(async (folder) => {
     const admin = await Workspace.create({ createRuntime, folder, rootSeed: ROOT_SEED });
     await admin.invite(didFromSeed(BOB_SEED));
     const bob = await Workspace.open({ createRuntime, folder, identitySeed: BOB_SEED });
-    await assert.rejects(() => bob.listMembers(), /only a device holding the root key/);
+    await assert.rejects(() => bob.listMembers(), /only the Owner, an Admin or a Manager/);
     await admin.close();
     await bob.close();
   });

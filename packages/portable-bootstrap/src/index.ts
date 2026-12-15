@@ -597,7 +597,7 @@ export { writeBundleFolder, readBundleFolder } from './folder.ts';
 
 // Live key delivery log (#9) — the second carrier. Publishes envelopes to a
 // replicated Hypercore log and scans it for deliveries addressed to a peer.
-export { publishDelivery, scanDeliveries } from './key-delivery.ts';
+export { decodeDelivery, encodeDelivery, publishDelivery, scanDeliveries } from './key-delivery.ts';
 export type { Delivery, ScanResult, ScanDeliveriesOptions } from './key-delivery.ts';
 
 // Revocation — the other kind of record the key delivery log carries, saying

@@ -41,7 +41,10 @@ class FakeBase implements MultiLog {
   private readonly s: Shared;
   private readonly opts: BaseOptions;
 
-  constructor(key: LogKey, local: LogKey, opts: BaseOptions) {
+  readonly device: string;
+
+  constructor(key: LogKey, local: LogKey, opts: BaseOptions, device = '') {
+    this.device = device;
     this.opts = opts;
     this.key = key;
     this.localWriterKey = local;
@@ -71,7 +74,9 @@ class FakeBase implements MultiLog {
     const data = new ListView();
     const system = new ListView();
     const writers = new Set<LogKey>([this.key]);
-    for (const n of this.s.nodes) {
+    // A device cut off sees only what was there when it was.
+    const seen = cutOffAt.get(this.device)?.get(this.key) ?? this.s.nodes.length;
+    for (const n of this.s.nodes.slice(0, seen)) {
       const isWriter = writers.has(n.from);
       if (!isWriter && !n.optimistic) continue;
       const host: BaseHost = {
@@ -125,7 +130,7 @@ export function fakeBases(device: string) {
       const key = hexKey(`base${counter++}`);
       shared.set(key, { nodes: [], instances: new Set() });
       creatorOf.set(key, device);
-      const b = new FakeBase(key, key, opts);
+      const b = new FakeBase(key, key, opts, device);
       await b.recompute();
       return b;
     },
@@ -133,7 +138,7 @@ export function fakeBases(device: string) {
       if (!shared.has(key)) shared.set(key, { nodes: [], instances: new Set() });
       // The creator reopening gets its own key back: it is the base's writer.
       const local = creatorOf.get(key) === device ? key : hexKey(`${key}@${device}`);
-      const b = new FakeBase(key, local, opts);
+      const b = new FakeBase(key, local, opts, device);
       await b.recompute();
       return b;
     },
@@ -142,3 +147,19 @@ export function fakeBases(device: string) {
 
 /** Which device created each base, so reopening on that device writes as the creator. */
 export const creatorOf = new Map<LogKey, string>();
+
+/** For each device cut off, how many blocks of each base it had then. */
+const cutOffAt = new Map<string, Map<LogKey, number>>();
+
+/** Cut `device` off: its bases stop taking in what any other device appends, as a device nobody admits does. */
+export function cutOff(device: string): void {
+  const at = new Map<LogKey, number>();
+  for (const [key, s] of shared) at.set(key, s.nodes.length);
+  cutOffAt.set(device, at);
+}
+
+/** Connect `device` again: its bases take in everything they missed. */
+export async function reconnect(device: string): Promise<void> {
+  cutOffAt.delete(device);
+  for (const s of shared.values()) for (const b of s.instances) if (b.device === device) await b.recompute();
+}
