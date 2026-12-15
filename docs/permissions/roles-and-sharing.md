@@ -216,10 +216,10 @@ first of the two and not the second, and can't make a form link.
 
 ### Content keys
 
-**Built (steps 1 to 3 of #186):** the root scope, the path check, and folders and files shared with members (below). `K0` encrypts the log and every
-member holds it; each document entry is sealed under the workspace root's
-content key, which only holders of a whole-workspace grant get. The rest of
-this section is the design for folders, files and groups.
+**Built (steps 1 to 4a of #186):** the root scope, the path check, folders and files shared with members, and groups' keys (below, and [Groups](#groups)). `K0` encrypts the log and every
+member holds it; each document entry is sealed under a content key: the
+workspace root's, which only holders of a whole-workspace grant get, a
+path's, or a group's.
 
 - **The record.** A `key` record names a key (`scope`: `root`, a `path` or a
   `group`; `epoch`; `id`, a hash of the key) and carries boxes, each the key
@@ -292,8 +292,10 @@ this section is the design for folders, files and groups.
   old path's key, which its holders keep.
 - **Where keys travel.** With each grant: every `deliver` record is followed
   by a box for the member's device, and a device a member links gets one from
-  that member. The Owner's device mints the root key when it creates the
-  workspace.
+  that member. Each path key a member holds is boxed to the devices it
+  linked by any device holding that key, as the log grows, so a key minted
+  later reaches them too. The Owner's device mints the root key when it
+  creates the workspace.
 
 - Each shared folder has a key. A folder's key seals the keys of the folders
   and files directly beneath it, so holding a folder's key opens everything
@@ -409,7 +411,21 @@ given a role at any level, as a person can.
   rule 2). Nothing else records it. Each member's grant follows the role the
   log now gives it, as after any role change. Taken out of the group, a
   member's devices stop writing as the record reaches each device, and the
-  member keeps its own role.
+  member keeps its own role. Someone admitted to paths alone is never in a
+  group given a role on the whole workspace.
+- **A folder or file given to a group.** The same `grant` record a member's
+  share is, naming a group instead (`/workspace/files/share {path, group,
+  role}`), with no delegation of its own: members' ranks on the path count
+  the group's grants, and `apply` checks their writes against them as the log
+  has them. A member whose own grant can't sign a join or a key record (a
+  Viewer, given Collaborator on `Projects/` by a group) signs its own
+  invocation about itself, which proves only which device made it; the log
+  takes it where a group it is in gives the authority. The path's key is
+  boxed `under` the group's key, not to each member's device, so whoever holds
+  the group's key opens the path. Taking it back from a group is an `ungrant`
+  naming the group: its members lose it there at once, and the path's key is
+  renewed at the next write, boxed for those who remain. The group's own key
+  is untouched.
 - **A group's key.** Each group has a key in the content keyring (scope
   `group`), boxed to each of its members' devices and to the root in `key`
   records, as [Content keys](#content-keys) describes. It is not rotated the
@@ -418,7 +434,9 @@ given a role at any level, as a person can.
   keeps nothing written under the old epoch after the removal. Two members
   minting at once both count, and writers use the lowest id. The log keeps a
   block under a group's key only from a current member, at the group's
-  current epoch, with edit on the block's paths.
+  current epoch, with edit on the block's paths. When someone leaves a group
+  holding a path, that path's key is renewed at the next write as well: they
+  hold the old one, opened through the group's old key.
 - **Who sees groups.** Every member sees which groups each member is in;
   Managers and above also see when each joined and left (see
   [Members](#members)).
@@ -545,9 +563,6 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
   Manager seals any grant but an Admin's from its own chain.
 - Live shares of a file or folder to a guest, as a chain workspace → member →
   guest, recorded in the log.
-- Grants for the whole workspace only, with no policy. Grants on a folder
-  or file (a `.path` policy) are specified above, not built. Today the read
-  and edit invocations come only from a link's guest, with `{share, path}`.
 - Managing from any Admin's or Manager's device: `invite`, `setMemberRole`,
   `revokeMember` and `listMembers` in the SDK, each up to the device's own
   role, with or without the Owner's device online. `invite` and
@@ -577,17 +592,25 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
   newest grant doesn't match the role the log gives it, or no longer holds
   (revoked, or through someone removed); a gate refusing such a member sends
   it the fresh grant.
-- One content key (`K0`) for the whole workspace.
+- Content keys as [Content keys](#content-keys) describes: `K0` encrypts
+  the log for every member, and each entry and blob is sealed under the
+  workspace root's key, a path's or a group's, each replaced lazily after
+  someone who held it leaves.
+- Folders and files shared with members (`shareWithMember`,
+  `unshareWithMember`, `admitToPath`, `holdersOf`, `moveShared`), and
+  invites to a path (`createInvite({ role, path })`): see
+  [join-by-link.md](./join-by-link.md) § Claiming an invite.
 - Groups (`src/groups.ts`), as [Groups](#groups) describes: `group` records
   in the log (`/workspace/manage/groups`: create, rename, add, remove,
   delete, and a role on the whole workspace), checked in `apply` for reach.
   A Manager that isn't a writer appends them optimistically, as it does
   member records. Each group's key is minted in the log, replaced lazily
-  after someone leaves. In the SDK and over IPC: `createGroup`,
-  `renameGroup`, `addToGroup`, `removeFromGroup`, `deleteGroup`,
-  `setGroupRole`, `listGroups`, and `write(…, {group})`. `listMembers` gives
-  each member's `groups`, and `joined` and `left`. Groups given a role on a
-  folder or file wait for path grants, and row audiences for tables.
+  after someone leaves. A folder or file is given to a group, or taken back
+  from it, with `shareWithGroup` and `unshareWithGroup`. In the SDK and over
+  IPC: `createGroup`, `renameGroup`, `addToGroup`, `removeFromGroup`,
+  `deleteGroup`, `setGroupRole`, `shareWithGroup`, `unshareWithGroup`,
+  `listGroups`, and `write(…, {group})`. `listMembers` gives each member's
+  `groups`, and `joined` and `left`. Row audiences for tables are not built.
 - Taking access back is the log's `remove` record: every member's gate
   refuses the device, and those it vouched for, and ends their open
   connections as the record reaches it, and their writes stop counting. The

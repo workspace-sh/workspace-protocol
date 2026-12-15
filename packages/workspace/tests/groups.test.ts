@@ -54,7 +54,7 @@ test('a Manager makes a group and fills it; a group given Admin is changed only 
   await group(owner, max, 'create', 'team', { name: 'Team' });
   await group(owner, max, 'add', 'team', { did: did(BOB) });
   await group(owner, max, 'rename', 'team', { name: 'The team' });
-  assert.deepEqual(await groups(owner), [{ id: 'team', name: 'The team', role: null, members: [did(BOB)], epoch: -1, needsEpoch: false }]);
+  assert.deepEqual(await groups(owner), [{ id: 'team', name: 'The team', role: null, paths: [], members: [did(BOB)], epoch: -1, needsEpoch: false }]);
 
   // A Manager gives no more than it has, and never touches a group holding Admin.
   await group(owner, max, 'role', 'team', { role: 'admin' });

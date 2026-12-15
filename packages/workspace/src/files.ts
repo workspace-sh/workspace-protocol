@@ -76,6 +76,16 @@ interface FilesHost {
   /** `path` is the file's, in the folder: its key seals the chunks (#186). */
   writeChunks(source: AsyncIterable<Uint8Array>, expected: { id: string; size: number }, path?: string): Promise<BlobRef>;
   readChunks(ref: BlobRef, stallMs: number): AsyncIterable<Uint8Array>;
+  /**
+   * The key a stored blob is sealed under, and the key a write to `path`
+   * would seal under now, each named (scope, epoch, id), or null when it
+   * can't say. Content already stored is reused for a path (a copy, a move)
+   * only when the two match: what was sealed under Projects/' key is never
+   * reused where other people hold the path. A host without them has one key
+   * for everything.
+   */
+  sealedAs?(ref: BlobRef): Promise<string | null>;
+  sealsAs?(path: string): Promise<string | null>;
   /** What was hashed, so an unchanged file isn't read again. */
   hashes: Map<string, { size: number; mtimeMs: number; id: string }>;
   memory: FileMemory;
@@ -354,9 +364,18 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
   for (const path of memory.absentSince.keys()) {
     if (!missing.has(path)) memory.absentSince.delete(path);
   }
-  const takeMissing = (id: string): string | undefined => {
+  /** Whether the blob `ref` is sealed under the key a write to `path` would use now: then it may stand for `path` too. */
+  const reusableFor = async (ref: BlobRef | undefined, path: string): Promise<boolean> => {
+    if (ref === undefined) return false;
+    if (host.sealedAs === undefined || host.sealsAs === undefined) return true;
+    const want = await host.sealsAs(path);
+    return want !== null && want === (await host.sealedAs(ref));
+  };
+  const takeMissing = async (id: string, to: string): Promise<string | undefined> => {
     for (const [path, held] of missing) {
       if (held !== id) continue;
+      // A move to where other people hold the path is a new file there, sealed for them.
+      if (!(await reusableFor(live.get(path), to))) continue;
       missing.delete(path);
       memory.absentSince.delete(path);
       return path;
@@ -381,8 +400,9 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     }
   };
 
-  const liveIds = new Map<string, BlobRef>();
-  for (const ref of live.values()) liveIds.set(ref.id, ref);
+  // Every stored blob of each content, wherever it is: one sealed under the right key may be reused.
+  const liveIds = new Map<string, BlobRef[]>();
+  for (const ref of live.values()) liveIds.set(ref.id, [...(liveIds.get(ref.id) ?? []), ref]);
   /** Old content the log has dropped from its path, kept until a new path has had the chance to use it. */
   const leftovers = new Map<string, string>();
 
@@ -408,7 +428,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
 
     // The same content, gone from where it was: a move, not a new file.
     if (ref === undefined) {
-      const from = takeMissing(id);
+      const from = await takeMissing(id, path);
       if (from !== undefined) {
         result.moved.push({ from, to: path });
         state.held[path] = id;
@@ -417,7 +437,12 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     }
     try {
       const size = host.hashes.get(path)?.size ?? 0;
-      const stored = liveIds.get(id) ?? await host.writeChunks(fileChunks(`${host.folder}/${path}`, false), { id, size }, path);
+      let same: BlobRef | undefined;
+      for (const ref of liveIds.get(id) ?? []) if (await reusableFor(ref, path)) {
+        same = ref;
+        break;
+      }
+      const stored = same ?? await host.writeChunks(fileChunks(`${host.folder}/${path}`, false), { id, size }, path);
       result.added.push({ path, ref: stored });
       state.held[path] = id;
     } catch {

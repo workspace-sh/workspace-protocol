@@ -36,11 +36,11 @@ import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } fr
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
 import { appendKey, asFolder, keyRecords } from './base.ts';
 export type { PathHolder } from './access.ts';
-import { holdersOf as holdersOfIn, keyForWrite, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
+import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
 import { scopeName } from './keys.ts';
-import { changeGroup, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, GROUPS, type GroupInfo } from './groups.ts';
-import { boxTo, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, sealBlockTo, type Keyring } from './keys.ts';
-import { admitMember, answeringDevices, askToWrite, isRole, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
+import { changeGroup, groupPathKeysToGive, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, recordGroupUngrant, shareWithGroup as shareWithGroupIn, GROUPS, type GroupInfo } from './groups.ts';
+import { boxTo, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock, sealBlockTo, type KeyRef, type Keyring } from './keys.ts';
+import { admitMember, answeringDevices, askToWrite, isRole, pathRank, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -545,11 +545,13 @@ async function claimInvitation(invite: InviteToken, selfDid: Did, rootDid: Did):
   const leaf = chain.at(-1)!;
   // Any of the four roles: the invite's policy holds it to the one it gives.
   const role = isRole(leaf.meta?.role) ? leaf.meta.role : 'editor';
+  // And a path invite's path, which its policy pins as it pins the role.
+  const path = typeof leaf.meta?.path === 'string' ? { path: leaf.meta.path } : {};
   const invocation = await invoke({
     issuer: key,
     subject: rootDid,
     cmd: INVITE_COMMAND,
-    args: { did: selfDid, role },
+    args: { did: selfDid, role, ...path },
     proofs: chain,
     ttl: CLAIM_TTL_S,
   });
@@ -2348,7 +2350,7 @@ export class Workspace {
    * records, which carries K0.
    */
   async admitToPath(did: Did, path: string, role: Exclude<Role, 'admin'>): Promise<void> {
-    await admitMember(this.base, await this.asManager(), this.rootDid, did, role, undefined, { scoped: true });
+    await admitMember(this.base, await this.asManager(), this.rootDid, did, role, undefined, { scoped: true, path });
     await this.shareWithMember(path, did, role);
   }
 
@@ -2463,6 +2465,27 @@ export class Workspace {
     await this.changeGroup({ op: 'role', id, role });
   }
 
+  /**
+   * Give `path` (a folder ends `/`) to group `id` at `role`: its members hold
+   * it as if it were shared with each, and the path's key is sealed under the
+   * group's. This device shares only what it holds there, at its role or below.
+   */
+  async shareWithGroup(path: string, id: string, role: Exclude<Role, 'admin'>): Promise<void> {
+    await shareWithGroupIn(await this.actor(), { path, id, role });
+    this.ring = null;
+  }
+
+  /** Take `path` back from group `id`: its members lose what it gave them there, and the path's key is renewed at the next write under it. */
+  async unshareWithGroup(path: string, id: string): Promise<void> {
+    const actor = await this.actor();
+    await recordGroupUngrant(actor.base, actor.signer, actor.rootDid, { path, id });
+    await this.base.update();
+    if (membership(await systemRecords(this.base)).groups.get(id)?.paths.has(path)) {
+      throw new Error('the workspace didn’t take that back: this device may not, on that path');
+    }
+    this.ring = null;
+  }
+
   /** The workspace's groups, from the log. */
   async listGroups(): Promise<GroupInfo[]> {
     await this.base.update();
@@ -2512,7 +2535,7 @@ export class Workspace {
 
   /** Give each group key this device holds at its group's current epoch to the group's devices that have no box for it yet. */
   private async giveGroupKeys(state: Membership): Promise<void> {
-    if (state.groups.size === 0) return;
+    if (state.groups.size === 0 && state.via.size === 0) return;
     const records = await systemRecords(this.base);
     const ring = await this.keyring();
     for (const g of state.groups.values()) {
@@ -2524,6 +2547,13 @@ export class Workspace {
       if (to.length === 0 || this.closed) continue;
       const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
       await appendKey(this.base, signer, this.rootDid, held.ref, to.map((d) => boxTo(held.key, d)), false);
+    }
+    // The keys of the paths a group holds, sealed under the group's key where they aren't yet;
+    // and each path key a member holds, to the devices it linked (access.ts).
+    for (const { ref, box } of [...groupPathKeysToGive(state, records, ring), ...linkedKeysToGive(state, records, ring)]) {
+      if (this.closed) return;
+      const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
+      await appendKey(this.base, signer, this.rootDid, ref, [box], false);
     }
   }
 
@@ -2578,6 +2608,7 @@ export class Workspace {
       const live: number[] = [];
       for (const i of state.invites.values()) {
         if (i.expiresAt * 1000 <= Date.now() || reach < Math.max(RANK.manager, RANK[i.role])) continue;
+        if (i.path !== undefined && !this.root && pathRank(state, this.rootDid, this.did, i.path) < Math.max(RANK.manager, RANK[i.role])) continue;
         if (!mints.has(i.role)) mints.set(i.role, await this.mints(i.role));
         if (mints.get(i.role)) live.push(i.expiresAt * 1000);
       }
@@ -2974,11 +3005,17 @@ export class Workspace {
    * own (a Manager's: Manager, Collaborator or Viewer). It lasts no longer
    * than that chain does.
    */
-  async createInvite(opts: { uses?: number; expiresInMs?: number; label?: string; role?: Role } = {}): Promise<{
+  async createInvite(opts: { uses?: number; expiresInMs?: number; label?: string; role?: Role; path?: string } = {}): Promise<{
     link: string;
     record: InviteRecord;
   }> {
     const role: Role = opts.role ?? 'editor';
+    const path = opts.path;
+    if (path !== undefined) {
+      // To a folder or file alone: whoever claims it is a member of that path only (#190's `scoped`).
+      if (!isWorkspacePath(path)) throw new Error('that isn’t a path in a workspace');
+      if (role === 'admin') throw new Error('an Admin is given the whole workspace, never a path');
+    }
     let issuer: Principal;
     // The chain this device holds the invite command on, for an Admin's or a Manager's.
     let above: readonly Delegated[] = [];
@@ -2991,6 +3028,13 @@ export class Workspace {
       if (reach < RANK.manager) throw new Error('only the Owner, an Admin or a Manager of this workspace can do that');
       if (RANK[role] > reach) throw new Error(`this device may not give the role ${role}`);
       if (!(await this.mints(role))) throw new Error(`this device can't make a grant for the role ${role}: its own grant doesn't cover it`);
+      const state = membership(await systemRecords(this.base));
+      if (path === undefined && state.scoped.has(state.via.get(this.did) ?? this.did)) {
+        throw new Error('this device was given paths alone: it invites to those paths, never to the whole workspace');
+      }
+      if (path !== undefined && pathRank(state, this.rootDid, this.did, path) < Math.max(RANK.manager, RANK[role])) {
+        throw new Error('this device may not invite anyone to that path: it isn’t a Manager there, at that role');
+      }
       const held = chainFor(await readChains(this.membership()), INVITE_COMMAND);
       if (held === undefined || !this.chainsHold([held])) throw new Error('this device’s own grant no longer lets it invite');
       issuer = await this.devicePrincipal();
@@ -3010,10 +3054,10 @@ export class Workspace {
       audience: key.did(),
       subject: this.rootDid,
       cmd: INVITE_COMMAND,
-      // Whoever claims it is given this role and no other.
-      policy: [['==', '.role', role]],
+      // Whoever claims it is given this role and no other, and on a path invite, that path and no other.
+      policy: path === undefined ? [['==', '.role', role]] : [['==', '.role', role], ['==', '.path', path]],
       expiration: Math.floor(expiresAt / 1000),
-      meta: { role, uses },
+      meta: path === undefined ? { role, uses } : { role, uses, path },
     });
     const chain = chainContainer([...above, delegation]);
     // In the log, so every device that answers claims knows of it: its chain, never its seed.
@@ -3025,6 +3069,7 @@ export class Workspace {
       uses,
       ...(opts.label === undefined ? {} : { label: opts.label }),
       role,
+      ...(path === undefined ? {} : { path }),
       chain: b4a.toString(chain, 'base64'),
     });
     await this.syncRequestTopic();
@@ -3058,20 +3103,28 @@ export class Workspace {
     }
     const { invocation } = checked;
     const leaf = invocation.proofs.at(-1);
-    const args = invocation.args as { did?: unknown; role?: unknown };
+    const args = invocation.args as { did?: unknown; role?: unknown; path?: unknown };
     // A claim made for another device, replayed by this one, is not this one's.
     if (leaf === undefined || args.did !== claimer) return { verdict: 'unknown', inviteId: '' };
     const role: Role = isRole(args.role) ? args.role : 'editor';
+    // A path invite's path is what its maker pinned (its policy held the claim to it).
+    const path = typeof leaf.meta?.path === 'string' && isWorkspacePath(leaf.meta.path) ? leaf.meta.path : undefined;
+    if (path !== args.path && !(path === undefined && args.path === undefined)) return { verdict: 'unknown', inviteId: '' };
     await this.base.update();
     const state = membership(await systemRecords(this.base));
     const maker = leaf.issuer;
     const makerReach = maker === this.rootDid ? OWNER_RANK : reachOf({ issuer: maker, held: invocation.proofs.at(-2)?.cmd ?? null }, this.rootDid, state);
-    if (takenBack(state, this.rootDid, leaf.cid, maker) || !this.chainsHold([invocation.proofs]) || makerReach < Math.max(RANK.manager, RANK[role])) {
+    const makerOnPath = path === undefined || maker === this.rootDid || pathRank(state, this.rootDid, maker, path) >= Math.max(RANK.manager, RANK[role]);
+    if (takenBack(state, this.rootDid, leaf.cid, maker) || !this.chainsHold([invocation.proofs]) || makerReach < Math.max(RANK.manager, RANK[role]) || !makerOnPath) {
       this.invites.revoke(leaf.cid);
       return { verdict: 'revoked', inviteId: leaf.cid };
     }
     // One this device can't give is another's to answer: nothing spent here.
     if (this.root === null && ((await this.reach(state)) < Math.max(RANK.manager, RANK[role]) || !(await this.mints(role)))) {
+      return { verdict: 'unknown', inviteId: '' };
+    }
+    // A path invite: this device must reach its role on its path, and share it.
+    if (path !== undefined && this.root === null && pathRank(state, this.rootDid, this.did, path) < Math.max(RANK.manager, RANK[role])) {
       return { verdict: 'unknown', inviteId: '' };
     }
     const uses = typeof leaf.meta?.uses === 'number' ? leaf.meta.uses : DEFAULT_INVITE_USES;
@@ -3080,6 +3133,7 @@ export class Workspace {
       expiresAt: (leaf.expiration ?? Math.floor(Date.now() / 1000) + INVITE_LIFETIME_MS / 1000) * 1000,
       uses,
       role,
+      ...(path === undefined ? {} : { path }),
     });
     // Claims other devices answered, as the log has them by now: each counts against this device's own.
     const admitted = [...(state.inviteUses.get(leaf.cid) ?? [])].filter((did) => did !== claimer).length;
@@ -3107,7 +3161,7 @@ export class Workspace {
       const usesLeft = Math.max(0, Math.min(own?.usesLeft ?? i.uses, i.uses - (state.inviteUses.get(i.id)?.size ?? 0)));
       const revoked = (own?.revoked ?? false) || takenBack(state, this.rootDid, i.id, i.maker) || this.revoked.isRevoked(i.id);
       out.set(i.id, {
-        ...(own ?? { id: i.id, createdAt: i.at, role: i.role }),
+        ...(own ?? { id: i.id, createdAt: i.at, role: i.role, ...(i.path === undefined ? {} : { path: i.path }) }),
         expiresAt,
         usesLeft,
         revoked,
@@ -3161,7 +3215,8 @@ export class Workspace {
       throw new Error('only the device that made an invite, the Owner or an Admin can take it back');
     }
     if (known?.revoked === true || (state.uninvited.get(id) ?? []).includes(this.root ? this.rootDid : this.did)) return false;
-    await uninvite(this.base, signer, this.rootDid, id);
+    // A path invite's take-back names its path: a Manager given that path alone signs only with it.
+    await uninvite(this.base, signer, this.rootDid, id, known?.path ?? state.invites.get(id)?.path);
     this.invites.revoke(id);
     await this.syncRequestTopic();
     return true;
@@ -3239,6 +3294,8 @@ export class Workspace {
   private async sealAndPersist(recipientDid: Did, admission: Admission, role?: Role): Promise<Envelope> {
     // What it may do: the role asked for, or the invite's, carried as the commands of its delegations.
     const admitAs = role ?? (admission.via === 'invite' ? this.invites.get(admission.inviteId)?.role : undefined) ?? 'editor';
+    const path = admission.via === 'invite' ? this.invites.get(admission.inviteId)?.path : undefined;
+    if (path !== undefined) return this.admitToPathByInvite(recipientDid, admission, path, admitAs);
     if (!this.root) {
       // Checked before the record below: a device that can't admit someone has let no one in.
       await this.asManager();
@@ -3255,6 +3312,25 @@ export class Workspace {
     // Network-bound, so the invite does not wait for it.
     if (this.publishesGrants()) this.publishGrantsInBackground();
     if (envelope === null) throw new Error(`this device can't make a grant for the role ${admitAs}`);
+    return envelope;
+  }
+
+  /**
+   * Admit the device that claimed a path invite: a member of that path alone
+   * (`scoped`), named with the invite so every device counts the use, and the
+   * path's grant, whose envelope (carrying K0) is what it opens the workspace
+   * with.
+   */
+  private async admitToPathByInvite(did: Did, admission: Admission, path: string, role: Role): Promise<Envelope> {
+    if (role === 'admin') throw new Error('an Admin is given the whole workspace, never a path');
+    if (did === this.did) throw new Error('a device cannot admit itself');
+    this.members.record(did, admission);
+    const inviteId = admission.via === 'invite' ? admission.inviteId : undefined;
+    await admitMember(this.base, await this.asManager(), this.rootDid, did, role, inviteId, { scoped: true, path });
+    await this.shareWithMember(path, did, role);
+    const grant = (await systemRecords(this.base)).find((r): r is Extract<SystemRecord, { t: 'grant'; to: Did }> => r.t === 'grant' && r.to === did && r.path === path);
+    const envelope = grant === undefined ? null : decodeDelivery(b4a.from(grant.envelope, 'base64'));
+    if (envelope === null) throw new Error('the workspace didn’t take the path’s grant');
     return envelope;
   }
 
@@ -3685,10 +3761,46 @@ export class Workspace {
     if (this.blobLog !== null && this.blobLog.key === key) return this.blobLog;
     let log = this.otherBlobLogs.get(key);
     if (log === undefined) {
-      log = contentLog(encryptedLog(await this.runtime.openLog(key), this.k0), this.blobKeys);
+      log = contentLog(await this.rawBlobLog(key), this.blobKeys);
       this.otherBlobLogs.set(key, log);
     }
     return log;
+  }
+
+  /** A blob log as its sealed blocks, unopened: what says which key each chunk is under. */
+  private readonly rawBlobLogs = new Map<LogKey, Log>();
+  private async rawBlobLog(key: LogKey): Promise<Log> {
+    if (this.blobStore !== null && this.blobStore.key === key) return this.blobStore;
+    let log = this.rawBlobLogs.get(key);
+    if (log === undefined) {
+      log = encryptedLog(await this.runtime.openLog(key), this.k0);
+      this.rawBlobLogs.set(key, log);
+    }
+    return log;
+  }
+
+  /** The key a stored blob's chunks are sealed under, named as `sealsAs` names one; null when it can't be read. */
+  private async sealedAs(ref: BlobRef): Promise<string | null> {
+    const key = ref.log ?? this.manifestBlobKey;
+    if (key === null || ref.chunks.length === 0) return null;
+    try {
+      const header = readBlock(await (await this.rawBlobLog(key)).get(ref.chunks[0]!))?.header;
+      if (header === undefined || 'sealedTo' in header.key) return null;
+      const k = header.key as KeyRef;
+      return `${scopeName(k.scope)}@${k.epoch}:${k.id}`;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The key a write to `path` would seal under now; null when a new epoch is due first, or this device holds none. */
+  private async sealsAs(path: string): Promise<string | null> {
+    if (!isWorkspacePath(path)) return null;
+    const ring = await this.keyring();
+    const scope = narrowestScope(ring.scopes(), [path]);
+    if (needsNewEpoch(await systemRecords(this.base), scope)) return null;
+    const k = ring.current(scope)?.ref;
+    return k === undefined ? null : `${scopeName(k.scope)}@${k.epoch}:${k.id}`;
   }
 
   /** Bring the folder's images and other files level with the log. See ./files.ts. */
@@ -3708,6 +3820,9 @@ export class Workspace {
         readChunks: async function* (ref: BlobRef, stallMs: number) {
           yield* readBlobChunks(await logFor(ref), ref, { stallMs });
         },
+        // Content stored under one path's key is reused for another only under the same key.
+        sealedAs: (ref) => this.sealedAs(ref),
+        sealsAs: (path) => this.sealsAs(path),
         hashes: this.fileHashes,
         memory: this.fileMemory,
       },

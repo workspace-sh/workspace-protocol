@@ -408,7 +408,7 @@ export class RemoteWorkspace {
    * mints a new one rather than reopening an old one.
    */
   async createInvite(
-    opts: { uses?: number; expiresInMs?: number; label?: string; role?: Role } = {},
+    opts: { uses?: number; expiresInMs?: number; label?: string; role?: Role; path?: string } = {},
   ): Promise<WsCreateInviteResult> {
     return (await this.rpc({
       method: 'wsCreateInvite',
@@ -417,6 +417,7 @@ export class RemoteWorkspace {
       ...(opts.expiresInMs === undefined ? {} : { expiresInMs: opts.expiresInMs }),
       ...(opts.label === undefined ? {} : { label: opts.label }),
       ...(opts.role === undefined ? {} : { role: opts.role }),
+      ...(opts.path === undefined ? {} : { path: opts.path }),
     })) as WsCreateInviteResult;
   }
 
@@ -458,9 +459,19 @@ export class RemoteWorkspace {
     await this.rpc({ method: 'wsUnshareWithMember', handle: this.handle, path, memberDid });
   }
 
+  /** Take a folder or file back from a group. */
+  async unshareWithGroup(path: string, group: string): Promise<void> {
+    await this.rpc({ method: 'wsUnshareWithGroup', handle: this.handle, path, group });
+  }
+
+  /** Give a folder (ending `/`) or a file to a group, at a role. */
+  async shareWithGroup(path: string, group: string, role: 'manager' | 'editor' | 'viewer'): Promise<void> {
+    await this.rpc({ method: 'wsShareWithGroup', handle: this.handle, path, group, role });
+  }
+
   /** Who holds a path, at what role, and through what: `workspace`, or the path of the grant that gives it. */
-  async holdersOf(path: string): Promise<Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string }>> {
-    return ((await this.rpc({ method: 'wsHoldersOf', handle: this.handle, path })) as { holders: Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string }> }).holders;
+  async holdersOf(path: string): Promise<Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string; group?: string }>> {
+    return ((await this.rpc({ method: 'wsHoldersOf', handle: this.handle, path })) as { holders: Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string; group?: string }> }).holders;
   }
 
   /** Allow or refuse relays for this workspace. Admin-only. Every member's device follows it once it has synced. */

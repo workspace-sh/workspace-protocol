@@ -310,3 +310,41 @@ test('a large file on disk goes in and comes back byte for byte', async () => {
   await syncWorkingFiles(other, {live: r.added, seen: {'big.bin': [sha256Hex(content)]}, textExtensions: TEXT});
   assert.equal(sha256Hex(new Uint8Array(readFileSync(join(other.folder, 'big.bin')))), sha256Hex(content));
 });
+test('content stored under one path’s key is reused only where a write would use the same key', async () => {
+  let writes = 0;
+  const h = host();
+  const writeChunks = h.writeChunks;
+  h.writeChunks = async (s, e) => (writes++, writeChunks(s, e));
+  // Projects/ has a key of its own; Notes/ is under the root's.
+  const keyOf = (path: string) => (path.startsWith('Projects/') ? 'path:Projects/@0:k1' : 'root@0:k0');
+  const sealed = new Map<string, string>([[refOf('img').id, keyOf('Projects/p.jpg')]]);
+  Object.assign(h, {
+    sealedAs: async (ref: BlobRef) => sealed.get(ref.id) ?? null,
+    sealsAs: async (path: string) => keyOf(path),
+  });
+  mkdirSync(join(h.folder, 'Projects'));
+  mkdirSync(join(h.folder, 'Notes'));
+  writeFileSync(join(h.folder, 'Projects/p.jpg'), 'img');
+  writeFileSync(join(h.folder, 'Projects/copy.jpg'), 'img');
+  writeFileSync(join(h.folder, 'Notes/copy.jpg'), 'img');
+  const input = {live: [{path: 'Projects/p.jpg', ref: refOf('img')}], seen: {'Projects/p.jpg': [refOf('img').id]}, textExtensions: TEXT};
+  const r = await syncWorkingFiles(h, input);
+  assert.deepEqual(r.added.map(f => f.path).sort(), ['Notes/copy.jpg', 'Projects/copy.jpg']);
+  assert.equal(writes, 1, 'stored again for Notes/ alone, sealed for its holders');
+
+  // Moved out of Projects/: a new file where it went, never the blob sealed for Projects/.
+  const m = host();
+  const mWrite = m.writeChunks;
+  let mWrites = 0;
+  m.writeChunks = async (s, e) => (mWrites++, mWrite(s, e));
+  Object.assign(m, {sealedAs: async () => keyOf('Projects/p.jpg'), sealsAs: async (path: string) => keyOf(path)});
+  mkdirSync(join(m.folder, 'Projects'));
+  mkdirSync(join(m.folder, 'Notes'));
+  writeFileSync(join(m.folder, 'Projects/p.jpg'), 'img');
+  await syncWorkingFiles(m, input);
+  renameSync(join(m.folder, 'Projects/p.jpg'), join(m.folder, 'Notes/p.jpg'));
+  const moved = await syncWorkingFiles(m, input);
+  assert.deepEqual(moved.moved, []);
+  assert.deepEqual(moved.added.map(f => f.path), ['Notes/p.jpg']);
+  assert.equal(mWrites, 1);
+});

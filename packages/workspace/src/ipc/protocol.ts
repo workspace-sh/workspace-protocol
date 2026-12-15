@@ -214,6 +214,8 @@ export type Method =
   | 'wsShareWithMember'
   | 'wsHoldersOf'
   | 'wsUnshareWithMember'
+  | 'wsShareWithGroup'
+  | 'wsUnshareWithGroup'
   | 'wsSetRelaysAllowed'
   | 'wsRevokedMembers'
   | 'wsListMembers'
@@ -374,6 +376,8 @@ export type Params =
       label?: string;
       /** What whoever claims it may do. Default editor. */
       role?: Role;
+      /** A folder (ending `/`) or file: whoever claims it is a member of that path alone. Never with Admin. */
+      path?: string;
     }
   /** Invites still worth showing, newest first: every one in the workspace's log and this device's own. Never their secrets. */
   | { method: 'wsListInvites'; handle: string }
@@ -386,6 +390,10 @@ export type Params =
   | { method: 'wsShareWithMember'; handle: string; path: string; memberDid: string; role: Exclude<Role, 'admin'> }
   | { method: 'wsHoldersOf'; handle: string; path: string }
   | { method: 'wsUnshareWithMember'; handle: string; path: string; memberDid: string }
+  /** Give a folder (ending `/`) or a file to a group, at a role: its members hold it, and its key is sealed under the group's. */
+  | { method: 'wsShareWithGroup'; handle: string; path: string; group: string; role: Exclude<Role, 'admin'> }
+  /** Take a folder or file back from a group. */
+  | { method: 'wsUnshareWithGroup'; handle: string; path: string; group: string }
   /** Allow or refuse relays for the workspace. Admin-only. See `Workspace.setRelaysAllowed`. */
   | { method: 'wsSetRelaysAllowed'; handle: string; allow: boolean; only?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }> }
   /** Everyone this workspace has been told is no longer a member, oldest first. */
@@ -554,6 +562,8 @@ export interface WireInvite {
   label?: string;
   /** Absent is an editor. */
   role?: Role;
+  /** The folder or file it admits to alone; absent for the whole workspace. */
+  path?: string;
   /** The device that made it, for an invite read from the workspace's log (made on any device). */
   maker?: string;
   /** True for an invite listed after it lapsed (kept in the list a week). */
@@ -578,7 +588,8 @@ export interface WsRevokeInviteResult {
 }
 /** Who holds a path (#186 step 3), as `Workspace.holdersOf` says. */
 export interface WsHoldersOfResult {
-  holders: Array<{ did: string; role: Role; via: string }>;
+  /** `group`: the group that gave it, when a group did. */
+  holders: Array<{ did: string; role: Role; via: string; group?: string }>;
 }
 
 export interface WsSetMemberRoleResult {
@@ -630,6 +641,8 @@ export interface WireGroup {
   name: string;
   /** What it is given on the workspace, or null. */
   role: Role | null;
+  /** What it is given on folders and files. */
+  paths: Array<{ path: string; role: Role }>;
   members: string[];
   /** The epoch of its key new writes use (-1 before one is minted), and whether someone left since. */
   epoch: number;

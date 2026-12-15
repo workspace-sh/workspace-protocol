@@ -20,6 +20,7 @@ import { wrap, publicKeyFromDid } from '@workspace.sh/p2p-runtime';
 import type { Envelope } from '@workspace.sh/portable-bootstrap';
 import { chainFor, containerEncode, delegate, readChains, type Principal } from '@workspace.sh/ucan-boundary';
 
+import { groupHolders, groupLeftAt, groupPathBoxes, recordGroupGrant } from './groups.ts';
 import { appendKey, keyRecords, membership, pathGrantCommands, recordGrant, recordUngrant, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
 import {
   boxTo,
@@ -56,6 +57,8 @@ export interface PathHolder {
   did: Did;
   role: Role;
   via: 'workspace' | string;
+  /** The group that gave it, when a group did (groups.ts). */
+  group?: string;
 }
 
 async function stateOf(actor: Actor, update = true): Promise<{ records: SystemRecord[]; state: Membership; ring: Keyring }> {
@@ -122,7 +125,7 @@ export function narrowestScope(scopes: readonly KeyScope[], paths: readonly stri
 }
 
 /** The key of the nearest folder above `path` that this device holds one for, else the root's. */
-function parentKey(ring: Keyring, path: string, except: ReadonlySet<string> = new Set()): { ref: KeyRef; key: Uint8Array } | null {
+export function parentKey(ring: Keyring, path: string, except: ReadonlySet<string> = new Set()): { ref: KeyRef; key: Uint8Array } | null {
   let best: { ref: KeyRef; key: Uint8Array } | null = null;
   for (const scope of ring.scopes()) {
     if (scope.kind !== 'path' || !scope.path.endsWith('/') || scope.path === path || !pathUnder(path, scope.path) || except.has(scopeName(scope))) continue;
@@ -162,6 +165,8 @@ export function needsNewEpoch(records: readonly SystemRecord[], scope: KeyScope)
       if (scope.kind === 'path' && pathUnder(scope.path, r.path)) return true;
       continue;
     }
+    // Someone left a group that holds it (groups.ts).
+    if (groupLeftAt(records, i, scope)) return true;
     if (r.t !== 'remove') continue;
     const before = membership(records.slice(0, i));
     if (!before.scoped.has(r.did)) return true;
@@ -199,6 +204,8 @@ async function rotate(actor: Actor, scope: KeyScope): Promise<void> {
     if (parent === null) throw new Error('this device holds no key above that folder to seal its new key under');
     boxes.push(boxUnder(key, parent.ref, parent.key));
     for (const did of directHolders(state, scope.path)) boxes.push(boxTo(key, did));
+    // Each group it was given to: under the group's key, or to its members' devices when this device lacks that.
+    boxes.push(...groupPathBoxes(state, ring, scope.path, key));
   } else {
     throw new Error('a group’s key is minted by its members (#186 step 4)');
   }
@@ -287,6 +294,7 @@ export function holdersOf(state: Membership, path: string): PathHolder[] {
     if (!state.members.has(g.to) || state.removed.has(g.to) || !pathUnder(path, g.path)) continue;
     offer({ did: g.to, role: g.role, via: g.path });
   }
+  for (const h of groupHolders(state, path)) offer(h);
   return [...out.values()];
 }
 
@@ -331,6 +339,35 @@ export async function moveShared(
     const envelope = await pathGrantEnvelope({ ...opts, rootDid: actor.rootDid, to: g.to, path, role: g.role });
     await recordGrant(actor.base, actor.signer, actor.rootDid, { path, did: g.to, role: g.role }, envelope);
   }
+  // And each group's grant on it (groups.ts).
+  for (const g of state.groups.values()) {
+    if (g.deleted) continue;
+    for (const [path, role] of g.paths) if (moved(path)) await recordGroupGrant(actor.base, actor.signer, actor.rootDid, { path: renamed(path), id: g.id, role });
+  }
   await actor.base.update();
 }
 
+
+/**
+ * The boxes this device can add so that a member's linked devices hold the
+ * path keys the member holds: for each path key it holds at its current
+ * epoch, one to each device linked to a member boxed directly for it, where
+ * the log has none yet. Run as the log grows, so a key minted later (a new
+ * share, the next epoch) reaches them too.
+ */
+export function linkedKeysToGive(state: Membership, records: readonly SystemRecord[], ring: Keyring): Array<{ ref: KeyRef; box: KeyBox }> {
+  const out: Array<{ ref: KeyRef; box: KeyBox }> = [];
+  if (state.via.size === 0) return out;
+  for (const scope of ring.scopes()) {
+    if (scope.kind !== 'path') continue;
+    const held = ring.current(scope);
+    if (held === null) continue;
+    const boxed = new Set<Did>();
+    for (const r of records) if (r.t === 'key' && r.id === held.ref.id && scopeName(r.scope) === scopeName(scope)) for (const b of r.sealedBy) if ('to' in b) boxed.add(b.to);
+    for (const [device, member] of state.via) {
+      if (state.removed.has(member) || !state.members.has(device) || boxed.has(device) || !boxed.has(member)) continue;
+      out.push({ ref: held.ref, box: boxTo(held.key, device) });
+    }
+  }
+  return out;
+}

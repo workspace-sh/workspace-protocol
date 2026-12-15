@@ -736,6 +736,7 @@ export class WorkspaceChild {
           ...(params.expiresInMs === undefined ? {} : { expiresInMs: params.expiresInMs }),
           ...(params.label === undefined ? {} : { label: params.label }),
           ...(params.role === undefined ? {} : { role: params.role }),
+          ...(params.path === undefined ? {} : { path: params.path }),
         });
         return { link, invite: record } satisfies WsCreateInviteResult;
       }
@@ -761,6 +762,16 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         await ws.unshareWithMember(params.path, params.memberDid as Did);
         return { ok: true } satisfies WsSetMemberRoleResult;
+      }
+      case 'wsUnshareWithGroup': {
+        const ws = this.require(params.handle);
+        await ws.unshareWithGroup(params.path, params.group);
+        return { ok: true } satisfies WsGroupResult;
+      }
+      case 'wsShareWithGroup': {
+        const ws = this.require(params.handle);
+        await ws.shareWithGroup(params.path, params.group, params.role);
+        return { ok: true } satisfies WsGroupResult;
       }
       case 'wsHoldersOf': {
         const ws = this.require(params.handle);
