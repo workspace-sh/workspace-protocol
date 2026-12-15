@@ -503,6 +503,8 @@ export function membership(records: readonly SystemRecord[]): Membership {
       // A viewer's writer keys, and those of the devices it vouched for, were taken away (unless a group still gives it more).
       if (!writesAnywhere(state, r.did, roleOf)) for (const did of [r.did, ...vouchedBy(state, r.did)]) writers.delete(did);
     } else if (r.t === 'remove') {
+      // Its groups first, while the log still knows whose device it was (a linked device's member stays in them).
+      foldGroups(state, r, roleOf);
       // What it vouched for goes with it.
       for (const device of vouchedBy(state, r.did)) {
         removals.set(device, r);
@@ -526,7 +528,7 @@ export function membership(records: readonly SystemRecord[]): Membership {
       list.push({ key: r.key, ...(r.blobs ? { blobs: r.blobs } : {}) });
       writers.set(r.did, list);
     }
-    foldGroups(state, r, roleOf);
+    if (r.t !== 'remove') foldGroups(state, r, roleOf);
   }
   return state;
 }
@@ -557,7 +559,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
       records.push(r);
       if ('cid' in r && typeof r.cid === 'string') applied.add(r.cid);
       // Groups follow every record that changes them (groups.ts); the other branches keep `state` themselves.
-      if (r.t === 'group' || r.t === 'remove' || r.t === 'key' || r.t === 'grant' || r.t === 'ungrant') foldGroups(state, r, roleOf);
+      if (r.t === 'group' || r.t === 'key' || r.t === 'grant' || r.t === 'ungrant') foldGroups(state, r, roleOf);
       await views.system.append(enc(r));
     };
     const authorisedOnce = async (block: Record<string, unknown>, cmd: string) => {
@@ -641,8 +643,13 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const a = minted ?? (await authorisedOnce(v, KEY_GIVE)) ?? (selfGiven !== null && !applied.has(selfGiven.cid) ? selfGiven : null);
         if (a === null) continue;
         const ref = readKeyRef(a.args);
-        const boxes = readBoxes(a.args.sealedBy);
-        if (ref === null || boxes === null) continue;
+        const read = readBoxes(a.args.sealedBy);
+        if (ref === null || read === null) continue;
+        // Boxes the log already has for this key add nothing: devices that give a key as the log grows can
+        // give the same one at once, and a record of nothing but those is kept by no device.
+        const given = boxesGiven(records, ref);
+        const boxes = read.filter((b) => !given.has(boxName(b)));
+        if (boxes.length === 0 && minted === null) continue;
         if (a.held === null && a.issuer !== rootDid && !groupKeyAuthority(state, a.issuer, ref.scope, minted !== null ? RANK.editor : RANK.viewer)) continue;
         if (ref.scope.kind === 'group') {
           // A group's key (groups.ts): to its members' devices alone.
@@ -778,11 +785,16 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const a = await authorisedOnce(v, MEMBERS_REMOVE);
         if (a === null || !isDid(a.args.did)) continue;
         const did = a.args.did;
-        if (did === rootDid || rankNow(state, rootDid, did) > reachOf(a, rootDid, state)) continue;
+        // Only one who manages the whole workspace removes, and only someone it reaches: a chain limited to a
+        // path reaches -1, which would otherwise pass for anyone not a member yet, and remove them ahead of time.
+        const reach = reachOf(a, rootDid, state);
+        if (did === rootDid || reach < RANK.manager || rankNow(state, rootDid, did) > reach) continue;
         if (node.optimistic) await host.ackWriter(node.from);
         // Kept with the invocation, which a gate refusing the device sends it as the reason.
         const at = typeof a.args.at === 'number' && Number.isSafeInteger(a.args.at) ? { at: a.args.at } : {};
         const removal: SystemRecord = { t: 'remove', did, cid: a.cid, ucan: v.ucan as string, ...at };
+        // Its groups first, while `via` still says whose device it was (groups.ts).
+        foldGroups(state, removal, roleOf);
         for (const d of [did, ...vouchedBy(state, did)]) {
           for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
           state.writers.delete(d);
@@ -1084,7 +1096,8 @@ async function mayWriteBlock(from: LogKey, header: BlockHeader, baseKey: LogKey,
     if (scope.kind === 'group') {
       // A group's key (groups.ts): its current epoch, from a current member (or the root's device).
       const writer = from === baseKey ? null : ([...state.writers].find(([, keys]) => keys.some((w) => w.key === from))?.[0] ?? '');
-      if (!groupBlockAllowed(state, header.key as KeyRef, writer as Did | null)) return false;
+      const ref = header.key as KeyRef;
+      if (!groupBlockAllowed(state, ref, writer as Did | null, (k) => records.some((r) => r.t === 'key' && sameKey(r, k)))) return false;
     } else if (header.paths.length === 0 ? scope.kind !== 'root' : !header.paths.every((p) => scopeCovers(scope, p))) return false;
   }
   if (from === baseKey) return true;
@@ -1221,8 +1234,21 @@ export async function removalHolds(
   const a = await authorised({ ucan: b4a.toString(container, 'base64') }, rootDid, MEMBERS_REMOVE);
   if (a === null || !isDid(a.args.did) || !about.includes(a.args.did)) return null;
   const state = membership(records);
-  if (rankNow(state, rootDid, a.args.did) > reachOf(a, rootDid, state)) return null;
+  const reach = reachOf(a, rootDid, state);
+  if (reach < RANK.manager || rankNow(state, rootDid, a.args.did) > reach) return null;
   return { did: a.args.did, cid: a.cid, at: typeof a.args.at === 'number' ? a.args.at : null };
+}
+
+/** How a box is named for telling it apart: whom it is to, or what key it is under. */
+function boxName(b: KeyBox): string {
+  return 'to' in b ? `to:${b.to}` : `under:${b.under.id}`;
+}
+
+/** The boxes the log has for key `ref` so far, by name. */
+function boxesGiven(records: readonly SystemRecord[], ref: KeyRef): Set<string> {
+  const out = new Set<string>();
+  for (const r of records) if (r.t === 'key' && sameKey(r, ref)) for (const b of r.sealedBy) out.add(boxName(b));
+  return out;
 }
 
 /** Whether `membership` (base64 container) holds delegations to `did` issued by `by` on its own chains from the root. */

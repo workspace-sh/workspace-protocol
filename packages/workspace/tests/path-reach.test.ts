@@ -185,3 +185,29 @@ test('nobody in a group given a role on the whole workspace is admitted to a pat
   assert.equal(roleOf(s, bob), 'viewer');
   assert.equal(groupWriteAllowed(s, bob, []), false);
 });
+
+test('a Manager on Projects/ removes no one, not even someone not admitted yet (#192 review, 1)', async () => {
+  const w = await workspace();
+  const maxSigner = await pathSigner(w.admin, MAX);
+  const stranger = didFromSeed(NOBODY);
+  await appendManaging(w.admin, { t: 'remove', ucan: await signed(maxSigner, ROOT_DID, MEMBERS_REMOVE, { did: stranger, path: 'Projects/x' }) });
+  assert.equal((await state(w.admin)).removed.has(stranger), false);
+});
+
+test('removing a linked device makes its member’s groups take a new key before anything more is written (#192 review, 3)', async () => {
+  const w = await workspace();
+  await changeGroup(w.admin, w.root.signer, ROOT_DID, { op: 'create', id: 'team', name: 'Team' });
+  await changeGroup(w.admin, w.root.signer, ROOT_DID, { op: 'add', id: 'team', did: ed });
+  const groupKey = random(32);
+  await appendKey(w.admin, w.root.signer, ROOT_DID, { scope: { kind: 'group', id: 'team' }, epoch: 0, id: keyId(groupKey) }, [boxTo(groupKey, ROOT_DID), boxTo(groupKey, ed)], true);
+  const phone = await w.open('ed3');
+  const edSigner = await member(ED, 'editor');
+  assert.equal(await askToWrite(phone, edSigner, ROOT_DID, undefined), true);
+  await vouchForDevice(phone, carol, (await linked(CAROL, edSigner)).membership!);
+  await w.admin.update();
+  assert.equal((await state(w.admin)).groups.get('team')!.needsEpoch, false);
+  await removeMember(w.admin, w.root.signer, ROOT_DID, carol);
+  const s = await state(w.admin);
+  assert.equal(s.groups.get('team')!.needsEpoch, true, 'the device held the group’s key');
+  assert.equal(s.groups.get('team')!.members.has(ed), true, 'its member stays in the group');
+});

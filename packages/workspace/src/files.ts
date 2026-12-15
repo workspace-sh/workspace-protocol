@@ -367,6 +367,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
   /** Whether the blob `ref` is sealed under the key a write to `path` would use now: then it may stand for `path` too. */
   const reusableFor = async (ref: BlobRef | undefined, path: string): Promise<boolean> => {
     if (ref === undefined) return false;
+    // A host that seals no blob per key (no `sealsAs`) has one reader set for all of them.
     if (host.sealedAs === undefined || host.sealsAs === undefined) return true;
     const want = await host.sealsAs(path);
     return want !== null && want === (await host.sealedAs(ref));

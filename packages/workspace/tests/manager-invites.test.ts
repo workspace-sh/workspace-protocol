@@ -404,3 +404,40 @@ test('the answering devices are capped so the index stays one DHT record: Admins
   const full = encodeGrantIndex(entries, answeringDevices(state, ROOT_DID, owner, MAX_ANSWERING).map(publicKeyFromDid));
   assert.ok(full.length <= 1_300, `${full.length} bytes`);
 });
+
+test('a claim under a delegation onward from an invite’s key is no invite: no use counted, nothing admitted (#192 review, 6)', async () => {
+  await inFolder(async (folder) => {
+    const { owner, all } = await team(folder);
+    const made = await owner.createInvite({ role: 'viewer', uses: 1 });
+    const token = tokenOf(made.link);
+    const chain = await readChain(token.chain);
+    // Whoever holds the link passes its key's authority to a key of its own, as many times as it likes.
+    const onward = seed(98);
+    const passed = await delegate({
+      issuer: await principalFromSeed(token.seed),
+      audience: (await principalFromSeed(onward)).did(),
+      subject: owner.rootDid,
+      cmd: INVITE_COMMAND,
+      policy: chain.at(-1)!.policy,
+      expiration: chain.at(-1)!.expiration,
+      meta: chain.at(-1)!.meta,
+    });
+    const verdict = (await answer(owner, await claimWith(onward, [...chain, passed], owner.rootDid, DAN_S), DAN_S)).verdict;
+    assert.notEqual(verdict, 'ok');
+    // Nor is a delegation to a key that no device recorded as an invite: no uninvite or use count could name it.
+    const unrecorded = seed(97);
+    const handMade = await delegate({
+      issuer: await principalFromSeed(ROOT),
+      audience: (await principalFromSeed(unrecorded)).did(),
+      subject: owner.rootDid,
+      cmd: INVITE_COMMAND,
+      policy: [['==', '.role', 'viewer']],
+      expiration: Math.floor(Date.now() / 1000) + 3600,
+      meta: { role: 'viewer', uses: 1 },
+    });
+    assert.notEqual((await answer(owner, await claimWith(unrecorded, [handMade], owner.rootDid, DAN_S), DAN_S)).verdict, 'ok');
+    // The invite itself still has its one use.
+    assert.equal((await answer(owner, await claimOf(made.link, owner.rootDid, ERIN_S), ERIN_S)).verdict, 'ok');
+    await Promise.all(all.map((w) => w.close()));
+  });
+});

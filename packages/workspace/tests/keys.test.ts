@@ -68,8 +68,12 @@ test('a key given later reaches a member admitted after it was minted', async ()
   await appendKey(device, await member(BOB), ROOT_DID, ref(key), [boxTo(key, didFromSeed(new Uint8Array(32).fill(99)))], false);
   await admin.update();
   assert.equal(keyRecords(await systemRecords(admin)).length, before);
-  // The same box from a member, for a member, is taken.
+  // A box from a member, for a member, is taken; one the log already has is not kept twice (#192 review, 10).
+  await appendKey(device, await member(BOB), ROOT_DID, ref(key), [boxTo(key, didFromSeed(BOB))], false);
+  await admin.update();
+  assert.equal(keyRecords(await systemRecords(admin)).length, before + 1);
   await appendKey(device, await member(BOB), ROOT_DID, ref(key), [boxTo(key, carol)], false);
+  await appendKey(admin, await asRoot(), ROOT_DID, ref(key), [boxTo(key, carol), boxTo(key, didFromSeed(BOB))], false);
   await admin.update();
   assert.equal(keyRecords(await systemRecords(admin)).length, before + 1);
 });

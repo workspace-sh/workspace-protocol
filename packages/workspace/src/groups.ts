@@ -131,7 +131,8 @@ export function groupWriteAllowed(state: Membership, did: Did, paths: readonly s
 export function groupHoldsUnder(state: Membership, under: KeyRef, path: string, known: (ref: KeyRef) => boolean): boolean {
   if (under.scope.kind !== 'group') return false;
   const g = state.groups.get(under.scope.id);
-  return g !== undefined && !g.deleted && g.paths.has(path) && known(under);
+  // Only under the group's current key: one minted before someone left is held by them.
+  return g !== undefined && !g.deleted && !g.needsEpoch && under.epoch === g.epoch && g.paths.has(path) && known(under);
 }
 
 /** A group's devices now: each member's, and each device a member linked. */
@@ -226,6 +227,8 @@ export function groupGrantRecord(a: { issuer: Did; args: Record<string, unknown>
   const g = state.groups.get(group);
   if (g === undefined || g.deleted || g.paths.get(path) === role) return null;
   if (reach < RANK.editor || RANK[role] > reach) return null;
+  // Changing what a group is given needs reach over every role it holds, as a group record does.
+  if (heldRank(g) > reach) return null;
   return { t: 'grant', group, path, role, by: a.issuer, cid: a.cid };
 }
 
@@ -249,8 +252,10 @@ export interface GroupUngrant {
 export function groupUngrantRecord(a: { issuer: Did; args: Record<string, unknown>; cid: string }, state: Membership, reach: number): GroupUngrant | null {
   const { group, path } = a.args;
   if (a.args.ungrant !== true || typeof group !== 'string' || typeof path !== 'string' || !isWorkspacePath(path)) return null;
-  const held = state.groups.get(group)?.paths.get(path);
-  if (held === undefined || reach < RANK.editor || RANK[held] > reach) return null;
+  const g = state.groups.get(group);
+  const held = g?.paths.get(path);
+  if (g === undefined || held === undefined || reach < RANK.editor || RANK[held] > reach) return null;
+  if (heldRank(g) > reach) return null;
   return { t: 'ungrant', group, path, by: a.issuer, cid: a.cid };
 }
 
@@ -312,7 +317,10 @@ export function groupKeyAllowed(
   // Boxes added to a key already minted.
   if (!mint || known) return known;
   if (issuer !== rootDid && !writes(issuer)) return false;
-  return ref.epoch === g.epoch + 1 || (ref.epoch === g.epoch && !g.needsEpoch);
+  // The next epoch only when one is needed (the first key, or someone left since); else another key at this
+  // epoch, as two members minting at once make (writers use the lowest id).
+  if (ref.epoch === g.epoch + 1) return g.epoch < 0 || g.needsEpoch;
+  return ref.epoch === g.epoch && !g.needsEpoch;
 }
 
 /**
@@ -321,10 +329,10 @@ export function groupKeyAllowed(
  * device or a current member of the group. Edit on the block's paths is
  * checked as for any block.
  */
-export function groupBlockAllowed(state: Membership, ref: KeyRef, writer: Did | null): boolean {
+export function groupBlockAllowed(state: Membership, ref: KeyRef, writer: Did | null, known: (ref: KeyRef) => boolean): boolean {
   if (ref.scope.kind !== 'group') return false;
   const g = state.groups.get(ref.scope.id);
-  if (g === undefined || g.deleted || g.needsEpoch || ref.epoch !== g.epoch) return false;
+  if (g === undefined || g.deleted || g.needsEpoch || ref.epoch !== g.epoch || !known(ref)) return false;
   return writer === null || inGroup(state, g.id, writer);
 }
 
@@ -368,7 +376,14 @@ export function foldGroups(state: Membership, r: SystemRecord, roleOf: (state: M
     }
     for (const did of before) if (!writesAnywhere(state, did, roleOf)) state.writers.delete(did);
   } else if (r.t === 'remove') {
-    for (const g of state.groups.values()) if (g.members.has(r.did)) leave(g, r.did, r.at);
+    const owner = state.via.get(r.did);
+    if (owner !== undefined) {
+      // A linked device removed: its member stays in its groups, but the device held their keys, so
+      // nothing more is written under them until the next member to write mints a new one.
+      for (const g of state.groups.values()) if (!g.deleted && g.members.has(owner) && g.epoch >= 0) g.needsEpoch = true;
+    } else {
+      for (const g of state.groups.values()) if (g.members.has(r.did)) leave(g, r.did, r.at);
+    }
   } else if (r.t === 'key' && r.scope.kind === 'group') {
     const g = state.groups.get(r.scope.id);
     if (g !== undefined && r.epoch > g.epoch) {
@@ -450,32 +465,6 @@ export function lackingGroupKey(state: Membership, rootDid: Did, g: Group, id: s
 // Folders and files given to a group (#190's path grants, with a group as grantee).
 // ---------------------------------------------------------------------------
 
-/**
- * Whether record `i` takes a path's key away from someone: they left a group
- * (or the workspace, or the group was deleted) that held the path or a folder
- * above it then. The path's key is replaced lazily, as for a member's grant
- * (access.ts `needsNewEpoch`): the old one was sealed under the group's key,
- * which the person who left holds.
- */
-export function groupLeftAt(records: readonly SystemRecord[], i: number, scope: KeyScope): boolean {
-  if (scope.kind !== 'path') return false;
-  const r = records[i]!;
-  const lost = r.t === 'group' && (r.op === 'remove' || r.op === 'delete') ? r.id : r.t === 'remove' ? null : undefined;
-  if (lost === undefined) return false;
-  const holds = (gid: string) => records.slice(0, i).some((x) => x.t === 'grant' && x.group === gid && pathUnder(scope.path, x.path));
-  if (lost !== null) return holds(lost);
-  // Removed from the workspace: any group it was in that held the path.
-  const did = (r as Extract<SystemRecord, { t: 'remove' }>).did;
-  const groups = new Map<string, Set<Did>>();
-  for (const x of records.slice(0, i)) {
-    if (x.t !== 'group') continue;
-    if (x.op === 'create') groups.set(x.id, new Set());
-    else if (x.op === 'add') groups.get(x.id)?.add(x.did!);
-    else if (x.op === 'remove') groups.get(x.id)?.delete(x.did!);
-    else if (x.op === 'delete') groups.delete(x.id);
-  }
-  return [...groups].some(([gid, members]) => members.has(did) && holds(gid));
-}
 
 /**
  * The boxes a new key of `path` gets for the groups the path was given to:

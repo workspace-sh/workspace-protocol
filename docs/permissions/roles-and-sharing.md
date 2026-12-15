@@ -258,9 +258,13 @@ path's, or a group's.
   for a role that writes, joining as a writer, with no limit: the gate's
   invocation names no path, and keys decide what a connection reads; every
   block a writer appends is still checked against its paths. The maker
-  shares only what it holds there, at its role there or below; reach is
-  counted per path, so a Manager given `Projects/` manages only there (its
-  managing names no path, so it admits and removes no one).
+  shares only what it holds there, at its role there or below. Managing
+  given on a path counts only where a record names that path and checks it
+  against the issuer's rank there: a Manager given `Projects/` shares within
+  it and admits people to it alone (invites to a path, `member` with
+  `scoped`), and reaches nothing on the whole workspace. It changes no role,
+  removes no one, sets no relays, and narrows no existing member to a path,
+  whatever path it names in what it signs.
 - **Members admitted to paths alone** (`member` with `scoped`) have no
   whole-workspace grant and never get the root key: what they hold is their
   grants. No device delivers them a whole-workspace grant on sight.

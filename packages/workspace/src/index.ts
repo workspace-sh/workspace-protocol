@@ -713,6 +713,9 @@ const FLUSH_DEBOUNCE_MS = 2_000;
  */
 const GRANT_REFRESH_MS = 6 * 60 * 60 * 1000;
 
+/** How long each device after the first waits, in turn, before giving a key a box it still lacks. */
+const KEY_GIVE_WAIT_MS = 3_000;
+
 /** Transport-form directory for one log (workspace-format.md § store/). */
 function transportDir(folder: string, key: string): string {
   return `${folder}/.workspace/store/v1/${key}`;
@@ -2513,24 +2516,54 @@ export class Workspace {
    * members now and to the root.
    */
   private async groupKey(id: string): Promise<{ ref: import('./keys.ts').KeyRef; key: Uint8Array }> {
-    await this.base.update();
-    const records = await systemRecords(this.base);
-    const state = membership(records);
-    const g = state.groups.get(id);
-    if (g === undefined || g.deleted) throw new Error('there is no such group in this workspace');
-    if (this.root === null && !groupsOf(state, this.did).includes(g)) throw new Error('only a member of a group writes for it');
-    const held = (await this.keyring()).current(groupScope(id));
-    if (held !== null && held.ref.epoch === g.epoch && !g.needsEpoch) return held;
-    const key = randomBytes32();
-    const ref = { scope: groupScope(id), epoch: g.epoch + 1, id: keyId(key) };
-    const to = lackingGroupKey(state, this.rootDid, g, ref.id, records);
-    const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
-    await appendKey(this.base, signer, this.rootDid, ref, to.map((d) => boxTo(key, d)), true);
-    await this.base.update();
-    this.ring = null;
-    const now = (await this.keyring()).current(groupScope(id));
-    if (now === null) throw new Error('the group’s new key wasn’t taken');
-    return now;
+    // Checked against the log again after minting: a key the log didn't take, or one an epoch behind
+    // because someone left meanwhile, would have every block sealed under it dropped (groupBlockAllowed).
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await this.base.update();
+      const records = await systemRecords(this.base);
+      const state = membership(records);
+      const g = state.groups.get(id);
+      if (g === undefined || g.deleted) throw new Error('there is no such group in this workspace');
+      if (this.root === null && !groupsOf(state, this.did).includes(g)) throw new Error('only a member of a group writes for it');
+      this.ring = null;
+      const held = (await this.keyring()).current(groupScope(id));
+      const inLog = (ref: import('./keys.ts').KeyRef) => records.some((r) => r.t === 'key' && r.id === ref.id && r.epoch === ref.epoch);
+      if (held !== null && held.ref.epoch === g.epoch && !g.needsEpoch && inLog(held.ref)) return held;
+      // The next epoch only when one is needed; else another key at this one, which this device lacks.
+      const key = randomBytes32();
+      const epoch = g.epoch < 0 || g.needsEpoch ? g.epoch + 1 : g.epoch;
+      const ref = { scope: groupScope(id), epoch, id: keyId(key) };
+      const to = lackingGroupKey(state, this.rootDid, g, ref.id, records);
+      const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
+      await appendKey(this.base, signer, this.rootDid, ref, to.map((d) => boxTo(key, d)), true);
+    }
+    throw new Error('the group’s key changed while this device was writing for it: try again');
+  }
+
+  /** When this device first saw each box a key lacks (`<key id>><box>`): how long it has waited for the device whose turn it is. */
+  private readonly lackingSince = new Map<string, number>();
+
+  /**
+   * Whether it's this device's turn to give key `id` a box it lacks: every
+   * device holding the key sees the same gap, so the current holder with the
+   * lowest DID gives it at once, and each of the others only after waiting
+   * its place in that order, in case the first is offline. The log keeps no
+   * box twice, whoever gives it (`apply`).
+   */
+  private myTurnToGive(state: Membership, records: readonly SystemRecord[], id: string, box: string): boolean {
+    const me = this.root ? this.rootDid : this.did;
+    const holders = new Set<Did>();
+    for (const r of records) if (r.t === 'key' && r.id === id) for (const b of r.sealedBy) if ('to' in b) holders.add(b.to);
+    const current = [...holders].filter((d) => d === this.rootDid || (state.members.has(d) && !state.removed.has(state.via.get(d) ?? d))).sort();
+    const found = current.indexOf(me);
+    if (found === 0) return true;
+    // A device holding it some other way (under another key) goes after every device it was given to.
+    const place = found < 0 ? current.length : found;
+    const name = `${id}>${box}`;
+    const since = this.lackingSince.get(name) ?? Date.now();
+    this.lackingSince.set(name, since);
+    if (this.lackingSince.size > 4096) this.lackingSince.clear();
+    return Date.now() - since >= place * KEY_GIVE_WAIT_MS;
   }
 
   /** Give each group key this device holds at its group's current epoch to the group's devices that have no box for it yet. */
@@ -2543,7 +2576,7 @@ export class Workspace {
       const held = ring.current(groupScope(g.id));
       if (held === null || held.ref.epoch !== g.epoch) continue;
       if (this.root === null && !groupsOf(state, this.did).includes(g)) continue;
-      const to = lackingGroupKey(state, this.rootDid, g, held.ref.id, records);
+      const to = lackingGroupKey(state, this.rootDid, g, held.ref.id, records).filter((d) => this.myTurnToGive(state, records, held.ref.id, `to:${d}`));
       if (to.length === 0 || this.closed) continue;
       const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
       await appendKey(this.base, signer, this.rootDid, held.ref, to.map((d) => boxTo(held.key, d)), false);
@@ -2552,6 +2585,7 @@ export class Workspace {
     // and each path key a member holds, to the devices it linked (access.ts).
     for (const { ref, box } of [...groupPathKeysToGive(state, records, ring), ...linkedKeysToGive(state, records, ring)]) {
       if (this.closed) return;
+      if (!this.myTurnToGive(state, records, ref.id, 'to' in box ? `to:${box.to}` : `under:${box.under.id}`)) continue;
       const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
       await appendKey(this.base, signer, this.rootDid, ref, [box], false);
     }
@@ -3128,6 +3162,13 @@ export class Workspace {
       this.invites.revoke(leaf.cid);
       return { verdict: 'revoked', inviteId: leaf.cid };
     }
+    // The invite itself, never a delegation onward from its key: the key a link holds could re-delegate to a
+    // key of its own, and a claim under that would be an invite nobody made, which no uninvite or use count
+    // names. So the last delegation is from the root or a member, to the key that signs the claim, and the
+    // log (or this device) knows it as an invite.
+    const madeByMember = maker === this.rootDid || (state.members.has(maker) && !state.removed.has(state.via.get(maker) ?? maker));
+    const knownInvite = state.invites.has(leaf.cid) || this.invites.get(leaf.cid) !== undefined;
+    if (!madeByMember || leaf.audience !== invocation.issuer || !knownInvite) return { verdict: 'unknown', inviteId: '' };
     // One this device can't give is another's to answer: nothing spent here. A path invite: it must reach its role on its path, and share it.
     if (this.root === null && (path === undefined ? (await this.reach(state)) < need || !(await this.mints(role)) : pathRank(state, this.rootDid, this.did, path) < need)) {
       return { verdict: 'unknown', inviteId: '' };

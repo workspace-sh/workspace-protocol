@@ -20,7 +20,7 @@ import { wrap, publicKeyFromDid } from '@workspace.sh/p2p-runtime';
 import type { Envelope } from '@workspace.sh/portable-bootstrap';
 import { chainFor, containerEncode, delegate, readChains, type Principal } from '@workspace.sh/ucan-boundary';
 
-import { groupHolders, groupLeftAt, groupPathBoxes, recordGroupGrant } from './groups.ts';
+import { groupHolders, groupPathBoxes, recordGroupGrant } from './groups.ts';
 import { appendKey, keyRecords, membership, pathGrantCommands, recordGrant, recordUngrant, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
 import {
   boxTo,
@@ -142,11 +142,80 @@ function directHolders(state: Membership, path: string): Did[] {
   return [...out];
 }
 
+/**
+ * What took a scope's key away from someone, read once per list of records
+ * (folding them in one pass, rather than once per file a sync writes):
+ * the last record after which every scope needs a new epoch (a member of the
+ * whole workspace, or a device, removed), and each record after which the
+ * scopes under a path do (a path taken back; a member given paths removed; a
+ * group that held them left or deleted). And each scope's newest epoch, with
+ * where it was first minted.
+ */
+interface Losses {
+  whole: number;
+  paths: Array<{ i: number; path: string }>;
+  newest: Map<string, { epoch: number; at: number }>;
+}
+
+const lossesSeen = new WeakMap<readonly SystemRecord[], Losses>();
+
+function lossesOf(records: readonly SystemRecord[]): Losses {
+  const seen = lossesSeen.get(records);
+  if (seen !== undefined) return seen;
+  const out: Losses = { whole: -1, paths: [], newest: new Map() };
+  const scoped = new Set<Did>();
+  const via = new Map<Did, Did>();
+  const grants: Array<{ to: Did; path: string }> = [];
+  const groups = new Map<string, { members: Set<Did>; paths: Set<string> }>();
+  for (let i = 0; i < records.length; i++) {
+    const r = records[i]!;
+    if (r.t === 'key') {
+      const name = scopeName(r.scope);
+      const was = out.newest.get(name);
+      if (was === undefined || r.epoch > was.epoch) out.newest.set(name, { epoch: r.epoch, at: i });
+    } else if (r.t === 'member') {
+      if (r.via) via.set(r.did, r.via);
+      else {
+        via.delete(r.did);
+        if (r.scoped) scoped.add(r.did);
+        else scoped.delete(r.did);
+      }
+    } else if (r.t === 'grant') {
+      if (r.group !== undefined) groups.get(r.group)?.paths.add(r.path);
+      else if (r.to !== undefined) grants.push({ to: r.to, path: r.path });
+    } else if (r.t === 'ungrant') {
+      // A path taken back (from a member or a group): that scope, and those beneath it.
+      out.paths.push({ i, path: r.path });
+      if (r.to !== undefined) for (let j = grants.length - 1; j >= 0; j--) if (grants[j]!.to === r.to && grants[j]!.path === r.path) grants.splice(j, 1);
+      if (r.group !== undefined) groups.get(r.group)?.paths.delete(r.path);
+    } else if (r.t === 'group') {
+      if (r.op === 'create') groups.set(r.id, { members: new Set(), paths: new Set() });
+      else if (r.op === 'add') groups.get(r.id)?.members.add(r.did!);
+      else if (r.op === 'remove' || r.op === 'delete') {
+        // Someone left a group, or it went: what it held (groups.ts).
+        for (const path of groups.get(r.id)?.paths ?? []) out.paths.push({ i, path });
+        if (r.op === 'remove') groups.get(r.id)?.members.delete(r.did!);
+        else groups.delete(r.id);
+      }
+    } else if (r.t === 'remove') {
+      // Anyone but a member given paths alone held every scope; such a member, what it was given and what its groups hold.
+      if (!scoped.has(r.did)) out.whole = i;
+      else {
+        for (const g of grants) if (g.to === r.did) out.paths.push({ i, path: g.path });
+        for (const g of groups.values()) if (g.members.has(r.did)) for (const path of g.paths) out.paths.push({ i, path });
+      }
+      for (const [device, by] of [...via]) if (by === r.did) via.delete(device);
+      via.delete(r.did);
+      for (const g of groups.values()) g.members.delete(r.did);
+    }
+  }
+  lossesSeen.set(records, out);
+  return out;
+}
+
 /** The highest epoch any key of `scope` has in the log, or -1. */
 function epochOf(records: readonly SystemRecord[], scope: KeyScope): number {
-  let epoch = -1;
-  for (const r of records) if (r.t === 'key' && scopeName(r.scope) === scopeName(scope)) epoch = Math.max(epoch, r.epoch);
-  return epoch;
+  return lossesOf(records).newest.get(scopeName(scope))?.epoch ?? -1;
 }
 
 /**
@@ -155,23 +224,12 @@ function epochOf(records: readonly SystemRecord[], scope: KeyScope): number {
  * epoch was minted. A member of the whole workspace held every scope.
  */
 export function needsNewEpoch(records: readonly SystemRecord[], scope: KeyScope): boolean {
-  const epoch = epochOf(records, scope);
-  if (epoch < 0) return false;
-  const minted = records.findIndex((r) => r.t === 'key' && scopeName(r.scope) === scopeName(scope) && r.epoch === epoch);
-  for (let i = minted + 1; i < records.length; i++) {
-    const r = records[i]!;
-    // A path taken back from a member: that scope, and those beneath it.
-    if (r.t === 'ungrant') {
-      if (scope.kind === 'path' && pathUnder(scope.path, r.path)) return true;
-      continue;
-    }
-    // Someone left a group that holds it (groups.ts).
-    if (groupLeftAt(records, i, scope)) return true;
-    if (r.t !== 'remove') continue;
-    const before = membership(records.slice(0, i));
-    if (!before.scoped.has(r.did)) return true;
-    if (scope.kind === 'path' && before.grants.some((g) => g.to === r.did && (pathUnder(scope.path, g.path) || g.path === scope.path))) return true;
-  }
+  const losses = lossesOf(records);
+  const newest = losses.newest.get(scopeName(scope));
+  if (newest === undefined) return false;
+  if (losses.whole > newest.at) return true;
+  if (scope.kind !== 'path') return false;
+  for (const l of losses.paths) if (l.i > newest.at && (pathUnder(scope.path, l.path) || l.path === scope.path)) return true;
   return false;
 }
 
