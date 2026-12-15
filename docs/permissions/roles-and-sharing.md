@@ -181,7 +181,7 @@ grant covers, signed by the device using it, carrying the chain as proofs:
 | `/workspace/files/read/form` | `{share}` | a form link |
 | `/workspace/files/edit/add` | `{share, entry, digest}` | a form link, through the visitor's own key |
 | `/workspace/files/share` | `{share, scope, access, guest, expiresAt, updatedAt, meet?, grant?}` to record a link; `{share, updatedAt, revoke}` to turn it off | Collaborator, Manager, Admin |
-| `/workspace/manage/members/add`, `/role`, `/invite` | `{did, role?}` | Manager, Admin, up to its own role |
+| `/workspace/manage/members/add`, `/role`, `/invite` | `{did, role?}`; an admission on an invite names it too (`invite`), so every device counts its uses. An `invite` record carries the invite's chain, its own authority | Manager, Admin, up to its own role |
 | `/workspace/manage/members/remove` | `{did, at}`: the `remove` record every member's gate refuses the device on | Manager, Admin, up to its own role |
 | `/workspace/manage/members/uninvite` | `{invite}`: the `uninvite` record, honoured where a claim is answered when its issuer made the invite or is the Owner or an Admin. Not under `/invite`, which an invite's own key holds | Manager, Admin |
 | `/workspace/manage/settings/relays` | `{allow, only?}` | Manager, Admin |
@@ -462,15 +462,20 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
   from the Owner's (`createInvite`, `listInvites`, `revokeInvite`,
   `setRequestsEnabled` and the request inbox, in the SDK and over IPC). An
   invite is delegated from the maker's own chain, for any of the four roles up
-  to the maker's own. Any of these devices answers a claim or a request on
-  the request channel. It refuses an invite whose maker no longer reaches its
-  role, whose chain passes through someone removed, or that was taken back in
-  the log. It admits the device in the log and hands it the grant there.
-  Each device counts an invite's uses itself. `revokeInvite` works from the
-  device that made the invite, or from the Owner's or an Admin's: an
-  `uninvite` record in the log, or a `/ucan/revoke` on the Owner's device for
-  its own. The grant records a device finds from the link alone stay the
-  Owner's device's (root-signed).
+  to the maker's own, and recorded in the log (`invite`: its chain, never its
+  seed). The log takes it only from a maker that reaches the role. Every one
+  of these devices knows every invite, answers a claim or a request on the
+  request channel, and lists every invite as live, taken back, lapsed or used.
+  It refuses an invite whose maker no longer reaches its role, whose chain
+  passes through someone removed, or that was taken back in the log. It
+  admits the device in the log, naming the invite, and hands it the grant
+  there. Each device counts an invite's uses itself, less the admissions the
+  log names it in. `revokeInvite` works from the device that made the invite,
+  or from the Owner's or an Admin's: an `uninvite` record in the log, or a
+  `/ucan/revoke` on the Owner's device for its own. The grant records a
+  device finds from the link alone stay the Owner's device's (root-signed).
+  Their index also names up to three Admins' and Managers' devices for a
+  joiner to meet through a relay.
 - Grants delivered in the log (`deliver` records), which any Admin's or
   Manager's device publishes and every member replicates; a member's device
   also takes up grants on the key delivery log of a workspace made before

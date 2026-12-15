@@ -34,7 +34,7 @@ const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
-import { admitMember, askToWrite, isRole, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
+import { admitMember, answeringDevices, askToWrite, isRole, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -95,6 +95,7 @@ import {
   verifyMembership,
   presentMembership,
   workspaceIdForRoot,
+  MAX_ANSWERING,
   MAX_GRANTS,
   consumeEnvelope,
   decodeGrant,
@@ -1018,6 +1019,7 @@ export class Workspace {
       this.noteReadmissions();
       this.noteUnshares();
       this.regrantOnSightSoon();
+      this.readLogSoon();
     });
     // A grant delivered for a new role may arrive after the record that gave it.
     this.offDelivery = this.keyDeliveryLog.on('append', () => this.askToWriteInBackground());
@@ -1036,6 +1038,7 @@ export class Workspace {
     this.askToWriteInBackground();
     this.noteReadmissions();
     this.regrantOnSightSoon();
+    this.readLogSoon();
     // The devices that answer for the workspace, its creator's among them, from the root-signed
     // index on the DHT. No record in the base names them, so without this a member that opened the
     // workspace after joining never looks for them through a relay, and never meets them where a
@@ -1407,7 +1410,7 @@ export class Workspace {
     // the SAME object, so toggling it here is visible there with no wiring.
     const { invites, members } = await adminStores(opts.storage, workspaceId);
 
-    const requestHolder: RequestHolder = { on: false, inbox: null };
+    const requestHolder: RequestHolder = { on: false, inbox: null, logInvites: [] };
 
     // Who the root has said is no longer a member. The gate closure below
     // reads this object, and the workspace fills it from the key delivery log
@@ -1555,7 +1558,7 @@ export class Workspace {
     // or a Manager's (`setRequestsEnabled` and `createInvite` check which).
     const { invites, members } = await adminStores(opts.storage, workspaceId);
 
-    const requestHolder: RequestHolder = { on: false, inbox: null };
+    const requestHolder: RequestHolder = { on: false, inbox: null, logInvites: [] };
 
     // Who the root has said is no longer a member. The gate closure below
     // reads this object, and the workspace fills it from the key delivery log
@@ -1709,7 +1712,7 @@ export class Workspace {
     // Kept where `open` reads them: a device that joins as an Admin or a
     // Manager makes invites and admits members, and answers for them after a restart.
     const { invites, members } = await adminStores(opts.storage, workspaceId);
-    const requestHolder: RequestHolder = { on: false, inbox: null };
+    const requestHolder: RequestHolder = { on: false, inbox: null, logInvites: [] };
 
     const runtime = await opts.createRuntime({
       storage: opts.storage,
@@ -1889,7 +1892,7 @@ export class Workspace {
     // Kept where `open` reads them: a device that joins as an Admin or a
     // Manager makes invites and admits members, and answers for them after a restart.
     const { invites, members } = await adminStores(opts.storage, workspaceId);
-    const requestHolder: RequestHolder = { on: false, inbox: null };
+    const requestHolder: RequestHolder = { on: false, inbox: null, logInvites: [] };
     const door = requestDoor(requestHolder, invites);
 
     const runtime = await opts.createRuntime({
@@ -2147,10 +2150,14 @@ export class Workspace {
     }
     // Each publish needs a higher sequence number than the last one stored.
     this.grantSeq = Math.max(Date.now(), this.grantSeq + 1);
-    // Published even with no grants: it also names this device as the one
-    // answering for the workspace, which a device joining from a link or an
-    // invite meets through a relay when it cannot reach it directly.
-    await this.runtime.putSignedRecord!(this.rootKeyPair!, encodeGrantIndex(entries, [publicKeyFromDid(this.did)]), this.grantSeq);
+    // Published even with no grants: it also names the devices answering for
+    // the workspace, this one first, which a device joining from a link or an
+    // invite meets through a relay when it cannot reach them directly.
+    // And the Admins' and Managers' devices, which answer invites and requests too: a joiner meets
+    // whichever is online through a relay. Capped so the index stays one DHT record (answeringDevices).
+    const answering = answeringDevices(membership(await systemRecords(this.base)), this.rootDid, this.did, MAX_ANSWERING);
+    this.answeringPublished = answering.join(' ');
+    await this.runtime.putSignedRecord!(this.rootKeyPair!, encodeGrantIndex(entries, answering.map(publicKeyFromDid)), this.grantSeq);
     return entries.length;
   }
 
@@ -2273,6 +2280,68 @@ export class Workspace {
   private async deliver(envelope: Envelope): Promise<void> {
     await deliverGrant(this.base, envelope);
     if (this.keyDeliveryLog.writable) await publishDelivery(this.keyDeliveryLog, envelope);
+  }
+
+  /** The log's membership as last read for invites and the answering devices: what `listInvites` reads. */
+  private logState: Membership | null = null;
+  private logReadAt = -1;
+  private readingLog = false;
+  private readLogAgain = false;
+  /** The read running now, which closing waits for. */
+  private logRun: Promise<void> = Promise.resolve();
+  /** The answering devices the grant index last named, joined. */
+  private answeringPublished = '';
+
+  /** Read the log again for invites and answering devices, one read at a time, the last one after everything seen. */
+  private readLogSoon(): void {
+    if (this.closed) return;
+    if (this.readingLog) {
+      this.readLogAgain = true;
+      return;
+    }
+    this.readingLog = true;
+    this.logRun = (async () => {
+      do {
+        this.readLogAgain = false;
+        await this.readLog();
+      } while (this.readLogAgain && !this.closed);
+    })()
+      .catch((e: unknown) => {
+        // eslint-disable-next-line no-console
+        if (!this.closed) console.warn(`[workspace] could not read invites from the log: ${e instanceof Error ? e.message : String(e)}`);
+      })
+      .finally(() => {
+        this.readingLog = false;
+      });
+  }
+
+  /**
+   * The invites in the log this device can answer (any it reaches the role
+   * of and can make a grant for, from the Owner's, an Admin's or a Manager's
+   * device), for the request door; and on the Owner's device, a new grant
+   * index when the Admins and Managers it names change.
+   */
+  private async readLog(): Promise<void> {
+    const length = this.base.systemLength;
+    if (this.closed || length === this.logReadAt) return;
+    const state = membership(await systemRecords(this.base));
+    this.logState = state;
+    this.logReadAt = length;
+    if (this.requestHolder !== null) {
+      const reach = await this.reach(state);
+      const mints = new Map<Role, boolean>();
+      const live: number[] = [];
+      for (const i of state.invites.values()) {
+        if (i.expiresAt * 1000 <= Date.now() || reach < Math.max(RANK.manager, RANK[i.role])) continue;
+        if (!mints.has(i.role)) mints.set(i.role, await this.mints(i.role));
+        if (mints.get(i.role)) live.push(i.expiresAt * 1000);
+      }
+      this.requestHolder.logInvites = live;
+      if (!this.closed) await this.syncRequestTopic();
+    }
+    if (this.publishesGrants() && answeringDevices(state, this.rootDid, this.did, MAX_ANSWERING).join(' ') !== this.answeringPublished) {
+      this.publishGrantsInBackground();
+    }
   }
 
   /** Members a grant is being made for here right now: the on-sight check leaves them to it. */
@@ -2698,6 +2767,8 @@ export class Workspace {
       meta: { role, uses },
     });
     const chain = chainContainer([...above, delegation]);
+    // In the log, so every device that answers claims knows of it: its chain, never its seed.
+    await recordInvite(this.base, chain, now);
     const record = this.invites.create({
       id: delegation.cid,
       now,
@@ -2744,13 +2815,9 @@ export class Workspace {
     const role: Role = isRole(args.role) ? args.role : 'editor';
     await this.base.update();
     const state = membership(await systemRecords(this.base));
-    const member = (did: Did) => state.via.get(did) ?? did;
     const maker = leaf.issuer;
-    const takenBack = (state.uninvited.get(leaf.cid) ?? []).some(
-      (by) => by === this.rootDid || member(by) === member(maker) || rankNow(state, this.rootDid, by) >= RANK.admin,
-    );
     const makerReach = maker === this.rootDid ? OWNER_RANK : reachOf({ issuer: maker, held: invocation.proofs.at(-2)?.cmd ?? null }, this.rootDid, state);
-    if (takenBack || !this.chainsHold([invocation.proofs]) || makerReach < Math.max(RANK.manager, RANK[role])) {
+    if (takenBack(state, this.rootDid, leaf.cid, maker) || !this.chainsHold([invocation.proofs]) || makerReach < Math.max(RANK.manager, RANK[role])) {
       this.invites.revoke(leaf.cid);
       return { verdict: 'revoked', inviteId: leaf.cid };
     }
@@ -2765,12 +2832,40 @@ export class Workspace {
       uses,
       role,
     });
+    // Claims other devices answered, as the log has them by now: each counts against this device's own.
+    const admitted = [...(state.inviteUses.get(leaf.cid) ?? [])].filter((did) => did !== claimer).length;
+    this.invites.atMost(leaf.cid, uses - admitted);
     return { verdict: this.invites.claim(leaf.cid), inviteId: leaf.cid };
   }
 
-  /** The invites still worth showing, newest first. Never their secrets. */
+  /**
+   * The invites still worth showing, newest first, never their secrets: every
+   * invite in the log (made on any device) and those this device made or
+   * answered. Each says whether it was taken back (`revoked`), has lapsed
+   * (`expired`, listed for a week after), or is used up (`usesLeft` 0, from
+   * this device's count and the members the log says it admitted).
+   */
   listInvites(): InviteRecord[] {
-    return this.invites.list();
+    const now = Date.now();
+    const out = new Map(this.invites.list(now).map((r) => [r.id, r]));
+    const state = this.logState;
+    if (state === null) return [...out.values()];
+    for (const i of state.invites.values()) {
+      const expiresAt = i.expiresAt * 1000;
+      if (expiresAt <= now - INVITE_LIFETIME_MS) continue;
+      const own = out.get(i.id);
+      const usesLeft = Math.max(0, Math.min(own?.usesLeft ?? i.uses, i.uses - (state.inviteUses.get(i.id)?.size ?? 0)));
+      const revoked = (own?.revoked ?? false) || takenBack(state, this.rootDid, i.id, i.maker) || this.revoked.isRevoked(i.id);
+      out.set(i.id, {
+        ...(own ?? { id: i.id, createdAt: i.at, role: i.role }),
+        expiresAt,
+        usesLeft,
+        revoked,
+        maker: i.maker,
+        ...(expiresAt <= now ? { expired: true } : {}),
+      });
+    }
+    return [...out.values()].sort((a, b) => b.createdAt - a.createdAt);
   }
 
   /**
@@ -2811,7 +2906,8 @@ export class Workspace {
     await this.base.update();
     const state = membership(await systemRecords(this.base));
     // The device that made it holds its chain; anyone else must be the Owner or an Admin.
-    if (known?.chain === undefined && (await this.reach(state)) < RANK.admin) {
+    const mine = known?.chain !== undefined || state.invites.get(id)?.maker === this.did;
+    if (!mine && (await this.reach(state)) < RANK.admin) {
       throw new Error('only the device that made an invite, the Owner or an Admin can take it back');
     }
     if (known?.revoked === true || (state.uninvited.get(id) ?? []).includes(this.root ? this.rootDid : this.did)) return false;
@@ -2899,7 +2995,7 @@ export class Workspace {
     // then fails partway through delivery is still someone this workspace let
     // in, and an admin looking for them must be able to find them.
     this.members.record(recipientDid, admission);
-    const envelope = await this.admitAndDeliver(recipientDid, admitAs);
+    const envelope = await this.admitAndDeliver(recipientDid, admitAs, admission.via === 'invite' ? admission.inviteId : undefined);
     // Link carrier: the grant records a device finds from the link alone.
     // Network-bound, so the invite does not wait for it.
     if (this.publishesGrants()) this.publishGrantsInBackground();
@@ -2916,7 +3012,7 @@ export class Workspace {
    * when this device can't make that grant: an Admin's or the Owner's device
    * delivers it on sight.
    */
-  private async admitAndDeliver(did: Did, role: Role): Promise<Envelope | null> {
+  private async admitAndDeliver(did: Did, role: Role, invite?: string): Promise<Envelope | null> {
     const signer = await this.asManager();
     if (did === this.did) throw new Error('a device cannot admit itself');
     await this.base.update();
@@ -2937,7 +3033,8 @@ export class Workspace {
     }
     this.delivering.add(did);
     try {
-      await admitMember(this.base, signer, this.rootDid, did, role);
+      // Naming the invite it claimed, if any: every device then counts that use.
+      await admitMember(this.base, signer, this.rootDid, did, role, invite);
       // The live carrier, after the record: the log takes a grant only for a member.
       if (envelope) await this.deliver(envelope);
     } finally {
@@ -3011,13 +3108,14 @@ export class Workspace {
    * Be on the request topic exactly while there is something to answer there.
    *
    * Two doors open onto it and either is reason enough: requests being on, or
-   * an invite still live. Being there is what makes this device FINDABLE —
+   * an invite still live that this device can answer: its own, or one the
+   * log names. Being there is what makes this device FINDABLE —
    * answering a claim is no use if nothing can reach it to claim — and
    * leaving when neither holds is what stops a workspace announcing itself to
    * strangers for longer than it meant to.
    */
   private async syncRequestTopic(): Promise<void> {
-    const wanted = (this.requestHolder?.on ?? false) || this.invites.hasAnswerable();
+    const wanted = (this.requestHolder?.on ?? false) || this.invites.hasAnswerable() || answersLogInvites(this.requestHolder);
     if (wanted === this.onRequestTopic) return;
     this.onRequestTopic = wanted;
     const topic = requestTopicForRoot(this.rootDid);
@@ -3503,7 +3601,7 @@ export class Workspace {
       this.regrantTimer = null;
     }
     // A grant being taken up or delivered writes the folder: let it finish first.
-    await Promise.all([this.regrantRun, this.takingUp.catch(() => false)]);
+    await Promise.all([this.regrantRun, this.logRun, this.takingUp.catch(() => false)]);
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -3693,7 +3791,13 @@ function cancellable<T>(work: Promise<T>, signal: AbortSignal | undefined): Prom
 interface RequestHolder {
   on: boolean;
   inbox: RequestInbox | null;
+  /** When each invite in the log that this device can answer expires, epoch ms: read from the log as it grows. */
+  logInvites: number[];
 }
+
+/** Whether an invite in the log that this device can answer is still live. */
+const answersLogInvites = (holder: RequestHolder | null, now = Date.now()): boolean =>
+  holder !== null && holder.logInvites.some((expiresAt) => expiresAt > now);
 
 /**
  * The request door: two doors, one channel. Open while this device takes
@@ -3704,7 +3808,7 @@ interface RequestHolder {
  */
 function requestDoor(holder: RequestHolder, invites: InviteStore): RequestHandling {
   return {
-    accepts: () => holder.on || invites.hasAnswerable(),
+    accepts: () => holder.on || invites.hasAnswerable() || answersLogInvites(holder),
     onChannel: (channel: RequestChannel) => holder.inbox?.receive(channel),
   };
 }

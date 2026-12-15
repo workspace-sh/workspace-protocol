@@ -34,13 +34,14 @@ import b4a from 'b4a';
 import type { RelayDescription } from './relays.ts';
 
 import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
-import { decodeDelivery, encodeDelivery, type Envelope } from '@workspace.sh/portable-bootstrap';
+import { decodeDelivery, encodeDelivery, INVITE_COMMAND, type Envelope } from '@workspace.sh/portable-bootstrap';
 import {
   chainFor,
   checkChain,
   checkInvocation,
   invocationContainer,
   invoke,
+  readChain,
   readChains,
   type Principal,
 } from '@workspace.sh/ucan-boundary';
@@ -99,7 +100,15 @@ export const writesFiles = (role: Role): boolean => role !== 'viewer';
 export type SystemRecord =
   /** `via` is the member that vouched for this device; absent when the admin admitted it. */
   /** `membership`: for a vouched device, the delegations its member gave it (a container, base64), so they can be revoked. */
-  | { t: 'member'; did: Did; via?: Did; role?: Role; cid?: string; membership?: string }
+  /** `invite`: the invite it claimed (its delegation's CID), when it was admitted on one. */
+  | { t: 'member'; did: Did; via?: Did; role?: Role; cid?: string; membership?: string; invite?: string }
+  /**
+   * An invite link made: its delegation's CID (`id`), who made it, the role
+   * it gives, when it expires (whole seconds) and how many times it may be
+   * claimed, all read from the invite's chain, never its secret. `at` is when
+   * it was made, as its maker says (epoch ms).
+   */
+  | { t: 'invite'; id: string; maker: Did; role: Role; expiresAt: number; uses: number; at: number; cid: string }
   /**
    * `ucan` is the invocation that removed it (a container, base64): what a
    * refusing gate sends the removed device as its reason. `at` is when, whole
@@ -323,6 +332,34 @@ export interface Membership {
   removals: Map<Did, Extract<SystemRecord, { t: 'remove' }>>;
   /** Invites taken back in the log: each invite's delegation CID, and who took it back. */
   uninvited: Map<string, Did[]>;
+  /** Invite links made, by their delegation's CID. */
+  invites: Map<string, Extract<SystemRecord, { t: 'invite' }>>;
+  /** Who each invite admitted, as the `member` records that name it say. */
+  inviteUses: Map<string, Set<Did>>;
+}
+
+/**
+ * Whether the invite `id` was taken back in the log by someone a claim's
+ * answer honours: the Owner, the member whose device made it (`maker`), or
+ * an Admin.
+ */
+export function takenBack(state: Membership, rootDid: Did, id: string, maker: Did): boolean {
+  const member = (did: Did) => state.via.get(did) ?? did;
+  return (state.uninvited.get(id) ?? []).some(
+    (by) => by === rootDid || member(by) === member(maker) || rankNow(state, rootDid, by) >= RANK.admin,
+  );
+}
+
+/**
+ * The devices a joiner may meet through a relay to be let in: `self` (the
+ * Owner's device), then every Admin's device, then every Manager's, newest
+ * first, none removed, at most `max`. The grant index carries them, and it
+ * must fit one DHT record.
+ */
+export function answeringDevices(state: Membership, rootDid: Did, self: Did, max: number): Did[] {
+  const newest = [...state.members].reverse().filter((did) => did !== self && did !== rootDid);
+  const ranked = (role: Role) => newest.filter((did) => rankNow(state, rootDid, did) === RANK[role]);
+  return [self, ...ranked('admin'), ...ranked('manager')].slice(0, max);
 }
 
 /** What `did` may do: its own role, or for a vouched device the role of the member that vouched for it. */
@@ -344,11 +381,14 @@ export function membership(records: readonly SystemRecord[]): Membership {
   const roles = new Map<Did, Role>();
   const removals = new Map<Did, Extract<SystemRecord, { t: 'remove' }>>();
   const uninvited = new Map<string, Did[]>();
-  const state: Membership = { members, removed, writers, via, roles, relaysAllowed: true, relaysOnly: null, removals, uninvited };
+  const invites = new Map<string, Extract<SystemRecord, { t: 'invite' }>>();
+  const inviteUses = new Map<string, Set<Did>>();
+  const state: Membership = { members, removed, writers, via, roles, relaysAllowed: true, relaysOnly: null, removals, uninvited, invites, inviteUses };
   for (const r of records) {
     if (r.t === 'member') {
       members.add(r.did);
       removals.delete(r.did);
+      if (r.invite) inviteUses.set(r.invite, (inviteUses.get(r.invite) ?? new Set()).add(r.did));
       if (r.via) {
         via.set(r.did, r.via);
       } else {
@@ -375,6 +415,8 @@ export function membership(records: readonly SystemRecord[]): Membership {
       via.delete(r.did);
     } else if (r.t === 'uninvite') {
       uninvited.set(r.invite, [...(uninvited.get(r.invite) ?? []), r.by]);
+    } else if (r.t === 'invite') {
+      invites.set(r.id, r);
     } else if (r.t === 'relays') {
       state.relaysAllowed = r.allow;
       state.relaysOnly = r.allow && r.only ? r.only : null;
@@ -442,6 +484,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (a === null || !isDid(a.args.did)) continue;
         const did = a.args.did;
         const role = isRole(a.args.role) ? a.args.role : undefined;
+        const invite = typeof a.args.invite === 'string' && a.args.invite.length <= 200 ? a.args.invite : undefined;
         const reach = reachOf(a, rootDid, state);
         if (did === rootDid || RANK[role ?? 'editor'] > reach || rankNow(state, rootDid, did) > reach) continue;
         if (node.optimistic) await host.ackWriter(node.from);
@@ -451,7 +494,8 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         state.via.delete(did);
         if (role) state.roles.set(did, role);
         else state.roles.delete(did);
-        await record({ t: 'member', did, ...(role ? { role } : {}), cid: a.cid });
+        if (invite) state.inviteUses.set(invite, (state.inviteUses.get(invite) ?? new Set()).add(did));
+        await record({ t: 'member', did, ...(role ? { role } : {}), cid: a.cid, ...(invite ? { invite } : {}) });
       } else if (v.t === 'relays') {
         const a = await authorisedOnce(v, SETTINGS_RELAYS);
         if (a === null || typeof a.args.allow !== 'boolean' || reachOf(a, rootDid, state) < RANK.manager) continue;
@@ -501,6 +545,16 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         }
         state.removed.add(did);
         await record(removal);
+      } else if (v.t === 'invite') {
+        // An invite link made: its chain is its own authority, signed by its
+        // maker, and the log takes it only from a maker who reaches its role.
+        const i = await invited(v.chain, rootDid, state);
+        if (i === null || applied.has(i.id)) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
+        const at = typeof v.at === 'number' && Number.isSafeInteger(v.at) ? v.at : 0;
+        const r: Extract<SystemRecord, { t: 'invite' }> = { t: 'invite', ...i, at, cid: i.id };
+        state.invites.set(i.id, r);
+        await record(r);
       } else if (v.t === 'uninvite') {
         // Anyone who manages may record it; whoever answers a claim decides
         // whether to honour it (the invite's maker's, the Owner's or an Admin's).
@@ -616,6 +670,34 @@ export const SETTINGS_RELAYS = '/workspace/manage/settings/relays';
 export const JOIN = '/workspace/files/edit/join';
 export const ATTRIBUTE = '/workspace/files/edit/attribute';
 export const SHARE = '/workspace/files/share';
+
+/** The longest invite chain an `invite` record may carry, in base64 characters. */
+const MAX_INVITE_CHARS = 8_192;
+
+/**
+ * An invite's chain (base64), as the log takes it: it verifies to the root,
+ * ends in the invite command, holds whoever claims it to one role, names its
+ * uses and an expiry, and its maker reaches that role (a Manager at least).
+ */
+async function invited(text: unknown, rootDid: Did, state: Membership): Promise<Omit<Extract<SystemRecord, { t: 'invite' }>, 't' | 'at' | 'cid'> | null> {
+  if (typeof text !== 'string' || text.length > MAX_INVITE_CHARS) return null;
+  try {
+    const chain = await readChain(b4a.from(text, 'base64'));
+    const leaf = chain.at(-1);
+    if (leaf === undefined || leaf.cmd !== INVITE_COMMAND || leaf.expiration === null) return null;
+    const role = leaf.meta?.role;
+    const uses = leaf.meta?.uses;
+    if (!isRole(role) || typeof uses !== 'number' || !Number.isSafeInteger(uses) || uses < 1) return null;
+    if (JSON.stringify(leaf.policy) !== JSON.stringify([['==', '.role', role]])) return null;
+    if (!(await checkChain(chain, { holder: leaf.audience, subject: rootDid, cmd: INVITE_COMMAND, args: { role }, now: 0 })).ok) return null;
+    const maker = leaf.issuer;
+    const reach = maker === rootDid ? OWNER_RANK : reachOf({ issuer: maker, held: chain.at(-2)?.cmd ?? null }, rootDid, state);
+    if (reach < Math.max(RANK.manager, RANK[role])) return null;
+    return { id: leaf.cid, maker, role, expiresAt: leaf.expiration, uses };
+  } catch {
+    return null;
+  }
+}
 
 /** The longest delivery a `deliver` record may carry, in base64 characters. */
 const MAX_DELIVERY_CHARS = 32_768;
@@ -885,8 +967,8 @@ async function appendManaging(base: MultiLog, record: { t: string } & Record<str
 }
 
 /** Admit `did`: the record that it is a member, and what it may write. An editor when no role is given. */
-export async function admitMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did, role?: Role): Promise<void> {
-  const ucan = await signed(signer, rootDid, MEMBERS_ADD, { did, ...(role && role !== 'editor' ? { role } : {}) });
+export async function admitMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did, role?: Role, invite?: string): Promise<void> {
+  const ucan = await signed(signer, rootDid, MEMBERS_ADD, { did, ...(role && role !== 'editor' ? { role } : {}), ...(invite ? { invite } : {}) });
   await appendManaging(base, { t: 'member', ucan } satisfies Authorised & { t: string });
 }
 
@@ -936,6 +1018,15 @@ export async function setRelaysAllowed(base: MultiLog, signer: Signer, rootDid: 
 export async function removeMember(base: MultiLog, signer: Signer, rootDid: Did, did: Did): Promise<void> {
   const ucan = await signed(signer, rootDid, MEMBERS_REMOVE, { did, at: Math.floor(Date.now() / 1000) });
   await appendManaging(base, { t: 'remove', ucan });
+}
+
+/**
+ * Record an invite link made: its chain (a UCAN container), which names its
+ * delegation, maker, role, expiry and uses, so every device that answers
+ * claims knows of it. Never the invite's seed, which only the link holds.
+ */
+export async function recordInvite(base: MultiLog, chain: Uint8Array, at: number): Promise<void> {
+  await appendManaging(base, { t: 'invite', chain: b4a.toString(chain, 'base64'), at });
 }
 
 /**

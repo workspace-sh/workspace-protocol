@@ -40,6 +40,10 @@ export interface InviteRecord {
    * from a claim.
    */
   readonly chain?: string;
+  /** The device that made it, for an invite read from the log. */
+  readonly maker?: string;
+  /** Set on an invite listed after it lapsed: kept in the list a while, so it can be told apart from one still live. */
+  readonly expired?: boolean;
 }
 
 /**
@@ -130,6 +134,17 @@ export class InviteStore {
   get(id: string): InviteRecord | undefined {
     const record = this.records.get(id);
     return record === undefined ? undefined : { ...record };
+  }
+
+  /**
+   * At most `left` more claims of this invite, as the log's record of whom it
+   * admitted says: other devices' claims count against this device's own.
+   */
+  atMost(id: string, left: number): void {
+    const record = this.records.get(id);
+    if (record === undefined || record.usesLeft <= Math.max(0, left)) return;
+    record.usesLeft = Math.max(0, left);
+    this.onChange();
   }
 
   /** Take one back. False if there was no such invite to take back. */

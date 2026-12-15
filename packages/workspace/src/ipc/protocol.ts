@@ -370,7 +370,7 @@ export type Params =
       /** What whoever claims it may do. Default editor. */
       role?: Role;
     }
-  /** Invites still worth showing, newest first. Never their secrets. */
+  /** Invites still worth showing, newest first: every one in the workspace's log and this device's own. Never their secrets. */
   | { method: 'wsListInvites'; handle: string }
   /** Take back an invite nobody has claimed yet: from the device that made it, or the Owner's or an Admin's. */
   | { method: 'wsRevokeInvite'; handle: string; id: string }
@@ -537,6 +537,10 @@ export interface WireInvite {
   label?: string;
   /** Absent is an editor. */
   role?: Role;
+  /** The device that made it, for an invite read from the workspace's log (made on any device). */
+  maker?: string;
+  /** True for an invite listed after it lapsed (kept in the list a week). */
+  expired?: boolean;
 }
 export interface WsCreateInviteResult {
   /**

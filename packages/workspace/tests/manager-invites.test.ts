@@ -7,6 +7,7 @@
 // or the Owner's or an Admin's, in the log.
 
 import { test } from 'node:test';
+import b4a from 'b4a';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -27,15 +28,19 @@ import {
   consumeEnvelope,
   decodeInvite,
   decodeRequestMessage,
+  encodeGrantIndex,
   encodeRequestMessage,
   INVITE_COMMAND,
+  MAX_ANSWERING,
+  MAX_GRANTS,
+  readGrantIndex,
 } from '@workspace.sh/portable-bootstrap';
-import { chainFor, delegate, invocationContainer, invoke, principalFromSeed, readChain, readChains, type Delegated } from '@workspace.sh/ucan-boundary';
+import { chainContainer, chainFor, delegate, invocationContainer, invoke, principalFromSeed, readChain, readChains, type Delegated } from '@workspace.sh/ucan-boundary';
 
-import { membership, roleOf, systemRecords, uninvite } from '../src/base.ts';
+import { admitMember, answeringDevices, membership, recordInvite, removeMember, roleOf, systemRecords, uninvite, workspaceApply } from '../src/base.ts';
 import { Workspace } from '../src/index.ts';
 import { fakeBases } from './fake-base.ts';
-import { ROOT } from './signers.ts';
+import { ROOT, ROOT_DID, asRoot } from './signers.ts';
 
 const seed = (n: number) => new Uint8Array(32).fill(n);
 const did = (s: Uint8Array): Did => didFromSeed(s);
@@ -51,6 +56,8 @@ const ERIN_S = seed(85);
 function runtimes() {
   const doors = new Map<Did, ConnectionAuth>();
   const logs = new Map<string, Uint8Array[]>();
+  /** Every grant index the Owner's device published, oldest first. */
+  const indexes: Uint8Array[] = [];
   const createRuntime = async (opts: CreateRuntimeOptions): Promise<P2PRuntime> => {
     const self = didFromSeed(opts.identitySeed!);
     if (opts.auth) doors.set(self, opts.auth);
@@ -89,10 +96,16 @@ function runtimes() {
       },
       async joinTopic() {},
       async leaveTopic() {},
+      async putRecord() {
+        return '00'.repeat(32);
+      },
+      async putSignedRecord(_keyPair: unknown, value: Uint8Array) {
+        indexes.push(value);
+      },
       async close() {},
     } as unknown as P2PRuntime;
   };
-  return { createRuntime, doors };
+  return { createRuntime, doors, indexes };
 }
 
 async function until(what: string, check: () => boolean | Promise<boolean>, ms = 5_000): Promise<void> {
@@ -179,8 +192,10 @@ async function grantSent(heard: ReturnType<typeof decodeRequestMessage>[], ws: W
   return (await readChains(grant.ucan)).map((c) => ({ cmd: c.at(-1)!.cmd, by: c.at(-1)!.issuer })).sort((a, b) => a.cmd.localeCompare(b.cmd));
 }
 
+const baseOf = (ws: Workspace) => (ws as unknown as { base: Parameters<typeof systemRecords>[0] }).base;
+const stateOf = async (ws: Workspace) => membership(await systemRecords(baseOf(ws)));
 const roleInLog = async (ws: Workspace, who: Uint8Array) => {
-  const state = membership(await systemRecords((ws as unknown as { base: Parameters<typeof systemRecords>[0] }).base));
+  const state = await stateOf(ws);
   return state.members.has(did(who)) ? roleOf(state, did(who)) : undefined;
 };
 
@@ -210,6 +225,9 @@ test('an Admin’s invite gives up to an Admin, a Manager’s up to a Manager: a
       expiration: Math.floor(Date.now() / 1000) + 3600,
       meta: { role: 'admin', uses: 1 },
     });
+    // Nor does the log take it as an invite.
+    await recordInvite(baseOf(max), chainContainer([...held, forged]), Date.now());
+    assert.equal((await stateOf(owner)).invites.has(forged.cid), false);
     for (const ws of [owner, ada, max]) {
       const verdict = (await answer(ws, await claimWith(key, [...held, forged], owner.rootDid, DAN_S), DAN_S)).verdict;
       assert.equal(verdict, 'revoked', `answered on ${ws === owner ? 'the Owner’s' : ws === ada ? 'Ada’s' : 'Max’s'} device`);
@@ -245,7 +263,7 @@ test('an invite the Owner made is answered by an Admin over the request channel 
     );
     // An Owner's invite for an Admin is one a Manager can't give: left to another device, with nothing spent.
     assert.equal((await answer(max, await claimOf(forAdmin.link, rootDid, DAN_S), DAN_S)).verdict, 'unknown');
-    assert.equal(max.listInvites().length, 0);
+    assert.equal(max.listInvites().find((i) => i.id === forAdmin.record.id)?.usesLeft, 1, 'nothing spent on Max’s device');
     assert.equal((await answer(ada, await claimOf(forAdmin.link, rootDid, DAN_S), DAN_S)).verdict, 'ok');
     await Promise.all([ada, max, bob].map((w) => w.close()));
     void all;
@@ -314,4 +332,74 @@ test('a Manager takes back its own invite in the log, and every device answering
     assert.equal((await answer(ada, await claimOf(another.link, owner.rootDid, ERIN_S), ERIN_S)).verdict, 'revoked');
     await Promise.all(all.map((w) => w.close()));
   });
+});
+
+test('an invite an Admin made is answered by a Manager that learnt of it from the log; its use is in the log, so the Admin then says it is used', async () => {
+  await inFolder(async (folder) => {
+    const { net, owner, ada, max, bob, all } = await team(folder);
+    const { link, record } = await ada.createInvite({ role: 'editor', uses: 1 });
+    const log = await stateOf(owner);
+    assert.deepEqual(
+      { ...log.invites.get(record.id), at: 0 },
+      { t: 'invite', id: record.id, maker: ada.did, role: 'editor', expiresAt: Math.floor(record.expiresAt / 1000), uses: 1, at: 0, cid: record.id },
+      'the log has what an answer needs, and no secret',
+    );
+
+    // Max never heard from Ada: its door opens for the invite the log names, without requests on.
+    assert.equal(max.requestsEnabled, false);
+    await until('Max to answer the invite', () => net.doors.get(max.did)!.requests!.accepts!() === true);
+    assert.equal(net.doors.get(bob.did)!.requests!.accepts!(), false, 'a Collaborator answers no invites');
+    // A third device lists it, with who made it.
+    await until('the Owner’s device to list it', () => owner.listInvites().some((i) => i.id === record.id));
+    assert.equal(owner.listInvites().find((i) => i.id === record.id)?.maker, ada.did);
+
+    const wire = channelTo(net, max, CAROL_S);
+    wire.say(encodeRequestMessage({ kind: 'claim', name: 'Carol', invitation: await claimOf(link, owner.rootDid, CAROL_S) }));
+    await until('Max to answer the claim', () => wire.heard().length > 0);
+    assert.deepEqual(await grantSent(wire.heard(), max, CAROL_S), [{ cmd: '/workspace/files', by: max.did }]);
+    assert.equal((await stateOf(ada)).inviteUses.get(record.id)?.has(did(CAROL_S)), true);
+
+    // The use is in the log: Ada, which made the invite and answered nothing, refuses the next claim.
+    assert.equal((await answer(ada, await claimOf(link, owner.rootDid, DAN_S), DAN_S)).verdict, 'used');
+    await until('the Owner’s device to list it as used', () => owner.listInvites().find((i) => i.id === record.id)?.usesLeft === 0);
+
+    // Taken back by Ada, it is listed as taken back everywhere.
+    assert.equal(await ada.revokeInvite(record.id), true);
+    await until('Max to list it as taken back', () => max.listInvites().find((i) => i.id === record.id)?.revoked === true);
+    await Promise.all(all.map((w) => w.close()));
+  });
+});
+
+test('the grant index names the Owner’s device and the Admins’ and Managers’ devices a joiner may meet through a relay, and follows the log', async () => {
+  await inFolder(async (folder) => {
+    const { net, owner, ada, max, all } = await team(folder);
+    const named = () => {
+      const last = net.indexes.at(-1);
+      return last === undefined ? [] : readGrantIndex(last).answering.map((k) => b4a.toString(k, 'hex'));
+    };
+    const keys = (...dids: Did[]) => dids.map((d) => b4a.toString(publicKeyFromDid(d), 'hex'));
+    await until('the index to name the Owner, Ada and Max', () => JSON.stringify(named()) === JSON.stringify(keys(owner.did, ada.did, max.did)));
+    await owner.revokeMember(max.did);
+    await until('the index to drop Max', () => JSON.stringify(named()) === JSON.stringify(keys(owner.did, ada.did)));
+    await Promise.all(all.map((w) => w.close()));
+  });
+});
+
+test('the answering devices are capped so the index stays one DHT record: Admins before Managers, newest first', async () => {
+  let key = '';
+  const base = await fakeBases('owner-cap').createBase({ encryptionKey: new Uint8Array(32).fill(9), apply: workspaceApply(() => key, ROOT_DID) });
+  key = base.key;
+  const root = await asRoot();
+  const owner = did(seed(70));
+  for (let i = 71; i <= 73; i++) await admitMember(base, root, ROOT_DID, did(seed(i)), 'manager');
+  for (let i = 74; i <= 77; i++) await admitMember(base, root, ROOT_DID, did(seed(i)), 'admin');
+  await admitMember(base, root, ROOT_DID, did(seed(78)));
+  await removeMember(base, root, ROOT_DID, did(seed(77)));
+  const state = membership(await systemRecords(base));
+  assert.deepEqual(answeringDevices(state, ROOT_DID, owner, MAX_ANSWERING), [owner, did(seed(76)), did(seed(75)), did(seed(74))]);
+  assert.deepEqual(answeringDevices(state, ROOT_DID, owner, 6), [owner, did(seed(76)), did(seed(75)), did(seed(74)), did(seed(73)), did(seed(72))]);
+  // Full: MAX_GRANTS grants and MAX_ANSWERING devices, under the 1,300 bytes the public DHT carried.
+  const entries = Array.from({ length: MAX_GRANTS }, () => ({ tag: new Uint8Array(16), hash: new Uint8Array(32) }));
+  const full = encodeGrantIndex(entries, answeringDevices(state, ROOT_DID, owner, MAX_ANSWERING).map(publicKeyFromDid));
+  assert.ok(full.length <= 1_300, `${full.length} bytes`);
 });
