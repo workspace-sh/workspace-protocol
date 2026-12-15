@@ -52,7 +52,8 @@ no Cloudflare account.
 Close codes: 4000 the other device left; 4001 a protocol error (data before
 `paired`, or a text frame); 4002 no second device arrived in time; 4003 a
 limit was reached; 4004 a device that sends heartbeats went silent; 4005
-the meeting is full, or as many as `RELAY_MAX_WAITING` (16 by default) already serve the key.
+the meeting is full, or as many as `RELAY_MAX_WAITING` (16 by default) already serve the key;
+4006 too many connections from one address (Cloudflare only, below).
 
 Limits, set by environment variable (Cloudflare: `[vars]` or `--var`):
 
@@ -77,6 +78,14 @@ reverse proxy, `addressHeader` names the header that carries the client's
 address; set it only if the proxy overwrites that header. These three are
 options to `startRelayServer`: `npm start` doesn't read them from the
 environment, so it runs with the defaults.
+
+On Cloudflare, one address may open 120 connections a minute (the `ADDRESSES`
+rate limit in `wrangler.toml`; IPv6 is counted by its /64). Over that, the
+connection is closed with 4006 before it reaches a Durable Object, so one
+client stuck in a loop can't use up the day's requests. Cloudflare keeps the
+count, in each of its locations and for the minute only; the relay stores
+nothing of the address. `RELAY_ADDRESS_CAP=off` turns it off. It slows one
+address down; it doesn't stop many addresses acting together.
 
 ## What the relay can and cannot see
 

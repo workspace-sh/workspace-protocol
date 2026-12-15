@@ -116,3 +116,18 @@ test('only a device serving a key, with a heartbeat, waits the longer time', () 
   assert.equal(at('reach', true), l.waitMs);
   assert.equal(at('pair', true), l.waitMs);
 });
+
+import { addressKey } from '../src/core.ts';
+
+test('an address is counted as itself, or an IPv6 one by its /64', () => {
+  assert.equal(addressKey('203.0.113.7'), '203.0.113.7');
+  assert.equal(addressKey('2001:db8:85a3:12:8a2e:370:7334:1'), '2001:db8:85a3:12::/64');
+  assert.equal(addressKey('2001:DB8:85a3:0012::1'), '2001:db8:85a3:12::/64');
+  assert.equal(addressKey('2001:db8::1'), '2001:db8:0:0::/64');
+  assert.equal(addressKey('::1'), '0:0:0:0::/64');
+  assert.equal(addressKey('::ffff:198.51.100.2'), '198.51.100.2');
+  assert.equal(addressKey('fe80::1%en0'), 'fe80:0:0:0::/64');
+  // Two addresses in one /64 are one; the next /64 is another.
+  assert.equal(addressKey('2001:db8:1:2:aaaa::1'), addressKey('2001:db8:1:2:bbbb::9'));
+  assert.notEqual(addressKey('2001:db8:1:2::1'), addressKey('2001:db8:1:3::1'));
+});
