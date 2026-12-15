@@ -32,7 +32,7 @@ import {
   type ReplayStore,
 } from '@workspace.sh/ucan-boundary';
 
-import { REQUEST_TTL_S, SHARE_EDIT, SHARE_READ } from './grant.ts';
+import { REQUEST_TTL_S, SHARE_EDIT, SHARE_MAKE, SHARE_READ } from './grant.ts';
 import type { FormReason } from './form-wire.ts';
 
 /** See a form's questions. */
@@ -68,6 +68,8 @@ export async function issueFormGrant(opts: {
   const held: Delegated[] = [];
   if (opts.member.did() !== opts.rootDid) {
     const chains = opts.membership === undefined ? [] : await readChains(opts.membership);
+    // Making any link is sharing: the member's role must share, as well as add.
+    if (chainFor(chains, SHARE_MAKE) === undefined) throw new FormGrantError('only someone who can edit this workspace’s files can make a form link');
     for (const cmd of [SHARE_FORM, SHARE_ADD]) {
       const chain = chainFor(chains, cmd);
       if (chain === undefined) throw new FormGrantError('only someone who can edit this workspace’s files can make a form link');

@@ -38,6 +38,22 @@ import type { Access } from './wire.ts';
 
 export const SHARE_READ = '/workspace/files/read';
 export const SHARE_EDIT = '/workspace/files/edit';
+/** What a member must hold to make a link (docs/permissions/roles-and-sharing.md § Grants). */
+export const SHARE_MAKE = '/workspace/files/share';
+
+/** Whether a delegation for `held` covers `cmd`: the same command, or one above it. */
+export function covers(held: string, cmd: string): boolean {
+  return held === '/' || held === cmd || cmd.startsWith(`${held}/`);
+}
+
+/**
+ * Whether `member` may make a link, from its own chain: the root may, and
+ * anyone else needs a delegation to it that covers `/workspace/files/share`.
+ * A Viewer's `/workspace/files/read` doesn't, so a Viewer makes no link.
+ */
+export function maySharePer(held: readonly Pick<Delegated, 'audience' | 'cmd'>[], member: Did, rootDid: Did): boolean {
+  return member === rootDid || held.some((d) => d.audience === member && covers(d.cmd, SHARE_MAKE));
+}
 
 /** The command a request is an invocation of. */
 export function commandFor(op: string): typeof SHARE_READ | typeof SHARE_EDIT {
@@ -67,6 +83,7 @@ export async function issueGuestGrant(opts: {
   expiresAt: number | null;
 }): Promise<Uint8Array> {
   const held = opts.membership === undefined ? [] : await Promise.all(containerDecode(opts.membership).map(readDelegation));
+  if (!maySharePer(held, opts.member.did(), opts.rootDid)) throw new Error('this member can’t make links: its role doesn’t share');
   const expiration = opts.expiresAt === null ? null : Math.floor(opts.expiresAt / 1000);
   const policy = [['==', '.share', opts.share]];
   const to = (cmd: string) =>
@@ -81,7 +98,9 @@ function proofsFor(all: readonly Delegated[], guest: Did, cmd: string): Delegate
   if (!leaf) throw new Error(cmd === SHARE_EDIT ? 'this link can only view' : `this link does not allow ${cmd}`);
   const chain = [leaf];
   while (chain[0]!.issuer !== chain[0]!.subject) {
-    const above = all.find((d) => d.audience === chain[0]!.issuer);
+    // One that covers `cmd` first: a member may hold several (a Manager's `/workspace/manage` beside its files).
+    const above =
+      all.find((d) => d.audience === chain[0]!.issuer && covers(d.cmd, cmd)) ?? all.find((d) => d.audience === chain[0]!.issuer);
     if (!above) throw new Error('the link’s grant is not a whole chain');
     chain.unshift(above);
   }
@@ -158,6 +177,12 @@ export async function checkGuestRequest(
   const args = inv.args as { share?: unknown; path?: unknown };
   if (args.share !== opts.share) return { ok: false, expired: false, error: 'the request is for another share' };
   if (args.path !== opts.path) return { ok: false, expired: false, error: 'the request names another path' };
+  // Whoever made the link must hold the right to share, whatever device serves it: a chain
+  // through a Viewer reads, but it was never a link the workspace allows.
+  const leaf = inv.proofs.find((p) => p.audience === opts.guest);
+  if (!leaf || !maySharePer(inv.proofs, leaf.issuer as Did, opts.rootDid)) {
+    return { ok: false, expired: false, error: 'whoever made this link can’t share' };
+  }
   const ends = inv.proofs.map((p) => p.expiration).filter((e): e is number => e !== null);
   return { ok: true, expiresAt: ends.length === 0 ? null : Math.min(...ends) * 1000 };
 }
