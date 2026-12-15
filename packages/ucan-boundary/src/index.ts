@@ -1076,9 +1076,12 @@ export async function readChains(container: Uint8Array | string, opts: { accept?
     for (;;) {
       const head = chain[0]!;
       if (head.subject !== null && parseDid(head.issuer).did === head.subject) break;
-      const parent = all.find(
+      const above = all.filter(
         (d) => d !== head && d.audience === parseDid(head.issuer).did && (d.subject === head.subject || head.subject === null) && covers(d.cmd, head.cmd),
       );
+      // Where more than one covers it (a command held both limited to a path and not), the one for
+      // exactly its command, then one with no policy: what its holder delegated it from.
+      const parent = above.find((d) => d.cmd === head.cmd && d.policy.length === 0) ?? above.find((d) => d.cmd === head.cmd) ?? above.find((d) => d.policy.length === 0) ?? above[0];
       if (!parent || chain.includes(parent)) throw new Error(`no delegation above ${head.cid} makes a chain to a root`);
       chain.unshift(parent);
     }
@@ -1087,8 +1090,14 @@ export async function readChains(container: Uint8Array | string, opts: { accept?
   return chains;
 }
 
-/** The chain among `chains` that grants `cmd`: its leaf's command covers it. */
+/**
+ * The chain among `chains` that grants `cmd`: its leaf's command covers it.
+ * One with no policy on it comes first: a holder given a command both limited
+ * (to a path, say) and not (connecting, joining) invokes it on the chain no
+ * argument can fail, and a limited one only when that is all it holds.
+ */
 export function chainFor(chains: readonly (readonly Delegated[])[], cmd: string): readonly Delegated[] | undefined {
   const covers = (parent: string) => parent === '/' || cmd === parent || cmd.startsWith(`${parent}/`);
-  return chains.find((c) => c.every((d) => covers(d.cmd)));
+  const granting = chains.filter((c) => c.every((d) => covers(d.cmd)));
+  return granting.find((c) => c.every((d) => d.policy.length === 0)) ?? granting[0];
 }

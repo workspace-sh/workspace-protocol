@@ -417,10 +417,14 @@ export async function consumeEnvelope(
     if (leaf.audience !== selfDid) {
       throw new Error(`envelope UCAN audience mismatch: expected ${selfDid}, got ${leaf.audience}`);
     }
+    // Each policy limits what an invocation may name (a path, a role); a grant
+    // received has no arguments to hold it to, so its chain is checked without
+    // them, and each invocation it later makes is checked with its own.
     const validation = await checkChain(chain, {
       holder: selfDid,
       subject: rootDid,
       cmd: leaf.cmd,
+      policies: false,
       ...(opts.now !== undefined ? { now: opts.now } : {}),
     });
     if (!validation.ok) {
