@@ -109,7 +109,10 @@ The relay limits a frame to 1 MiB, so reads and writes move in pieces of
 On `hello` and on every request, an invocation: of `/workspace/files/read`
 or `/workspace/files/edit`, signed by the guest's key on this connection, with
 `{share, path}` naming this share and this path. Its chain must run from the
-workspace's root through a member to the guest's key. The policy, expiry,
+workspace's root through a member to the guest's key, and that member's
+role must share: its delegation covers `/workspace/files/share`, which a
+Viewer's `/workspace/files/read` doesn't (or it is the root). A link through
+any other chain is refused by every member, and making one is refused too. The policy, expiry,
 revocation and replay are checked as for any invocation. The guest's key
 passes nothing on: a delegation it signed is refused. Any member can check
 this, because nothing in the chain names the device that made the link.

@@ -97,3 +97,34 @@ test('a guest’s key passes nothing on, not even to itself', async () => {
   assert.ok(!refused.ok);
   assert.match(refused.error, /does not accept/);
 });
+
+// Only a role that shares makes links (docs/permissions/roles-and-sharing.md § Grants):
+// a Viewer's chain reads, but no link may run through it, made here or anywhere.
+for (const [who, cmds, may] of [
+  ['a Viewer', ['/workspace/files/read'], false],
+  ['a member holding only managing', ['/workspace/manage', '/workspace/files/read'], false],
+  ['a Collaborator', ['/workspace/files'], true],
+  ['a member holding managing and files', ['/workspace/manage', '/workspace/files'], true],
+  ['an Admin', ['/workspace'], true],
+] as const) {
+  test(`${who} ${may ? 'makes a' : 'makes no'} link, and a link through it ${may ? 'is answered' : 'is refused'}`, async () => {
+    const root = await principalFromSeed(seed(1));
+    const member = await principalFromSeed(seed(2));
+    const guestSeed = seed(3);
+    const guest = (await principalFromSeed(guestSeed)).did();
+    const held = await Promise.all(cmds.map((cmd) => delegate({ issuer: root, audience: member.did(), subject: root.did(), cmd })));
+    const membership = containerEncode(held.map((d) => d.bytes), 'bytes');
+    const make = () =>
+      issueGuestGrant({ member, membership, rootDid: root.did(), guest, share: 's1', access: 'view', expiresAt: Date.now() + 3_600_000 });
+    if (may) await make();
+    else await assert.rejects(make(), /can’t make links/);
+
+    // Built by hand, as a modified client would: the serving member still refuses it.
+    const policy = [['==', '.share', 's1']];
+    const toGuest = await delegate({ issuer: member, audience: guest, subject: root.did(), cmd: '/workspace/files/read', policy });
+    const grant = containerEncode([...held, toGuest].map((d) => d.bytes), 'bytes');
+    const inv = await guestRequest({ grant, guestSeed, share: 's1', op: 'read', path: 'notes/plan.md' });
+    const checked = await checkGuestRequest(inv, { rootDid: root.did(), guest, share: 's1', op: 'read', path: 'notes/plan.md', replayStore: replayStore() });
+    assert.equal(checked.ok, may, checked.ok ? 'answered' : checked.error);
+  });
+}
