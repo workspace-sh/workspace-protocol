@@ -73,6 +73,20 @@ A block on disk:
 Replication checks the signature. Decryption uses the symmetric key.
 **Two independent gates.**
 
+**Layer 2 has two levels** (workspace-protocol#186):
+
+- **`K0_org`, the log key.** It encrypts the whole log, so every member holds
+  it: `apply` reads every block to decide who may do what. It opens no
+  document.
+- **Content keys.** Each document entry is sealed again
+  (XSalsa20-Poly1305, `seal.ts`) under the key of the scope that covers it,
+  and its block carries an open header naming that key. A content key is
+  minted in a `key` record in the log and reaches each holder in a box
+  sealed to that holder's device. Today there is one scope, the workspace
+  root's, which every whole-workspace role holds; a folder's, a file's and
+  a group's follow the same record
+  ([`roles-and-sharing.md`](./roles-and-sharing.md) § Content keys).
+
 ---
 
 ## Multi-writer — Autobase

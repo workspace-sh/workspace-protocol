@@ -216,6 +216,30 @@ first of the two and not the second, and can't make a form link.
 
 ### Content keys
 
+**Built (step 1 of #186):** the root scope. `K0` encrypts the log and every
+member holds it; each document entry is sealed under the workspace root's
+content key, which only holders of a whole-workspace grant get. The rest of
+this section is the design for folders, files and groups.
+
+- **The record.** A `key` record names a key (`scope`: `root`, a `path` or a
+  `group`; `epoch`; `id`, a hash of the key) and carries boxes, each the key
+  sealed `to` one device's public key or `under` another key. The first record
+  naming an id mints the key, an invocation of `/workspace/files/share/key`, so
+  a Viewer never mints one. A later record naming the same id gives it to more
+  holders, an invocation of `/workspace/files/read/key` that any member makes,
+  and only to members the log admits to that scope. A device checks that a key
+  it opens hashes to the record's id, so a box can't plant another key.
+- **Which key a writer uses.** The lowest id at the highest epoch it holds,
+  so devices that minted the same epoch at once agree. Readers keep every key.
+- **A block** is `[0xb1][header length][header JSON][sealed entry]`. The
+  header names the key (`{scope, epoch, id}`) and may carry more; unknown
+  header keys are kept and ignored. A block whose key a device doesn't hold is
+  left out of what it reads, and counted.
+- **Where keys travel.** With each grant: every `deliver` record is followed
+  by a box for the member's device, and a device a member links gets one from
+  that member. The Owner's device mints the root key when it creates the
+  workspace.
+
 - Each shared folder has a key. A folder's key seals the keys of the folders
   and files directly beneath it, so holding a folder's key opens everything
   under it, and nothing above or beside it.
