@@ -35,12 +35,15 @@ about what software can and cannot do.
   current valid org-membership delegation. They cannot join the swarm,
   cannot replicate blocks, cannot observe activity timing.
 - **Access by unauthorised peers (content layer).** Block contents are
-  encrypted with per-tier symmetric keys. A peer who is on the swarm
-  but lacks the tier's key receives ciphertext only.
-- **Future writes after revocation.** When a peer is revoked, the
-  affected symmetric keys rotate for new writes. The ex-peer holds
-  historical keys and can decrypt historical blocks they had already
-  replicated; they cannot decrypt any new writes.
+  encrypted with the workspace key (`K0`). A peer who is on the swarm
+  but lacks the key receives ciphertext only. Per-tier keys are
+  designed but not built: today one key covers a whole workspace.
+- **Future writes after revocation.** When a peer is revoked, members
+  refuse its connections, and drop any open ones, as each reads the
+  revocation. New writes stop reaching it. The workspace key is not
+  rotated: no code rotates it yet. The ex-peer keeps `K0`, so a later
+  block that reaches it some other way, such as a copy from another
+  device, is still readable to it.
 - **Tampering and replay of distributed files.** Root attestations and
   UCAN signatures defeat post-distribution modification and stale-file
   replay attacks.
@@ -99,8 +102,10 @@ makes it explicit.
 
 The two levers Workspace uses to close future access are detailed in
 [`permissions-model.md`](../permissions/permissions-model.md): encryption-layer
-(rotate the symmetric key) and topic-layer (drop the peer from the
-Hyperswarm topic). Both are forward-only. Both are honest.
+(rotate the symmetric key) and topic-layer (refuse the peer at
+connection time). Both are forward-only. Only the topic-layer lever is
+built. Key rotation is designed but not yet implemented, so today a
+revoked device is kept out by the gate alone.
 
 "Future" needs one more qualification to stay honest, because the gate
 closes at a connection rather than at a moment. A revoked device is
@@ -164,6 +169,8 @@ answers every audit question that's actually answerable.
 - Whether Bob exfiltrated X (out of scope per the contract above)
 
 ### Action-level audit, when needed — policy opt-in
+
+Not built yet; this is the design.
 
 For regulatory or contractual regimes that demand action-level
 evidence ("show me every read of this row"), the workspace policy
@@ -247,6 +254,9 @@ nicely into the same capability model the rest of the system uses.
 
 ## Cooperative client behaviour — the policy file
 
+> **Not built yet.** The format reserves `.workspace/policy.json`, but no
+> client reads or writes it today. This section is the design.
+
 Some desirable behaviours on revocation (delete local files, clear
 caches, show the user a notification) cannot be cryptographically
 enforced — they depend on the client running the cleanup. Workspace
@@ -276,7 +286,7 @@ never receiving the revocation notice and never running the cleanup.
 
 The policy is honest about being a hint, not a directive.
 Cryptographic enforcement carries the security load (forward-only
-revocation: rotated keys, rejected handshakes). The policy file is
+revocation: refused connections today, rotated keys once built). The policy file is
 what makes the cooperating-client cleanup happen cleanly — not what
 makes revocation work.
 

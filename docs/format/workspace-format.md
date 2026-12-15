@@ -404,8 +404,11 @@ changes underneath them.
 
 ### Status
 
-Designed; implementation pending. Tracked alongside the rest of
-the working-tree work in
+Built in `packages/workspace/src/watcher.ts`, with the exclusions in
+`src/paths.ts`. It debounces events by 200 ms, waits for two identical
+reads before ingesting a file, follows symlinks, and skips a dataless
+file rather than reading it. Tracked alongside the rest of the
+working-tree work in
 [#24](https://github.com/workspace-sh/workspace-protocol/issues/24).
 
 ### A note on holding several
@@ -650,17 +653,15 @@ recipient, named by an encoding of their DID (e.g.
 {
   "recipient": "did:key:z6Mk…",
   "resource": "workspace://v1/z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc",
-  "ucan": "<base64-encoded delegation>",
-  "wrappedKeys": {
-    "K0_org": "<base64>",
-    "K_employee_edit": "<base64>"
-  }
+  "ucan": "<base64 UCAN container: the delegations from the root to the recipient>",
+  "wrappedKey": "<base64>"
 }
 ```
 
-The envelope is sealed to the recipient's ed25519 public key — only
-they can unwrap. Carries: the UCAN that grants their capabilities,
-the symmetric keys they need, the resource URI.
+Only the key is sealed: `wrappedKey` is the workspace key (`K0_org`)
+wrapped to the recipient's ed25519 public key, so only they can unwrap
+it. The recipient, the resource URI and the UCAN container are in the
+clear. One key per envelope: per-tier keys are not built.
 
 Bootstrap envelopes are the **offline first-contact** carrier. For
 ongoing key delivery to peers already in the swarm, see "The two

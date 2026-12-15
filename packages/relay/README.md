@@ -31,7 +31,8 @@ no Cloudflare account.
 3. When the second device arrives, the relay sends the text frame `paired`
    to both. Devices send nothing before it.
 4. After that, every binary frame one device sends reaches the other
-   unchanged and in order. Text frames from devices are refused.
+   unchanged and in order. Text frames from devices are refused, except
+   `ping` (step 7).
 5. When either device leaves, the relay closes the other. The key can then
    be used again.
 6. **Serving.** Devices that stand ready for a visitor open
@@ -41,6 +42,12 @@ no Cloudflare account.
    Two serving devices never meet each other, nor two visitors. Each pair is
    a meeting of its own, as above, with its own limits. A `pair` connection
    never meets one serving or reaching the same key.
+7. **Heartbeat.** At any time a device may send the text frame `ping`; the
+   relay answers `pong` and passes nothing on. A device that has sent one is
+   taken to send one every 20 s. Once it has been silent for 45 s it is
+   closed with 4004. A device that never pings is held to the other limits
+   only. A serving device that keeps its heartbeat may wait for a visitor up
+   to `RELAY_SERVE_WAIT_MS`.
 
 Close codes: 4000 the other device left; 4001 a protocol error (data before
 `paired`, or a text frame); 4002 no second device arrived in time; 4003 a
@@ -57,15 +64,19 @@ Limits, set by environment variable (Cloudflare: `[vars]` or `--var`):
 | `RELAY_MAX_FRAME_BYTES` | 1 MiB |
 | `RELAY_MAX_MEETING_BYTES` | 512 MiB |
 | `RELAY_MAX_MEETING_MS` | 2 hours |
+| `RELAY_SILENCE_MS` | 45000 (a device that sends heartbeats and goes this long without one is closed) |
 
 Each frame counts as at least 64 bytes against the meeting's limit, so a
 flood of empty frames ends a meeting like any other traffic.
 
-The plain process also takes `maxMeetings` (default 10,000; more are refused
-with 503) and `maxPerAddress` (16 connections from one address at once; more
-are refused with 429), and pauses a sender while the other device's queue is
-over 4 MiB. Behind a reverse proxy, `addressHeader` names the header that
-carries the client's address; set it only if the proxy overwrites that header.
+The plain process (`startRelayServer` in `src/node.ts`) also takes
+`maxMeetings` (default 10,000; more are refused with 503) and `maxPerAddress`
+(16 connections from one address at once; more are refused with 429), and
+pauses a sender while the other device's queue is over 4 MiB. Behind a
+reverse proxy, `addressHeader` names the header that carries the client's
+address; set it only if the proxy overwrites that header. These three are
+options to `startRelayServer`: `npm start` doesn't read them from the
+environment, so it runs with the defaults.
 
 ## What the relay can and cannot see
 
@@ -108,7 +119,6 @@ does not trust. That holds only if devices do their part:
   connection about ten seconds later, so the suite waits up to 15 s for a
   close there. Deployed on Cloudflare (17 Nov 2026), the other device saw
   its close 41 ms after the first device left.
-- No device uses the relay yet.
 
 ## Running
 

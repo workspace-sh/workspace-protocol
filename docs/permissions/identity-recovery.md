@@ -163,10 +163,11 @@ departure):
 A device that already holds the *old* workspace key can read everything
 encrypted under it **forever** — rotation cannot retroactively un-read
 data. Rotation only protects *future* content (written under the new
-key). UCAN **expiry** is the blunt instrument actually available for
-"revocation"; combined with the topic-layer gate
+key). UCAN **revocation** (`/ucan/revoke`, published on the key delivery
+log) and **expiry** are what is actually available; enforced at the
+topic-layer gate
 ([#10](https://github.com/workspace-sh/workspace-protocol/issues/10),
-which stops a non-member *connecting*), it bounds a departed device's
+which stops a non-member *connecting*), they bound a departed device's
 *future* access, not its access to history it already replicated. The
 design must state this plainly rather than implying rotation excludes a
 device from past content.

@@ -1,4 +1,4 @@
-// NSTask IPC probe for @workspace/p2p-runtime Phase 3b.
+// NSTask IPC probe for @workspace.sh/p2p-runtime Phase 3b.
 //
 // Validates that Swift's Process (= NSTask) can:
 //   1. Spawn `node --experimental-strip-types child-bin.ts`

@@ -125,7 +125,7 @@ grant covers, signed by the device using it, carrying the chain as proofs:
 | `/workspace/files/edit/join` | `{base, writerKey, blobs?}` | Collaborator, Admin |
 | `/workspace/files/read/form` | `{share}` | a form link |
 | `/workspace/files/edit/add` | `{share, entry, digest}` | a form link, through the visitor's own key |
-| `/workspace/files/share` | `{path, access}` | Collaborator, Admin |
+| `/workspace/files/share` | `{share, scope, access, guest, expiresAt, updatedAt, meet?, grant?}` to record a link; `{share, updatedAt, revoke}` to turn it off | Collaborator, Admin |
 | `/workspace/manage/members/add`, `/remove`, `/role`, `/invite` | `{did, role?}` | Manager, Admin |
 | `/workspace/manage/settings/relays` | `{allow, only?}` | Manager, Admin |
 | `/ucan/revoke` | `{revoke, path}` | an issuer in the revoked chain |
@@ -136,7 +136,7 @@ arguments: a folder grant is `["like", ".path", "Projects/*"]`, a file grant
 `["==", ".path", "Projects/Plan.md"]`. A grant's chain must start at the
 workspace's root key, so an Admin's or Collaborator's re-shares verify like the
 Owner's own. Who may write is still decided in the log (the settled
-multi-writer design): a writer's `join` is a `/workspace/edit/join`
+multi-writer design): a writer's `join` is a `/workspace/files/edit/join`
 invocation, and membership, role and settings records are invocations too,
 checked in `apply`, so every device computes the same roles at the same point
 in the log.
@@ -362,6 +362,14 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
   re-grants the member.
 - Live shares of a file or folder to a guest, as a chain workspace → member →
   guest, recorded in the log.
+- Grants for the whole workspace only, with no policy. Grants on a folder
+  or file (a `.path` policy) are specified above, not built. Today the read
+  and edit invocations come only from a link's guest, with `{share, path}`.
+- The SDK gives a member one of two roles: Collaborator (`editor`) or
+  Viewer. `invite`, invite links and `setMemberRole` take only those. An Admin
+  or Manager grant is made with `createEnvelope` in
+  `@workspace.sh/portable-bootstrap`. Only the Owner's device makes invite
+  links.
 - One content key (`K0`) for the whole workspace.
 - Taking access back revokes the person's delegations (`/ucan/revoke`):
   their open connections end as each member reads the revocation, their

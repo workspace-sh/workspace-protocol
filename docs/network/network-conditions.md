@@ -103,6 +103,16 @@ Piggybacking Holepunch's infrastructure is the right default until measurement
 says it is insufficient. Our own becomes justified when we can point at a row
 in the table above that relaying does not fix.
 
+**What was built.** The runtime does not use HyperDHT's relaying. Workspace
+runs its own blind WebSocket relay (`packages/relay`), and the runtime falls
+back to it for a device it has not reached directly within a grace period
+(`RelayOptions` in `packages/p2p-runtime`, 20 s by default). The SDK uses
+relays only when given them (`relays`); `WORKSPACE_RELAYS` in
+`packages/workspace/src/relays.ts` names the one Workspace runs. A
+workspace's admin can turn relays off or name its own. The three points above still
+hold: it carries Noise streams it cannot read, it is a fallback, and it is a
+running cost.
+
 ## Sharing the link — what we cost everything else
 
 Every row above measures what the network costs us. On a constrained link the
@@ -363,8 +373,9 @@ import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 
 const t = async (label, fn) => {
   const started = performance.now();
-  await fn();
+  const result = await fn();
   console.log(`${label} ${(performance.now() - started).toFixed(0)} ms`);
+  return result;
 };
 
 const runtime = await t('ready', () => createRuntime({ storage: '/tmp/x' }));

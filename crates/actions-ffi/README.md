@@ -13,8 +13,9 @@ workspace_actions_free(out);
 There are two functions, in [`include/workspace_actions.h`](./include/workspace_actions.h):
 one call that takes an operation's name and JSON text and returns JSON text,
 and the one that frees what it returned. The operations are the engine's own
-(`crates/actions/src/api.rs`), so a new platform gets every behaviour by
-binding these two.
+(`crates/actions/src/api.rs`), plus `http`, which performs a fetch
+(`crates/actions-http`). So a new platform gets every behaviour by binding
+these two.
 
 [`swift/WorkspaceActions.swift`](./swift/WorkspaceActions.swift) wraps them
 for Swift: `call`, `callWithin` (off the calling thread, with a timeout) and
