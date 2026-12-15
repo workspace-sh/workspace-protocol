@@ -82,10 +82,9 @@ export interface ConnectOptions {
   reconnectMs?: number;
   /**
    * Only take a device that proves it is a member of the link's workspace
-   * (member.ts). Without this, whoever knows the link's meeting key, the
-   * relay's operator say, can answer in a member's place, show the guest files
-   * of its own making and take what it writes. Off by default: members on a
-   * version from before this prove nothing, and would be refused
+   * (member.ts); on unless set to false. Without it, whoever knows the link's
+   * meeting key, the relay's operator say, can answer in a member's place,
+   * show the guest files of its own making and take what it writes
    * (docs/network/live-share.md, "Who answers").
    */
   requireMember?: boolean;
@@ -207,7 +206,7 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
             resolve(session);
           };
           // A link with no meeting key is met under the sharing device's own, which proves it.
-          if (!opts.requireMember || !link.meet) return begin();
+          if (opts.requireMember === false || !link.meet) return begin();
           const since: Uint8Array[] = (held = []);
           void isMember(conn.remotePublicKey, new Uint8Array(data)).then((ok) => {
             held = null;
