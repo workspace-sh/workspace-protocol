@@ -36,7 +36,7 @@ import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } fr
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
 import { appendKey, keyRecords } from './base.ts';
 import { boxTo, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, type Keyring } from './keys.ts';
-import { admitMember, askToWrite, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
+import { admitMember, answeringDevices, askToWrite, isRole, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -62,6 +62,7 @@ import {
   type RequestChannel,
   type PeerRoute,
   type ConnectionAuth,
+  type RequestHandling,
 } from '@workspace.sh/p2p-runtime';
 import {
   chainContainer,
@@ -72,6 +73,7 @@ import {
   principalFromSeed,
   proofCids,
   chainFor,
+  type Delegated,
   readChain,
   readChains,
   replayStore,
@@ -94,6 +96,7 @@ import {
   verifyMembership,
   presentMembership,
   workspaceIdForRoot,
+  MAX_ANSWERING,
   MAX_GRANTS,
   consumeEnvelope,
   decodeGrant,
@@ -530,7 +533,8 @@ async function claimInvitation(invite: InviteToken, selfDid: Did, rootDid: Did):
   const key = await principalFromSeed(invite.seed);
   const chain = await readChain(invite.chain);
   const leaf = chain.at(-1)!;
-  const role = leaf.meta?.role === 'viewer' ? 'viewer' : 'editor';
+  // Any of the four roles: the invite's policy holds it to the one it gives.
+  const role = isRole(leaf.meta?.role) ? leaf.meta.role : 'editor';
   const invocation = await invoke({
     issuer: key,
     subject: rootDid,
@@ -886,16 +890,16 @@ export class Workspace {
   private announceState: AnnounceState;
   private readonly statusListeners = new Set<(status: WorkspaceStatus) => void>();
   /**
-   * Access requests, for an admin handle only (`docs/permissions/join-by-link.md` §
-   * Requesting access). Null for a member: only admins answer requests, for
-   * now — delegating to members or a Lighthouse is a later decision.
+   * Access requests (`docs/permissions/join-by-link.md` § Requesting access).
+   * Every device has one; only the Owner's, an Admin's or a Manager's turns
+   * requests on (`setRequestsEnabled` checks).
    *
    * A plain object rather than private fields, because the runtime's `auth`
    * closures are built before `this` exists (see `create`/`open`) and need
    * something to close over; the constructor is handed the same object those
    * closures already read.
    */
-  private readonly requestHolder: { on: boolean; inbox: RequestInbox | null } | null;
+  private readonly requestHolder: RequestHolder | null;
   /** Who the root has said is no longer a member; the same object the gate reads. */
   private readonly revoked: RevokedMembers;
   private readonly membershipNow: () => Uint8Array;
@@ -939,7 +943,7 @@ export class Workspace {
     root: Principal | null;
     rootKeyPair: RecordKeyPair | null;
     announced: Promise<void>;
-    requestHolder?: { on: boolean; inbox: RequestInbox | null } | null;
+    requestHolder?: RequestHolder | null;
     revoked: RevokedMembers;
     /** This device's membership as it presents it now: its chains from the root, in a UCAN container. */
     membership: () => Uint8Array;
@@ -1018,6 +1022,7 @@ export class Workspace {
       this.noteReadmissions();
       this.noteUnshares();
       this.regrantOnSightSoon();
+      this.readLogSoon();
     });
     // A grant delivered for a new role may arrive after the record that gave it.
     this.offDelivery = this.keyDeliveryLog.on('append', () => this.askToWriteInBackground());
@@ -1036,6 +1041,7 @@ export class Workspace {
     this.askToWriteInBackground();
     this.noteReadmissions();
     this.regrantOnSightSoon();
+    this.readLogSoon();
     // The devices that answer for the workspace, its creator's among them, from the root-signed
     // index on the DHT. No record in the base names them, so without this a member that opened the
     // workspace after joining never looks for them through a relay, and never meets them where a
@@ -1405,22 +1411,9 @@ export class Workspace {
     // Access requests: off until `setRequestsEnabled(true)`. The closure the
     // gate reads and the object the constructor hands to `RequestInbox` are
     // the SAME object, so toggling it here is visible there with no wiring.
-    const invitesPath = adminStatePathFor(opts.storage, 'invites', workspaceId);
-    const invites = new InviteStore(await loadAdminState<InviteRecord>(invitesPath), () => {
-      void saveAdminState(invitesPath, invites).catch((error: unknown) => {
-        // eslint-disable-next-line no-console
-        console.warn(`[workspace] could not write the invite store: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    });
-    const membersPath = adminStatePathFor(opts.storage, 'members', workspaceId);
-    const members = new MemberStore(await loadAdminState<MemberRecord>(membersPath), () => {
-      void saveAdminState(membersPath, members).catch((error: unknown) => {
-        // eslint-disable-next-line no-console
-        console.warn(`[workspace] could not write the member record: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    });
+    const { invites, members } = await adminStores(opts.storage, workspaceId);
 
-    const requestHolder: { on: boolean; inbox: RequestInbox | null } = { on: false, inbox: null };
+    const requestHolder: RequestHolder = { on: false, inbox: null, logInvites: [] };
 
     // Who the root has said is no longer a member. The gate closure below
     // reads this object, and the workspace fills it from the key delivery log
@@ -1446,15 +1439,7 @@ export class Workspace {
         ...membershipGate({ rootDid, revoked, identitySeed, membership: () => localProof }),
         // The manifest and attestation, for a peer that joined from a link.
         welcome: () => welcome,
-        requests: {
-          // Two doors, one channel. An invite is answered whenever one is
-          // live, whether or not this workspace is taking requests to join:
-          // handing someone a link is not the same act as inviting strangers
-          // to ask, and a person who did the first should not have to do the
-          // second.
-          accepts: () => requestHolder.on || invites.hasAnswerable(),
-          onChannel: (channel: RequestChannel) => requestHolder.inbox?.receive(channel),
-        },
+        requests: requestDoor(requestHolder, invites),
       },
     });
 
@@ -1573,25 +1558,11 @@ export class Workspace {
     // What an admitted peer is sent: this folder's manifest and attestation,
     // which consumeBundle has just verified.
     const welcome = encodeWelcome({ manifest, attestation: bundle.attestation });
-    // Access requests: only ever switched on for an admin — `setRequestsEnabled`
-    // checks `this.requestHolder`, which is null below for a member — but the
-    // holder is built unconditionally so the shape matches `create()`.
-    const invitesPath = adminStatePathFor(opts.storage, 'invites', workspaceId);
-    const invites = new InviteStore(await loadAdminState<InviteRecord>(invitesPath), () => {
-      void saveAdminState(invitesPath, invites).catch((error: unknown) => {
-        // eslint-disable-next-line no-console
-        console.warn(`[workspace] could not write the invite store: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    });
-    const membersPath = adminStatePathFor(opts.storage, 'members', workspaceId);
-    const members = new MemberStore(await loadAdminState<MemberRecord>(membersPath), () => {
-      void saveAdminState(membersPath, members).catch((error: unknown) => {
-        // eslint-disable-next-line no-console
-        console.warn(`[workspace] could not write the member record: ${error instanceof Error ? error.message : String(error)}`);
-      });
-    });
+    // Access requests and invites: answered by the Owner's device, an Admin's
+    // or a Manager's (`setRequestsEnabled` and `createInvite` check which).
+    const { invites, members } = await adminStores(opts.storage, workspaceId);
 
-    const requestHolder: { on: boolean; inbox: RequestInbox | null } = { on: false, inbox: null };
+    const requestHolder: RequestHolder = { on: false, inbox: null, logInvites: [] };
 
     // Who the root has said is no longer a member. The gate closure below
     // reads this object, and the workspace fills it from the key delivery log
@@ -1615,16 +1586,9 @@ export class Workspace {
         ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => localProof }),
         // The manifest and attestation, for a peer that joined from a link.
         welcome: () => welcome,
-        ...(root === null
-          ? {}
-          : {
-              requests: {
-                // Two doors, one channel: an invite is answered whenever one
-                // is live, whether or not requests to join are on.
-                accepts: () => requestHolder.on || invites.hasAnswerable(),
-                onChannel: (channel: RequestChannel) => requestHolder.inbox?.receive(channel),
-              },
-            }),
+        // Every member's device has the door; only the Owner's, an Admin's or
+        // a Manager's ever opens it (`setRequestsEnabled`, `createInvite`).
+        requests: requestDoor(requestHolder, invites),
       },
     });
 
@@ -1658,7 +1622,7 @@ export class Workspace {
       ...opened,
       root,
       rootKeyPair,
-      requestHolder: root === null ? null : requestHolder,
+      requestHolder,
       revoked,
       membership: () => localProof,
       present: (ucan) => {
@@ -1667,6 +1631,8 @@ export class Workspace {
       invites,
       members,
     });
+    // Whether it manages, before anyone asks `isAdmin`.
+    await ws.learnRole();
     // Not awaited: joining the request topic waits for the DHT announce
     // (40 s on cellular, as above), and opening a workspace is local.
     ws.resumeAnsweringInvitesInBackground();
@@ -1748,12 +1714,10 @@ export class Workspace {
     // — the same shape `requestHolder` uses, and for the same reason: the
     // runtime must exist before the workspace that knows the answer does.
     const revoked = new RevokedMembers();
-    // A device that joins is a member, not an admin: it holds no root key, so
-    // it can never mint an invite and has none to answer. Opening the same
-    // folder later WITH the root seed goes through `open`, which builds the
-    // persisted store — this one is empty because that is true, not as a stub.
-    const invites = new InviteStore();
-    const members = new MemberStore();
+    // Kept where `open` reads them: a device that joins as an Admin or a
+    // Manager makes invites and admits members, and answers for them after a restart.
+    const { invites, members } = await adminStores(opts.storage, workspaceId);
+    const requestHolder: RequestHolder = { on: false, inbox: null, logInvites: [] };
 
     const runtime = await opts.createRuntime({
       storage: opts.storage,
@@ -1776,6 +1740,8 @@ export class Workspace {
             console.warn(`[workspace] refused a welcome: ${e instanceof Error ? e.message : String(e)}`);
           }
         },
+        // Shut until this device, joined, makes an invite or takes requests.
+        requests: requestDoor(requestHolder, invites),
       },
     });
 
@@ -1844,6 +1810,7 @@ export class Workspace {
         ...opened,
         root: null,
         rootKeyPair: null,
+        requestHolder,
         revoked,
         membership: () => proof,
         present: (ucan) => {
@@ -1852,6 +1819,8 @@ export class Workspace {
         invites,
         members,
       });
+      // Whether it manages, before anyone asks `isAdmin`.
+      await ws.learnRole();
       stopAnswering();
       return ws;
     } catch (e) {
@@ -1925,12 +1894,11 @@ export class Workspace {
     // — the same shape `requestHolder` uses, and for the same reason: the
     // runtime must exist before the workspace that knows the answer does.
     const revoked = new RevokedMembers();
-    // A device that joins is a member, not an admin: it holds no root key, so
-    // it can never mint an invite and has none to answer. Opening the same
-    // folder later WITH the root seed goes through `open`, which builds the
-    // persisted store — this one is empty because that is true, not as a stub.
-    const invites = new InviteStore();
-    const members = new MemberStore();
+    // Kept where `open` reads them: a device that joins as an Admin or a
+    // Manager makes invites and admits members, and answers for them after a restart.
+    const { invites, members } = await adminStores(opts.storage, workspaceId);
+    const requestHolder: RequestHolder = { on: false, inbox: null, logInvites: [] };
+    const door = requestDoor(requestHolder, invites);
 
     const runtime = await opts.createRuntime({
       storage: opts.storage,
@@ -1963,7 +1931,8 @@ export class Workspace {
         // the main topic after acceptance an ordinary join rather than a
         // second request.
         get requests() {
-          if (!askActive) return undefined;
+          // Joined, this device answers as any member's does.
+          if (!askActive) return door;
           return {
             ask: true,
             onChannel: (channel: RequestChannel) => {
@@ -2115,7 +2084,7 @@ export class Workspace {
       await revoked.follow(opened.keyDeliveryLog, rootDid);
 
       stopAnswering();
-      return new Workspace({
+      const ws = new Workspace({
         runtime,
         announced: Promise.resolve(),
         id: workspaceId,
@@ -2128,6 +2097,7 @@ export class Workspace {
         ...opened,
         root: null,
         rootKeyPair: null,
+        requestHolder,
         revoked,
         membership: () => proof,
         present: (ucan) => {
@@ -2136,6 +2106,9 @@ export class Workspace {
         invites,
         members,
       });
+      // Whether it manages, before anyone asks `isAdmin`.
+      await ws.learnRole();
+      return ws;
     } catch (e) {
       stopAnswering();
       await runtime.close().catch(() => {});
@@ -2182,10 +2155,14 @@ export class Workspace {
     }
     // Each publish needs a higher sequence number than the last one stored.
     this.grantSeq = Math.max(Date.now(), this.grantSeq + 1);
-    // Published even with no grants: it also names this device as the one
-    // answering for the workspace, which a device joining from a link or an
-    // invite meets through a relay when it cannot reach it directly.
-    await this.runtime.putSignedRecord!(this.rootKeyPair!, encodeGrantIndex(entries, [publicKeyFromDid(this.did)]), this.grantSeq);
+    // Published even with no grants: it also names the devices answering for
+    // the workspace, this one first, which a device joining from a link or an
+    // invite meets through a relay when it cannot reach them directly.
+    // And the Admins' and Managers' devices, which answer invites and requests too: a joiner meets
+    // whichever is online through a relay. Capped so the index stays one DHT record (answeringDevices).
+    const answering = answeringDevices(membership(await systemRecords(this.base)), this.rootDid, this.did, MAX_ANSWERING);
+    this.answeringPublished = answering.join(' ');
+    await this.runtime.putSignedRecord!(this.rootKeyPair!, encodeGrantIndex(entries, answering.map(publicKeyFromDid)), this.grantSeq);
     return entries.length;
   }
 
@@ -2359,6 +2336,68 @@ export class Workspace {
     if (has) return;
     const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
     await appendKey(this.base, signer, this.rootDid, current.ref, [boxTo(current.key, to)], false);
+  }
+
+  /** The log's membership as last read for invites and the answering devices: what `listInvites` reads. */
+  private logState: Membership | null = null;
+  private logReadAt = -1;
+  private readingLog = false;
+  private readLogAgain = false;
+  /** The read running now, which closing waits for. */
+  private logRun: Promise<void> = Promise.resolve();
+  /** The answering devices the grant index last named, joined. */
+  private answeringPublished = '';
+
+  /** Read the log again for invites and answering devices, one read at a time, the last one after everything seen. */
+  private readLogSoon(): void {
+    if (this.closed) return;
+    if (this.readingLog) {
+      this.readLogAgain = true;
+      return;
+    }
+    this.readingLog = true;
+    this.logRun = (async () => {
+      do {
+        this.readLogAgain = false;
+        await this.readLog();
+      } while (this.readLogAgain && !this.closed);
+    })()
+      .catch((e: unknown) => {
+        // eslint-disable-next-line no-console
+        if (!this.closed) console.warn(`[workspace] could not read invites from the log: ${e instanceof Error ? e.message : String(e)}`);
+      })
+      .finally(() => {
+        this.readingLog = false;
+      });
+  }
+
+  /**
+   * The invites in the log this device can answer (any it reaches the role
+   * of and can make a grant for, from the Owner's, an Admin's or a Manager's
+   * device), for the request door; and on the Owner's device, a new grant
+   * index when the Admins and Managers it names change.
+   */
+  private async readLog(): Promise<void> {
+    const length = this.base.systemLength;
+    if (this.closed || length === this.logReadAt) return;
+    const state = membership(await systemRecords(this.base));
+    this.logState = state;
+    this.logReadAt = length;
+    if (this.requestHolder !== null) {
+      const reach = await this.reach(state);
+      const mints = new Map<Role, boolean>();
+      const live: number[] = [];
+      for (const i of state.invites.values()) {
+        if (i.expiresAt * 1000 <= Date.now() || reach < Math.max(RANK.manager, RANK[i.role])) continue;
+        if (!mints.has(i.role)) mints.set(i.role, await this.mints(i.role));
+        if (mints.get(i.role)) live.push(i.expiresAt * 1000);
+      }
+      this.requestHolder.logInvites = live;
+      if (!this.closed) await this.syncRequestTopic();
+    }
+    if (this.publishesGrants() && answeringDevices(state, this.rootDid, this.did, MAX_ANSWERING).join(' ') !== this.answeringPublished) {
+      this.publishGrantsInBackground();
+    }
   }
 
   /** Members a grant is being made for here right now: the on-sight check leaves them to it. */
@@ -2736,23 +2775,45 @@ export class Workspace {
    * The secret is returned inside the link and kept nowhere: this device
    * stores only its hash, so Copy Invite Link always mints a new one rather
    * than showing an old one again. Losing the link means minting another.
+   *
+   * From the Owner's device, delegated from the root; from an Admin's or a
+   * Manager's, from this device's own chain, for a role no higher than its
+   * own (a Manager's: Manager, Collaborator or Viewer). It lasts no longer
+   * than that chain does.
    */
   async createInvite(opts: { uses?: number; expiresInMs?: number; label?: string; role?: Role } = {}): Promise<{
     link: string;
     record: InviteRecord;
   }> {
-    if (this.root === null) throw new Error('only a device holding the root key can invite');
+    const role: Role = opts.role ?? 'editor';
+    let issuer: Principal;
+    // The chain this device holds the invite command on, for an Admin's or a Manager's.
+    let above: readonly Delegated[] = [];
+    if (this.root !== null) {
+      issuer = this.root;
+    } else {
+      await this.asManager();
+      await this.base.update();
+      const reach = await this.reach(membership(await systemRecords(this.base)));
+      if (reach < RANK.manager) throw new Error('only the Owner, an Admin or a Manager of this workspace can do that');
+      if (RANK[role] > reach) throw new Error(`this device may not give the role ${role}`);
+      if (!(await this.mints(role))) throw new Error(`this device can't make a grant for the role ${role}: its own grant doesn't cover it`);
+      const held = chainFor(await readChains(this.membership()), INVITE_COMMAND);
+      if (held === undefined || !this.chainsHold([held])) throw new Error('this device’s own grant no longer lets it invite');
+      issuer = await this.devicePrincipal();
+      above = held;
+    }
     // A key made for this invite alone: the link holds its seed, and the
     // delegation to it is the invite.
     const seed = b4a.alloc(INVITE_SEED_BYTES);
     sodium.randombytes_buf(seed);
     const key = await principalFromSeed(seed);
     const now = Date.now();
-    const expiresAt = now + (opts.expiresInMs ?? INVITE_LIFETIME_MS);
-    const role: Role = opts.role ?? 'editor';
+    const heldUntil = above.at(-1)?.expiration ?? null;
+    const expiresAt = Math.min(now + (opts.expiresInMs ?? INVITE_LIFETIME_MS), heldUntil === null ? Infinity : heldUntil * 1000);
     const uses = opts.uses ?? DEFAULT_INVITE_USES;
     const delegation = await delegate({
-      issuer: this.root,
+      issuer,
       audience: key.did(),
       subject: this.rootDid,
       cmd: INVITE_COMMAND,
@@ -2761,7 +2822,9 @@ export class Workspace {
       expiration: Math.floor(expiresAt / 1000),
       meta: { role, uses },
     });
-    const chain = chainContainer([delegation]);
+    const chain = chainContainer([...above, delegation]);
+    // In the log, so every device that answers claims knows of it: its chain, never its seed.
+    await recordInvite(this.base, chain, now);
     const record = this.invites.create({
       id: delegation.cid,
       now,
@@ -2776,10 +2839,16 @@ export class Workspace {
   }
 
   /**
-   * Answer an invite's claim, on any admin: the invocation is checked as every
-   * invocation is (its chain to the root, its policy against its arguments,
-   * revocation, replay), it must name the device that sent it, and then a use
-   * is spent from this admin's count for the invite.
+   * Answer an invite's claim, on the Owner's device or any Admin's or
+   * Manager's: the invocation is checked as every invocation is (its chain to
+   * the root, its policy against its arguments, revocation, replay), it must
+   * name the device that sent it, and then a use is spent from this device's
+   * count for the invite.
+   *
+   * And as the log has it now: an invite taken back in the log (by its maker,
+   * the Owner or an Admin), one whose chain passes through someone removed, or
+   * one whose maker no longer reaches the role it gives, is revoked. One for a
+   * role this device can't give is left to another (`unknown`, no use spent).
    */
   private async answerClaim(invitation: Uint8Array, claimer: Did): Promise<{ verdict: ClaimVerdict; inviteId: string }> {
     const checked = await checkInvocation(invitation, {
@@ -2799,7 +2868,19 @@ export class Workspace {
     const args = invocation.args as { did?: unknown; role?: unknown };
     // A claim made for another device, replayed by this one, is not this one's.
     if (leaf === undefined || args.did !== claimer) return { verdict: 'unknown', inviteId: '' };
-    const role = args.role === 'viewer' ? 'viewer' : 'editor';
+    const role: Role = isRole(args.role) ? args.role : 'editor';
+    await this.base.update();
+    const state = membership(await systemRecords(this.base));
+    const maker = leaf.issuer;
+    const makerReach = maker === this.rootDid ? OWNER_RANK : reachOf({ issuer: maker, held: invocation.proofs.at(-2)?.cmd ?? null }, this.rootDid, state);
+    if (takenBack(state, this.rootDid, leaf.cid, maker) || !this.chainsHold([invocation.proofs]) || makerReach < Math.max(RANK.manager, RANK[role])) {
+      this.invites.revoke(leaf.cid);
+      return { verdict: 'revoked', inviteId: leaf.cid };
+    }
+    // One this device can't give is another's to answer: nothing spent here.
+    if (this.root === null && ((await this.reach(state)) < Math.max(RANK.manager, RANK[role]) || !(await this.mints(role)))) {
+      return { verdict: 'unknown', inviteId: '' };
+    }
     const uses = typeof leaf.meta?.uses === 'number' ? leaf.meta.uses : DEFAULT_INVITE_USES;
     this.invites.adopt({
       id: leaf.cid,
@@ -2807,12 +2888,41 @@ export class Workspace {
       uses,
       role,
     });
+    // Claims other devices answered, as the log has them by now: each counts against this device's own.
+    const admitted = [...(state.inviteUses.get(leaf.cid) ?? [])].filter((did) => did !== claimer).length;
+    this.invites.atMost(leaf.cid, uses - admitted);
     return { verdict: this.invites.claim(leaf.cid), inviteId: leaf.cid };
   }
 
-  /** The invites still worth showing, newest first. Never their secrets. */
+  /**
+   * The invites still worth showing, newest first, never their secrets: every
+   * invite in the log (made on any device) and those this device made or
+   * answered. Each says whether it was taken back (`revoked`), has lapsed
+   * (`expired`, listed for a week after), or is used up (`usesLeft` 0, from
+   * this device's count and the members the log says it admitted).
+   */
   listInvites(): InviteRecord[] {
-    return this.invites.list();
+    const now = Date.now();
+    const out = new Map(this.invites.list(now).map((r) => [r.id, r]));
+    const state = this.logState;
+    // Only the Owner, Admins and Managers see the workspace's invites, as in a shared drive.
+    if (state === null || !this.isAdmin) return [...out.values()];
+    for (const i of state.invites.values()) {
+      const expiresAt = i.expiresAt * 1000;
+      if (expiresAt <= now - INVITE_LIFETIME_MS) continue;
+      const own = out.get(i.id);
+      const usesLeft = Math.max(0, Math.min(own?.usesLeft ?? i.uses, i.uses - (state.inviteUses.get(i.id)?.size ?? 0)));
+      const revoked = (own?.revoked ?? false) || takenBack(state, this.rootDid, i.id, i.maker) || this.revoked.isRevoked(i.id);
+      out.set(i.id, {
+        ...(own ?? { id: i.id, createdAt: i.at, role: i.role }),
+        expiresAt,
+        usesLeft,
+        revoked,
+        maker: i.maker,
+        ...(expiresAt <= now ? { expired: true } : {}),
+      });
+    }
+    return [...out.values()].sort((a, b) => b.createdAt - a.createdAt);
   }
 
   /**
@@ -2820,10 +2930,16 @@ export class Workspace {
    *
    * Only reaches an invite nobody has claimed yet. A claim already made is a
    * membership, and taking THAT back is `revokeMember`.
+   *
+   * The Owner's device revokes the delegation of an invite it made, as UCAN
+   * does. Any other (the device that made the invite, or the Owner's or an
+   * Admin's for one made elsewhere) records it in the log, where every
+   * device answering a claim reads it, as a removal is.
    */
   async revokeInvite(id: string): Promise<boolean> {
-    if (this.root === null) throw new Error('only a device holding the root key can revoke an invite');
-    const chain = this.invites.get(id)?.chain;
+    const known = this.invites.get(id);
+    if (this.root === null || known?.chain === undefined) return this.uninviteInLog(id, known);
+    const chain = known.chain;
     const revoked = this.invites.revoke(id);
     // And as UCAN takes a delegation back, so every admin refuses it, not
     // only this one: a `/ucan/revoke` of the invite's delegation, carried in
@@ -2839,6 +2955,23 @@ export class Workspace {
     // topic, exactly as switching requests off is.
     if (revoked) await this.syncRequestTopic();
     return revoked;
+  }
+
+  /** `revokeInvite` from a device that can't revoke the invite's delegation: a record in the log. */
+  private async uninviteInLog(id: string, known: InviteRecord | undefined): Promise<boolean> {
+    const signer = await this.asManager();
+    await this.base.update();
+    const state = membership(await systemRecords(this.base));
+    // The device that made it holds its chain; anyone else must be the Owner or an Admin.
+    const mine = known?.chain !== undefined || state.invites.get(id)?.maker === this.did;
+    if (!mine && (await this.reach(state)) < RANK.admin) {
+      throw new Error('only the device that made an invite, the Owner or an Admin can take it back');
+    }
+    if (known?.revoked === true || (state.uninvited.get(id) ?? []).includes(this.root ? this.rootDid : this.did)) return false;
+    await uninvite(this.base, signer, this.rootDid, id);
+    this.invites.revoke(id);
+    await this.syncRequestTopic();
+    return true;
   }
 
   /** Everyone this workspace has been told is no longer a member, oldest first. */
@@ -2900,25 +3033,31 @@ export class Workspace {
   /**
    * Seal an envelope for `recipientDid` and deliver it by every carrier
    * `invite` uses, returning the envelope so a caller that already has a live
-   * channel to that device — accepting an access request — can send it
-   * directly instead of waiting for the DHT or the base. The root's device
-   * only (the request inbox and invite links are its, for now).
+   * channel to that device — accepting an access request, answering an
+   * invite's claim — can send it directly instead of waiting for the DHT or
+   * the base. On the Owner's device, or an Admin's or a Manager's for a role
+   * no higher than its own.
    */
   private async sealAndPersist(recipientDid: Did, admission: Admission, role?: Role): Promise<Envelope> {
+    // What it may do: the role asked for, or the invite's, carried as the commands of its delegations.
+    const admitAs = role ?? (admission.via === 'invite' ? this.invites.get(admission.inviteId)?.role : undefined) ?? 'editor';
     if (!this.root) {
-      throw new Error('only an admin (root key holder) can invite members');
+      // Checked before the record below: a device that can't admit someone has let no one in.
+      await this.asManager();
+      await this.base.update();
+      await this.mayReach(membership(await systemRecords(this.base)), recipientDid, admitAs);
+      if (!(await this.mints(admitAs))) throw new Error(`this device can't make a grant for the role ${admitAs}`);
     }
     // Recorded before the seal rather than after: a device that is admitted and
     // then fails partway through delivery is still someone this workspace let
     // in, and an admin looking for them must be able to find them.
     this.members.record(recipientDid, admission);
-    // What it may do: the role asked for, or the invite's, carried as the commands of its delegations.
-    const admitAs = role ?? (admission.via === 'invite' ? this.invites.get(admission.inviteId)?.role : undefined);
-    const envelope = await this.admitAndDeliver(recipientDid, admitAs ?? 'editor');
+    const envelope = await this.admitAndDeliver(recipientDid, admitAs, admission.via === 'invite' ? admission.inviteId : undefined);
     // Link carrier: the grant records a device finds from the link alone.
     // Network-bound, so the invite does not wait for it.
     if (this.publishesGrants()) this.publishGrantsInBackground();
-    return envelope!;
+    if (envelope === null) throw new Error(`this device can't make a grant for the role ${admitAs}`);
+    return envelope;
   }
 
   /**
@@ -2930,7 +3069,7 @@ export class Workspace {
    * when this device can't make that grant: an Admin's or the Owner's device
    * delivers it on sight.
    */
-  private async admitAndDeliver(did: Did, role: Role): Promise<Envelope | null> {
+  private async admitAndDeliver(did: Did, role: Role, invite?: string): Promise<Envelope | null> {
     const signer = await this.asManager();
     if (did === this.did) throw new Error('a device cannot admit itself');
     await this.base.update();
@@ -2951,7 +3090,8 @@ export class Workspace {
     }
     this.delivering.add(did);
     try {
-      await admitMember(this.base, signer, this.rootDid, did, role);
+      // Naming the invite it claimed, if any: every device then counts that use.
+      await admitMember(this.base, signer, this.rootDid, did, role, invite);
       // The live carrier, after the record: the log takes a grant only for a member.
       if (envelope) await this.deliver(envelope);
     } finally {
@@ -2964,7 +3104,7 @@ export class Workspace {
   // Access requests (docs/permissions/join-by-link.md § Requesting access)
   // -------------------------------------------------------------------------
 
-  /** Whether this device is currently answering requests to join. Always false for a member. */
+  /** Whether this device is currently answering requests to join. Always false for a Collaborator or a Viewer. */
   get requestsEnabled(): boolean {
     return this.requestHolder?.on ?? false;
   }
@@ -2980,7 +3120,14 @@ export class Workspace {
    */
   async setRequestsEnabled(enabled: boolean): Promise<void> {
     if (this.requestHolder === null) {
-      throw new Error('only an admin (root key holder) can answer requests to join');
+      throw new Error('only the Owner, an Admin or a Manager of this workspace can answer requests to join');
+    }
+    if (enabled && this.root === null) {
+      await this.asManager();
+      await this.base.update();
+      if ((await this.reach(membership(await systemRecords(this.base)))) < RANK.manager) {
+        throw new Error('only the Owner, an Admin or a Manager of this workspace can answer requests to join');
+      }
     }
     if (enabled === this.requestHolder.on) return;
     this.requestHolder.on = enabled;
@@ -3018,13 +3165,14 @@ export class Workspace {
    * Be on the request topic exactly while there is something to answer there.
    *
    * Two doors open onto it and either is reason enough: requests being on, or
-   * an invite still live. Being there is what makes this device FINDABLE —
+   * an invite still live that this device can answer: its own, or one the
+   * log names. Being there is what makes this device FINDABLE —
    * answering a claim is no use if nothing can reach it to claim — and
    * leaving when neither holds is what stops a workspace announcing itself to
    * strangers for longer than it meant to.
    */
   private async syncRequestTopic(): Promise<void> {
-    const wanted = (this.requestHolder?.on ?? false) || this.invites.hasAnswerable();
+    const wanted = (this.requestHolder?.on ?? false) || this.invites.hasAnswerable() || answersLogInvites(this.requestHolder);
     if (wanted === this.onRequestTopic) return;
     this.onRequestTopic = wanted;
     const topic = requestTopicForRoot(this.rootDid);
@@ -3520,7 +3668,7 @@ export class Workspace {
       this.regrantTimer = null;
     }
     // A grant being taken up or delivered writes the folder: let it finish first.
-    await Promise.all([this.regrantRun, this.takingUp.catch(() => false)]);
+    await Promise.all([this.regrantRun, this.logRun, this.takingUp.catch(() => false)]);
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -3706,6 +3854,51 @@ function cancellable<T>(work: Promise<T>, signal: AbortSignal | undefined): Prom
  * long as the handle does. That is the right answer for a test and an
  * acceptable one for an app that never asked for a home.
  */
+/** Whether this device answers requests to join, and the inbox that holds them: read by the runtime's door before the workspace exists. */
+interface RequestHolder {
+  on: boolean;
+  inbox: RequestInbox | null;
+  /** When each invite in the log that this device can answer expires, epoch ms: read from the log as it grows. */
+  logInvites: number[];
+}
+
+/** Whether an invite in the log that this device can answer is still live. */
+const answersLogInvites = (holder: RequestHolder | null, now = Date.now()): boolean =>
+  holder !== null && holder.logInvites.some((expiresAt) => expiresAt > now);
+
+/**
+ * The request door: two doors, one channel. Open while this device takes
+ * requests to join, or while an invite it can answer is live, whether or not
+ * it takes requests: handing someone a link is not the same act as inviting
+ * strangers to ask, and a person who did the first should not have to do the
+ * second.
+ */
+function requestDoor(holder: RequestHolder, invites: InviteStore): RequestHandling {
+  return {
+    accepts: () => holder.on || invites.hasAnswerable() || answersLogInvites(holder),
+    onChannel: (channel: RequestChannel) => holder.inbox?.receive(channel),
+  };
+}
+
+/** The invites this device made or answered and the members it admitted, kept in its own storage (never the folder). */
+async function adminStores(storage: string | undefined, workspaceId: string): Promise<{ invites: InviteStore; members: MemberStore }> {
+  const invitesPath = adminStatePathFor(storage, 'invites', workspaceId);
+  const invites: InviteStore = new InviteStore(await loadAdminState<InviteRecord>(invitesPath), () => {
+    void saveAdminState(invitesPath, invites).catch((error: unknown) => {
+      // eslint-disable-next-line no-console
+      console.warn(`[workspace] could not write the invite store: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  });
+  const membersPath = adminStatePathFor(storage, 'members', workspaceId);
+  const members: MemberStore = new MemberStore(await loadAdminState<MemberRecord>(membersPath), () => {
+    void saveAdminState(membersPath, members).catch((error: unknown) => {
+      // eslint-disable-next-line no-console
+      console.warn(`[workspace] could not write the member record: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  });
+  return { invites, members };
+}
+
 function adminStatePathFor(storage: string | undefined, kind: 'invites' | 'members', workspaceId: string): string | null {
   return storage === undefined ? null : `${storage}/${kind}/${workspaceId}.json`;
 }

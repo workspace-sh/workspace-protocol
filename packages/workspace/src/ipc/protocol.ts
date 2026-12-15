@@ -351,13 +351,13 @@ export type Params =
   /** Stop the ask named `askId`. It fails with `JOIN_CANCELLED`. */
   | { method: 'wsAskCancel'; askId: string }
   | { method: 'wsInvite'; handle: string; recipientDid: string; role?: Role }
-  /** Start or stop answering requests to join. Admin-only. */
+  /** Start or stop answering requests to join. The Owner's, an Admin's or a Manager's device. */
   | { method: 'wsRequestsEnabled'; handle: string; enabled: boolean }
   /** Requests currently waiting to be answered, oldest first. */
   | { method: 'wsRequestList'; handle: string }
   /** Accept seals and sends a grant; decline sends nothing. */
   | { method: 'wsRequestRespond'; handle: string; id: string; decision: 'accept' | 'decline' }
-  /** Mint an invite link. Admin-only. The secret exists only in the link it returns. */
+  /** Mint an invite link, for a role up to this device's own. The Owner's, an Admin's or a Manager's device. The secret exists only in the link it returns. */
   | {
       method: 'wsCreateInvite';
       handle: string;
@@ -370,19 +370,19 @@ export type Params =
       /** What whoever claims it may do. Default editor. */
       role?: Role;
     }
-  /** Invites still worth showing, newest first. Never their secrets. */
+  /** Invites still worth showing, newest first: every one in the workspace's log and this device's own. Never their secrets. */
   | { method: 'wsListInvites'; handle: string }
-  /** Take back an invite nobody has claimed yet. Admin-only. */
+  /** Take back an invite nobody has claimed yet: from the device that made it, or the Owner's or an Admin's. */
   | { method: 'wsRevokeInvite'; handle: string; id: string }
-  /** Stop admitting a device. Admin-only, and forward-only — see `Workspace.revokeMember`. */
+  /** Stop admitting a device. The Owner's, an Admin's or a Manager's device, and forward-only — see `Workspace.revokeMember`. */
   | { method: 'wsRevokeMember'; handle: string; memberDid: string }
-  /** Make a member an editor or a viewer. Admin-only. See `Workspace.setMemberRole`. */
+  /** Give a member a role up to this device's own. The Owner's, an Admin's or a Manager's device. See `Workspace.setMemberRole`. */
   | { method: 'wsSetMemberRole'; handle: string; memberDid: string; role: Role }
   /** Allow or refuse relays for the workspace. Admin-only. See `Workspace.setRelaysAllowed`. */
   | { method: 'wsSetRelaysAllowed'; handle: string; allow: boolean; only?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }> }
   /** Everyone this workspace has been told is no longer a member, oldest first. */
   | { method: 'wsRevokedMembers'; handle: string }
-  /** Everyone this device let in and how each got in, newest first. Admin-only. */
+  /** Everyone in the workspace and how each got in, newest first. The Owner's, an Admin's or a Manager's device. */
   | { method: 'wsListMembers'; handle: string }
   | { method: 'wsWrite'; handle: string; entryHex: Hex }
   | { method: 'wsEntries'; handle: string }
@@ -537,6 +537,10 @@ export interface WireInvite {
   label?: string;
   /** Absent is an editor. */
   role?: Role;
+  /** The device that made it, for an invite read from the workspace's log (made on any device). */
+  maker?: string;
+  /** True for an invite listed after it lapsed (kept in the list a week). */
+  expired?: boolean;
 }
 export interface WsCreateInviteResult {
   /**
