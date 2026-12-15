@@ -1,7 +1,8 @@
 // Managing from any Admin's or Manager's device (docs/permissions/roles-and-sharing.md
 // § Changing access): grants delivered in the base, removal enforced at every
-// member's gate from the log, and grants a Manager can't make delivered by an
-// Admin's device on sight.
+// member's gate from the log, and grants that stop holding (whoever made them
+// was removed or revoked) delivered again by an Admin's or the Owner's device
+// on sight.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -88,8 +89,10 @@ test('a Manager delivers a grant it can make in the base, optimistically; the lo
   await deliverGrant(other, await grant(EVE, max, 'viewer'));
   await owner.update();
   assert.deepEqual(await delivered(owner), [{ to: did(EVE), role: 'viewer', by: did(MAX) }]);
-  // A Manager's delegations don't cover writing files: it can't make a Collaborator's grant at all.
-  await assert.rejects(grant(BOB, max, 'editor'), /cannot give/);
+  // A Manager's delegations cover a Collaborator's and a Manager's, never an Admin's.
+  await grant(BOB, max, 'editor');
+  await grant(BOB, max, 'manager');
+  await assert.rejects(grant(BOB, max, 'admin'), /cannot give/);
 });
 
 test('the log takes a grant only for a member, for the role it gives that member now, from someone who reaches it', async () => {
@@ -343,19 +346,19 @@ test('a Manager removes a Collaborator; a Manager’s removal of an Admin change
   });
 });
 
-test('a Manager makes a Viewer a Collaborator: an Admin’s device delivers the grant on sight, and the member writes', async () => {
+test('a Manager makes a Viewer a Collaborator and delivers the grant itself, with the Owner’s device closed; the member writes', async () => {
   await inFolder(async (folder) => {
-    const { owner, ada, max, eve, all } = await team(folder);
+    const { owner, max, eve, all } = await team(folder);
     await owner.close();
+    await until('the Manager to write, as a Collaborator does', () => max.writable);
     await max.setMemberRole(eve.did, 'editor');
-    await until('Eve to take up a grant and write', () => eve.writable, 10_000);
-    assert.deepEqual(await leaves(eve), [{ cmd: '/workspace/files', by: ada.did }]);
+    await until('Eve to take up the Manager’s grant and write', () => eve.writable);
+    assert.deepEqual(await leaves(eve), [{ cmd: '/workspace/files', by: max.did }]);
     await eve.write(new TextEncoder().encode('{"v":"from eve"}'));
     await until('Max to read it', () => max.length >= 1);
-    // A role a Manager can make a grant for, it delivers itself.
     await max.setMemberRole(eve.did, 'viewer');
     await until('Eve to stop writing', () => !eve.writable);
-    await until('Eve to hold the Manager’s grant', async () => (await leaves(eve))[0]?.by === max.did);
+    await until('Eve to hold the Manager’s viewer grant', async () => (await leaves(eve))[0]?.cmd === '/workspace/files/read');
     assert.deepEqual(await leaves(eve), [{ cmd: '/workspace/files/read', by: max.did }]);
     await Promise.all(all.slice(1).map((w) => w.close()));
   });

@@ -60,9 +60,9 @@ export const DEVICE_NAME_MAX = 64;
 
 /**
  * What a member may do (docs/permissions/roles-and-sharing.md § Roles): an
- * Admin does everything but what is the Owner's; a Manager manages members
- * and settings and reads; an editor (Collaborator) reads and writes; a viewer
- * only reads. A member admitted with no role is an editor, as every member
+ * Admin does everything but what is the Owner's; a Manager is a Collaborator
+ * that also manages members and settings; an editor (Collaborator) reads and
+ * writes; a viewer only reads. A member admitted with no role is an editor, as every member
  * was before roles. A device a member vouched for has that member's role. The
  * Owner is the workspace's root, never a role a record gives.
  */
@@ -83,14 +83,17 @@ export const OWNER_RANK = 4;
 export function grantRole(commands: readonly string[]): Role | null {
   const has = (cmd: string) => commands.includes(cmd);
   if (has('/workspace')) return 'admin';
-  if (has('/workspace/manage')) return 'manager';
+  // Before '/workspace/files', which a Manager's grant holds too. A grant
+  // that manages but doesn't write (a Manager's from before Managers wrote)
+  // gives no role there is now: it is regranted.
+  if (has('/workspace/manage')) return has('/workspace/files') ? 'manager' : null;
   if (has('/workspace/files')) return 'editor';
   if (has('/workspace/files/read')) return 'viewer';
   return null;
 }
 
-/** Whether a role writes to the workspace's files: a Collaborator's or an Admin's. */
-export const writesFiles = (role: Role): boolean => role === 'editor' || role === 'admin';
+/** Whether a role writes to the workspace's files: every role but a Viewer's. */
+export const writesFiles = (role: Role): boolean => role !== 'viewer';
 
 /** A record in the system view, and the system blocks that make them. */
 export type SystemRecord =
@@ -420,8 +423,8 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
       const v = parse(body);
       if (v === null) continue;
 
-      // Managing records come from writers, or optimistically from a Manager,
-      // who manages without writing files: the invocation is the authority,
+      // Managing records come from writers, or optimistically from an Admin or
+      // Manager that isn't a writer yet: the invocation is the authority,
       // and its issuer reaches no further than its own role (§ Levels rule 3).
       if (v.t === 'member') {
         const a = await authorisedOnce(v, MEMBERS_ADD);
@@ -489,7 +492,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         await record(removal);
       } else if (v.t === 'deliver') {
         // A grant for a member, from anyone who manages: a writer's block, or
-        // optimistically a Manager's. The envelope is its own authority (its
+        // optimistically one from a manager that isn't a writer yet. The envelope is its own authority (its
         // chain from the root, signed by whoever made it); the log decides
         // that it is for the role it gives the member now.
         if (typeof v.envelope !== 'string') continue;
@@ -852,7 +855,7 @@ export async function nameDevice(base: MultiLog, name: string): Promise<void> {
 
 /**
  * A record that manages members or settings: from a writer as any record, or
- * optimistically from a device that doesn't write files (a Manager's), which
+ * optimistically from a managing device that isn't a writer yet, which
  * `apply` takes when its invocation holds.
  */
 async function appendManaging(base: MultiLog, record: { t: string } & Record<string, unknown>): Promise<void> {
@@ -915,7 +918,7 @@ export async function removeMember(base: MultiLog, signer: Signer, rootDid: Did,
 
 /**
  * Deliver a grant in the base, where every member replicates it: from a writer
- * as any record, or optimistically from a Manager. `apply` takes it only for
+ * as any record, or optimistically from a manager that isn't a writer yet. `apply` takes it only for
  * a member, for the role the log gives that member.
  */
 export async function deliverGrant(base: MultiLog, envelope: Envelope): Promise<void> {
@@ -966,7 +969,7 @@ export async function askToWrite(base: MultiLog, signer: Signer, rootDid: Did, b
   const state = membership(await systemRecords(base));
   const { members, removed, writers } = state;
   if (!members.has(did) || removed.has(did)) return false;
-  // A Viewer's or Manager's join would not be applied; it asks once its role writes files.
+  // A Viewer's join would not be applied; it asks once its role writes files.
   if (!writesFiles(roleOf(state, did))) return false;
   if ((writers.get(did) ?? []).some((w) => w.key === base.localWriterKey)) return false;
   const ucan = await signed(signer, rootDid, JOIN, { base: base.key, writerKey: base.localWriterKey, ...(blobs ? { blobs } : {}) });

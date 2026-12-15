@@ -206,8 +206,9 @@ multi-writer log every member already replicates, as a system record:
 { t: "deliver", envelope: "<base64 of the key-delivery block above>" }
 ```
 
-An Admin's device appends it as a writer; a Manager's, which writes no files,
-appends it optimistically, as it does its other managing records. Every
+A writer's device appends it as any record; an Admin's or Manager's device
+that isn't a writer yet appends it optimistically, as it does its other
+managing records. Every
 device's `apply` keeps one only when the envelope's chain verifies to the
 workspace's root, its recipient is a current member that was not removed, it
 gives exactly the role the log gives that member at that point, and its issuer

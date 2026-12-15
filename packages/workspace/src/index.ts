@@ -2237,8 +2237,8 @@ export class Workspace {
    * editor's devices ask to write again by themselves. A device a member
    * vouched for follows that member, so only members admitted themselves have
    * a role. The fresh grant the role needs follows the record in the base; one
-   * this device can't make (a Manager's for a Collaborator) is made by the
-   * next Admin's or the Owner's device that sees the member without it.
+   * this device can't make (its own grant no longer covers the role) is made
+   * by the next Admin's or the Owner's device that sees the member without it.
    */
   async setMemberRole(memberDid: Did, role: Role): Promise<void> {
     const signer = await this.asManager();

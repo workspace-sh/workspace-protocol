@@ -185,7 +185,7 @@ export type MemberRole = 'admin' | 'manager' | 'editor' | 'viewer';
 
 export const ROLE_COMMANDS: Record<MemberRole, readonly string[]> = {
   admin: ['/workspace'],
-  manager: ['/workspace/manage', '/workspace/files/read'],
+  manager: ['/workspace/manage', '/workspace/files'],
   editor: ['/workspace/files'],
   viewer: ['/workspace/files/read'],
 };
