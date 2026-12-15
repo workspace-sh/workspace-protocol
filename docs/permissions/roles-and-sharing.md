@@ -216,7 +216,7 @@ first of the two and not the second, and can't make a form link.
 
 ### Content keys
 
-**Built (step 1 of #186):** the root scope. `K0` encrypts the log and every
+**Built (steps 1 and 2 of #186):** the root scope, and the path check. `K0` encrypts the log and every
 member holds it; each document entry is sealed under the workspace root's
 content key, which only holders of a whole-workspace grant get. The rest of
 this section is the design for folders, files and groups.
@@ -232,9 +232,21 @@ this section is the design for folders, files and groups.
 - **Which key a writer uses.** The lowest id at the highest epoch it holds,
   so devices that minted the same epoch at once agree. Readers keep every key.
 - **A block** is `[0xb1][header length][header JSON][sealed entry]`. The
-  header names the key (`{scope, epoch, id}`) and may carry more; unknown
-  header keys are kept and ignored. A block whose key a device doesn't hold is
-  left out of what it reads, and counted.
+  header names the `paths` its entry touches (a move lists both ends; none
+  means the workspace as a whole) and the key it is sealed under, and may
+  carry more: unknown header keys are kept and ignored. A block whose key a
+  device doesn't hold is left out of what it reads, and counted.
+- **The path check (step 2 of #186).** `apply` keeps a writer's block only
+  when its grants give `/workspace/files/edit` on every path in its header,
+  or on the whole workspace when it names none, and its key's scope covers
+  every path; otherwise every device drops it. A grant's policy (`.path`) is
+  checked here, at each use; holding or delivering a grant checks no policy.
+- **Entries sealed to their readers.** A block's key may instead be
+  `{sealedTo: [{to, box}]}`: a key made for that block and boxed to each
+  reader, for an entry whose writer may only add (a form's answer). Its writer
+  needs only `/workspace/files/edit/add` on its paths, and can't read it back.
+- **Blobs** (images and other files) are sealed under the content key too,
+  chunk by chunk, inside `K0`.
 - **Where keys travel.** With each grant: every `deliver` record is followed
   by a box for the member's device, and a device a member links gets one from
   that member. The Owner's device mints the root key when it creates the

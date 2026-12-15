@@ -298,8 +298,14 @@ export class RemoteWorkspace {
   }
 
   /** Append an entry to the workspace's data log (sealed under K0_org). */
-  async write(entry: Uint8Array): Promise<void> {
-    await this.rpc({ method: 'wsWrite', handle: this.handle, entryHex: bytesToHex(entry) });
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[] } = {}): Promise<void> {
+    await this.rpc({
+      method: 'wsWrite',
+      handle: this.handle,
+      entryHex: bytesToHex(entry),
+      ...(opts.paths ? { paths: [...opts.paths] } : {}),
+      ...(opts.readers ? { readers: [...opts.readers] } : {}),
+    });
   }
 
   /** Read all entries, decrypted. */

@@ -1009,6 +1009,13 @@ export interface CheckChainOptions {
   readonly cmd: string;
   /** Arguments every policy on the way must admit. */
   readonly args?: Record<string, unknown>;
+  /**
+   * False to leave policies unchecked: for holding or handing on a grant,
+   * whose policies bind each use of it (its invocations), not who holds it.
+   * Signatures, times, revocation, the links and the commands are checked
+   * all the same.
+   */
+  readonly policies?: false;
   /** Whole seconds since epoch; 0 checks no times. Defaults to the clock. */
   readonly now?: number;
   readonly isRevoked?: IsRevoked;
@@ -1027,6 +1034,21 @@ export async function checkChain(chain: readonly Delegated[], opts: CheckChainOp
       } as unknown as Parameters<Delegation['validate']>[0]);
     }
     if (proofs[0] && proofs[0].sub !== opts.subject) return { ok: false, error: `the chain is about ${proofs[0].sub ?? 'any subject'}, not ${opts.subject}` };
+    if (opts.policies === false) {
+      if (chain.length === 0) return { ok: false, error: 'an empty chain grants nothing' };
+      if (chain[0]!.issuer !== opts.subject) return { ok: false, error: 'the chain does not start at its subject' };
+      for (let i = 0; i < chain.length; i++) {
+        const d = chain[i]!;
+        // A powerline link (no subject) passes on whatever its issuer holds of this one.
+        if (d.subject !== opts.subject && !(i > 0 && d.subject === null)) return { ok: false, error: `a link is about ${d.subject ?? 'any subject'}, not ${opts.subject}` };
+        const next = chain[i + 1];
+        if (next && next.issuer !== d.audience) return { ok: false, error: 'the chain is broken between two links' };
+        if (next && !commandCovers(d.cmd, next.cmd)) return { ok: false, error: `${next.cmd} is not under ${d.cmd}` };
+      }
+      if (chain.at(-1)!.audience !== opts.holder) return { ok: false, error: `the chain ends at ${chain.at(-1)!.audience}, not ${opts.holder}` };
+      if (!commandCovers(chain.at(-1)!.cmd, opts.cmd)) return { ok: false, error: `the chain does not grant ${opts.cmd}` };
+      return { ok: true };
+    }
     assertProofs({ iss: opts.holder, sub: opts.subject, cmd: opts.cmd, args: opts.args ?? {}, prf: proofs.map((d) => d.cid) } as unknown as Parameters<typeof assertProofs>[0], proofs);
     return { ok: true };
   } catch (error) {

@@ -773,7 +773,10 @@ export class WorkspaceChild {
       }
       case 'wsWrite': {
         const ws = this.require(params.handle);
-        await ws.write(hexToBytes(params.entryHex));
+        await ws.write(hexToBytes(params.entryHex), {
+          ...(params.paths ? { paths: params.paths } : {}),
+          ...(params.readers ? { readers: params.readers as Did[] } : {}),
+        });
         return { ok: true } satisfies WsWriteResult;
       }
       case 'wsEntries': {

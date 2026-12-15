@@ -384,7 +384,7 @@ export type Params =
   | { method: 'wsRevokedMembers'; handle: string }
   /** Everyone in the workspace and how each got in, newest first. The Owner's, an Admin's or a Manager's device. */
   | { method: 'wsListMembers'; handle: string }
-  | { method: 'wsWrite'; handle: string; entryHex: Hex }
+  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[] }
   | { method: 'wsEntries'; handle: string }
   /** Every entry with the writer key it came from, and this device's own writer key. */
   | { method: 'wsAuthoredEntries'; handle: string }

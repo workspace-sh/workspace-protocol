@@ -32,7 +32,7 @@
 import { cleanPath } from './share/paths.ts';
 import b4a from 'b4a';
 import type { RelayDescription } from './relays.ts';
-import { MAX_BOXES, readBoxes, readKeyRef, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
+import { MAX_BOXES, readBlock, readBoxes, readKeyRef, scopeCovers, type BlockHeader, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
 
 import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
 import { decodeDelivery, encodeDelivery, INVITE_COMMAND, type Envelope } from '@workspace.sh/portable-bootstrap';
@@ -44,6 +44,7 @@ import {
   invoke,
   readChain,
   readChains,
+  type Delegated,
   type Principal,
 } from '@workspace.sh/ucan-boundary';
 
@@ -476,6 +477,12 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         // Only writers' blocks reach here unacknowledged; an optimistic data
         // block from anyone else is never acknowledged, so never applied.
         if (node.optimistic) continue;
+        // A document block names the paths it touches and the key it is sealed
+        // under (#186): its writer must be able to edit every one of them, and
+        // the key's scope cover them all. Anything else is dropped here, on
+        // every device alike.
+        const sealed = readBlock(body);
+        if (sealed === null || !(await mayWriteBlock(node.from, sealed.header, baseKey(), rootDid, records, state))) continue;
         await views.data.append(authored(node.from, body));
         continue;
       }
@@ -710,6 +717,79 @@ export const KEY_GIVE = '/workspace/files/read/key';
 const sameKey = (a: KeyRef, b: KeyRef): boolean =>
   a.id === b.id && a.epoch === b.epoch && JSON.stringify(a.scope) === JSON.stringify(b.scope);
 
+/** Adding to a document without reading it: what an entry sealed to its readers (a form's answer) needs on its paths. */
+export const FILES_ADD = '/workspace/files/edit/add';
+const FILES_EDIT = '/workspace/files/edit';
+
+/**
+ * The chains a writer's device holds from the root, as far as the log knows:
+ * for a member admitted itself, the newest grant delivered to it; for a device
+ * a member vouched for, the delegations recorded with it. Null when the log
+ * holds none for it (a member whose grant reached it some other way), and its
+ * role in the log then stands for the whole workspace, as before path grants.
+ */
+async function writerChains(did: Did, records: readonly SystemRecord[]): Promise<Delegated[][] | null> {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i]!;
+    try {
+      if (r.t === 'deliver' && r.to === did) {
+        const envelope = decodeDelivery(b4a.from(r.envelope, 'base64'));
+        return envelope === null ? [] : await readChains(envelope.ucan);
+      }
+      if (r.t === 'member' && r.did === did && r.membership) return await readChains(b4a.from(r.membership, 'base64'));
+    } catch {
+      return [];
+    }
+  }
+  return null;
+}
+
+/** What chains have been found to allow, so a block isn't checked against the same chain twice: `apply` reads no clock, so the answer never changes. */
+const allowed = new Map<string, boolean>();
+const ALLOWED_MAX = 20_000;
+
+/** Whether one of `chains` lets `holder` invoke `cmd` with `args`: each chain's policy is checked as an invocation would be. */
+async function chainsAllow(chains: readonly (readonly Delegated[])[], holder: Did, rootDid: Did, cmd: string, args: Record<string, unknown>): Promise<boolean> {
+  for (const chain of chains) {
+    if (chain.at(-1)?.audience !== holder) continue;
+    const memo = `${chain.map((d) => d.cid).join('>')}|${cmd}|${JSON.stringify(args)}`;
+    let ok = allowed.get(memo);
+    if (ok === undefined) {
+      ok = (await checkChain(chain, { holder, subject: rootDid, cmd, args, now: 0 })).ok;
+      if (allowed.size >= ALLOWED_MAX) allowed.clear();
+      allowed.set(memo, ok);
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the writer of log `from` may write a block with this header: the
+ * root's own device (the base's creator) always; a member whose grants give
+ * `/workspace/files/edit` (or, for an entry sealed to its readers,
+ * `/workspace/files/edit/add`) on every path the block names, or on the
+ * workspace as a whole when it names none. The block's key must cover every
+ * path, so nothing is sealed under a key that wider readers hold.
+ */
+async function mayWriteBlock(from: LogKey, header: BlockHeader, baseKey: LogKey, rootDid: Did, records: readonly SystemRecord[], state: Membership): Promise<boolean> {
+  const sealedTo = 'sealedTo' in header.key;
+  if (!sealedTo) {
+    const scope = (header.key as KeyRef).scope;
+    if (scope.kind === 'group') return false;
+    if (header.paths.length === 0 ? scope.kind !== 'root' : !header.paths.every((p) => scopeCovers(scope, p))) return false;
+  }
+  if (from === baseKey) return true;
+  const did = [...state.writers].find(([, keys]) => keys.some((w) => w.key === from))?.[0];
+  if (did === undefined || state.removed.has(state.via.get(did) ?? did)) return false;
+  const chains = await writerChains(did, records);
+  if (chains === null) return writesFiles(roleOf(state, did));
+  const cmd = sealedTo ? FILES_ADD : FILES_EDIT;
+  if (header.paths.length === 0) return chainsAllow(chains, did, rootDid, cmd, {});
+  for (const path of header.paths) if (!(await chainsAllow(chains, did, rootDid, cmd, { path }))) return false;
+  return true;
+}
+
 /** The content key records in the system view, in order. */
 export function keyRecords(records: readonly SystemRecord[]): KeyRecord[] {
   return records.filter((r): r is Extract<SystemRecord, { t: 'key' }> => r.t === 'key');
@@ -778,7 +858,8 @@ async function deliverable(text: string, rootDid: Did, state: Membership): Promi
     for (const chain of chains) {
       const leaf = chain.at(-1)!;
       if (leaf.audience !== to || leaf.issuer !== by) return null;
-      if (!(await checkChain(chain, { holder: to, subject: rootDid, cmd: leaf.cmd, now: 0 })).ok) return null;
+      // Policies bind each use of a grant (a path, a share), not who holds it (#186).
+      if (!(await checkChain(chain, { holder: to, subject: rootDid, cmd: leaf.cmd, now: 0, policies: false })).ok) return null;
     }
     const role = grantRole(chains.map((c) => c.at(-1)!.cmd));
     if (role === null || role !== roleOf(state, to)) return null;
@@ -825,7 +906,7 @@ async function delegatedBy(membership: string, by: Did, did: Did, rootDid: Did):
     for (const chain of chains) {
       const leaf = chain.at(-1)!;
       if (leaf.audience !== did || leaf.issuer !== by) return false;
-      if (!(await checkChain(chain, { holder: did, subject: rootDid, cmd: leaf.cmd, now: 0 })).ok) return false;
+      if (!(await checkChain(chain, { holder: did, subject: rootDid, cmd: leaf.cmd, now: 0, policies: false })).ok) return false;
     }
     return true;
   } catch {
