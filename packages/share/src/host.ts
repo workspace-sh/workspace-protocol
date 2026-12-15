@@ -294,6 +294,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       share: id,
       access: spec.access,
       expiresAt: spec.expiresAt,
+      // Each path the link covers must be one this device may share (#186).
+      paths: spec.paths,
     });
     const link: ShareLink = {
       relay: opts.relay,

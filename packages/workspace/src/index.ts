@@ -34,9 +34,10 @@ const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
-import { appendKey, keyRecords } from './base.ts';
+import { appendKey, asFolder, keyRecords } from './base.ts';
 export type { PathHolder } from './access.ts';
-import { holdersOf as holdersOfIn, keyForWrite, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, type Actor, type PathHolder } from './access.ts';
+import { holdersOf as holdersOfIn, keyForWrite, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
+import { scopeName } from './keys.ts';
 import { boxTo, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, sealBlockTo, type Keyring } from './keys.ts';
 import { admitMember, answeringDevices, askToWrite, isRole, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
 import {
@@ -859,6 +860,10 @@ export class Workspace {
   private readonly blobLog: Log | null;
   /** Per-session content-hash cache, so one image written twice costs one copy. */
   private readonly blobsSeen = new Map<string, BlobRef>();
+  /** The blob log as K0 alone seals it: blobs written under a path's key are sealed again on their way in (#186). */
+  private readonly blobStore: Log | null;
+  /** What each scope's key has already sealed, by content: a blob is stored again under another scope's key, never shared across them. */
+  private readonly blobsSeenIn = new Map<string, Map<string, BlobRef>>();
   private readonly fileHashes = new Map<string, { size: number; mtimeMs: number; id: string }>();
   /** What the file pass remembers between runs. See ./files.ts. */
   private readonly fileMemory: FileMemory;
@@ -968,6 +973,7 @@ export class Workspace {
     this.dataLog = baseDataLog(args.base);
     this.identitySecretKey = args.identitySecretKey;
     this.keyDeliveryLog = args.keyDeliveryLog;
+    this.blobStore = args.blobLog;
     this.blobLog = args.blobLog === null ? null : contentLog(args.blobLog, this.blobKeys);
     this.manifestBlobKey = args.manifestBlobKey;
     this.root = args.root;
@@ -1103,7 +1109,10 @@ export class Workspace {
 
   /** Record that a live share this device made was turned off, with the revocations of its guest's delegations. */
   async recordUnshare(id: string, revocations: readonly Uint8Array[]): Promise<void> {
-    await appendUnshare(this.base, await this.asDevice(), this.rootDid, id, Date.now(), revocations);
+    // Named with its path, for the `.path` policy of a grant limited to one (#186).
+    const made = (await systemRecords(this.base)).filter((r): r is Extract<SystemRecord, { t: 'share' }> => r.t === 'share' && r.id === id).at(-1);
+    const path = made === undefined ? undefined : made.scope.kind === 'folder' ? asFolder(made.scope.path) : made.scope.path;
+    await appendUnshare(this.base, await this.asDevice(), this.rootDid, id, Date.now(), revocations, path);
     // Held here at once, as a revocation published to the key log is: a guest asking in the same breath is refused.
     for (const container of revocations) {
       const revocation = await revocationHolds(container, this.rootDid);
@@ -2336,6 +2345,12 @@ export class Workspace {
     await this.shareWithMember(path, did, role);
   }
 
+  /** Take `path` back from the member `did` (#186): its grants on exactly that path end, and its key is renewed at the next write there. */
+  async unshareWithMember(path: string, did: Did): Promise<void> {
+    await unshareWithMemberIn(await this.actor(), { path, did });
+    this.ring = null;
+  }
+
   /** Who holds `path`, at what role, and through what: the whole workspace, or a grant on it or a folder above it. */
   async holdersOf(path: string): Promise<PathHolder[]> {
     await this.base.update();
@@ -3507,8 +3522,14 @@ export class Workspace {
    */
   async writeBlob(
     content: Uint8Array,
-    options: { contentType?: string } = {},
+    options: { contentType?: string; paths?: readonly string[] } = {},
   ): Promise<BlobRef> {
+    if (options.paths !== undefined && options.paths.length > 0 && this.blobStore !== null) {
+      // Sealed under the key of the document that uses it, so a member given that path can add one, and nobody outside it reads it.
+      const { log, seen } = await this.blobLogUnder(options.paths);
+      const ref = await writeBlob(log, content, { ...(options.contentType ? { contentType: options.contentType } : {}), seen });
+      return log.key === this.manifestBlobKey ? ref : { ...ref, log: log.key };
+    }
     if (this.blobLog === null) {
       throw new Error(
         'this workspace has no blob log — it was created before binary content ' +
@@ -3519,6 +3540,19 @@ export class Workspace {
     // Named only when it isn't the manifest's, so the admin's references read
     // as they always have.
     return this.blobLog.key === this.manifestBlobKey ? ref : { ...ref, log: this.blobLog.key };
+  }
+
+  /** The blob log sealing under the key a write touching `paths` uses (#186), and what that key has already sealed. */
+  private async blobLogUnder(paths: readonly string[]): Promise<{ log: Log; seen: Map<string, BlobRef> }> {
+    if (!paths.every(isWorkspacePath)) throw new Error('a blob names a path that isn’t one in a workspace');
+    const key = await keyForWrite(await this.actor(), paths);
+    this.ring = null;
+    if (key === null) throw new Error(NO_CONTENT_KEY_YET);
+    const scope = `${scopeName(key.ref.scope)}@${key.ref.epoch}:${key.ref.id}`;
+    const seen = this.blobsSeenIn.get(scope) ?? new Map<string, BlobRef>();
+    this.blobsSeenIn.set(scope, seen);
+    const log = contentLog(this.blobStore!, { seal: async (chunk) => sealBlock(chunk, key.ref, key.key, paths), open: this.blobKeys.open });
+    return { log, seen };
   }
 
   /** Fetch the content a reference points at, verifying it against its hash. */
@@ -3548,10 +3582,12 @@ export class Workspace {
       {
         folder: this.folder,
         canWrite: this.writable && this.blobLog !== null,
-        writeChunks: async (source, expected) => {
+        writeChunks: async (source, expected, path) => {
           if (this.blobLog === null) throw new Error('this workspace has no blob log');
-          const ref = await writeBlobChunks(this.blobLog, source, expected, { seen: this.blobsSeen });
-          return this.blobLog.key === this.manifestBlobKey ? ref : { ...ref, log: this.blobLog.key };
+          // A file in the folder is sealed under its own path's key (#186).
+          const { log, seen } = path !== undefined ? await this.blobLogUnder([path]) : { log: this.blobLog, seen: this.blobsSeen };
+          const ref = await writeBlobChunks(log, source, expected, { seen });
+          return log.key === this.manifestBlobKey ? ref : { ...ref, log: log.key };
         },
         readChunks: async function* (ref: BlobRef, stallMs: number) {
           yield* readBlobChunks(await logFor(ref), ref, { stallMs });

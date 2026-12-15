@@ -755,6 +755,11 @@ export class WorkspaceChild {
         await ws.shareWithMember(params.path, params.memberDid as Did, params.role);
         return { ok: true } satisfies WsSetMemberRoleResult;
       }
+      case 'wsUnshareWithMember': {
+        const ws = this.require(params.handle);
+        await ws.unshareWithMember(params.path, params.memberDid as Did);
+        return { ok: true } satisfies WsSetMemberRoleResult;
+      }
       case 'wsHoldersOf': {
         const ws = this.require(params.handle);
         return { holders: await ws.holdersOf(params.path) } satisfies WsHoldersOfResult;
@@ -906,7 +911,7 @@ export class WorkspaceChild {
         return this.require(params.handle).syncFiles({ live, seen, textExtensions });
       }
       case 'wsWriteBlob':
-        return this.require(params.handle).writeBlob(hexToBytes(params.bytesHex));
+        return this.require(params.handle).writeBlob(hexToBytes(params.bytesHex), params.paths ? { paths: params.paths } : {});
       case 'wsReadBlob':
         return { bytesHex: bytesToHex(await this.require(params.handle).readBlob(params.ref)) };
       case 'wsFlush': {

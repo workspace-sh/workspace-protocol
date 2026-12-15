@@ -20,7 +20,7 @@ import { wrap, publicKeyFromDid } from '@workspace.sh/p2p-runtime';
 import type { Envelope } from '@workspace.sh/portable-bootstrap';
 import { chainFor, containerEncode, delegate, readChains, type Principal } from '@workspace.sh/ucan-boundary';
 
-import { appendKey, keyRecords, membership, pathGrantCommands, recordGrant, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
+import { appendKey, keyRecords, membership, pathGrantCommands, recordGrant, recordUngrant, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
 import {
   boxTo,
   boxUnder,
@@ -157,6 +157,11 @@ export function needsNewEpoch(records: readonly SystemRecord[], scope: KeyScope)
   const minted = records.findIndex((r) => r.t === 'key' && scopeName(r.scope) === scopeName(scope) && r.epoch === epoch);
   for (let i = minted + 1; i < records.length; i++) {
     const r = records[i]!;
+    // A path taken back from a member: that scope, and those beneath it.
+    if (r.t === 'ungrant') {
+      if (scope.kind === 'path' && pathUnder(scope.path, r.path)) return true;
+      continue;
+    }
     if (r.t !== 'remove') continue;
     const before = membership(records.slice(0, i));
     if (!before.scoped.has(r.did)) return true;
@@ -254,6 +259,15 @@ export async function shareWithMember(
     if (below.kind !== 'path' || below.path === opts.path || !pathUnder(below.path, opts.path)) continue;
     const held = ring.current(below);
     if (held) await appendKey(actor.base, actor.signer, actor.rootDid, held.ref, [boxUnder(held.key, ref, key)], false);
+  }
+}
+
+/** Take `path` back from the member `did`: its grants on exactly that path end, and the path's key is renewed at the next write under it. */
+export async function unshareWithMember(actor: Actor, opts: { path: string; did: Did }): Promise<void> {
+  await recordUngrant(actor.base, actor.signer, actor.rootDid, opts);
+  const { state } = await stateOf(actor);
+  if (state.grants.some((g) => g.to === opts.did && g.path === opts.path)) {
+    throw new Error('the workspace didn’t take that back: this device may not, on that path');
   }
 }
 

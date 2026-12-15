@@ -246,7 +246,11 @@ this section is the design for folders, files and groups.
   reader, for an entry whose writer may only add (a form's answer). Its writer
   needs only `/workspace/files/edit/add` on its paths, and can't read it back.
 - **Blobs** (images and other files) are sealed under the content key too,
-  chunk by chunk, inside `K0`.
+  chunk by chunk, inside `K0`: the key of the path that uses them (a file in
+  the folder, its own path; a picture a document adds, the document's), so a
+  member given a path adds them there and nobody outside it opens them. A
+  scope's key stores its own copy of a blob rather than share one sealed
+  under another scope's key.
 - **Sharing a path with a member (step 3).** A `grant` record: an invocation
   of `/workspace/files/share {path, did, role}` and the grant it gives,
   checked together. The grant is the role's commands limited to the path
@@ -265,6 +269,17 @@ this section is the design for folders, files and groups.
   member given that path directly; keys already minted beneath a newly keyed
   folder are sealed under it as well. A writer uses the narrowest key it
   holds that covers every path it writes.
+- **Taking a path back** without removing the member: an `ungrant` record
+  (an invocation of `/workspace/files/share {path, did, ungrant}`), by anyone
+  who could have given what the member holds there. Its grants on that path
+  end at once: the log takes no more of its writes there. The path's key, and
+  those beneath it, are renewed at the next write, as after a removal.
+- **Links from a member given a path.** A live link is made only within the
+  maker's paths: making it checks each path against the maker's grant, the
+  link's record names its path for the grant's policy (a folder ending `/`),
+  every member checks the record against the maker's rank on each path it
+  covers, and every request is checked against the maker's own chain for
+  that path, as well as against #185's rule that the maker's role shares.
 - **Taking access back is lazy.** A removal marks each scope the person held,
   and those beneath (every scope, for a member of the whole workspace), as
   needing a new epoch. The next write under such a scope first mints the next

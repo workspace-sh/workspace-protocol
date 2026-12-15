@@ -213,6 +213,7 @@ export type Method =
   | 'wsSetMemberRole'
   | 'wsShareWithMember'
   | 'wsHoldersOf'
+  | 'wsUnshareWithMember'
   | 'wsSetRelaysAllowed'
   | 'wsRevokedMembers'
   | 'wsListMembers'
@@ -382,6 +383,7 @@ export type Params =
   | { method: 'wsSetMemberRole'; handle: string; memberDid: string; role: Role }
   | { method: 'wsShareWithMember'; handle: string; path: string; memberDid: string; role: Exclude<Role, 'admin'> }
   | { method: 'wsHoldersOf'; handle: string; path: string }
+  | { method: 'wsUnshareWithMember'; handle: string; path: string; memberDid: string }
   /** Allow or refuse relays for the workspace. Admin-only. See `Workspace.setRelaysAllowed`. */
   | { method: 'wsSetRelaysAllowed'; handle: string; allow: boolean; only?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }> }
   /** Everyone this workspace has been told is no longer a member, oldest first. */
@@ -413,7 +415,7 @@ export type Params =
   | { method: 'wsWatch'; handle: string; enabled: boolean; textExtensions?: string[] }
   | { method: 'wsList'; handle: string; extensions?: string[] }
   | ({ method: 'wsSyncFiles'; handle: string } & SyncFilesInput)
-  | { method: 'wsWriteBlob'; handle: string; bytesHex: string }
+  | { method: 'wsWriteBlob'; handle: string; bytesHex: string; paths?: string[] }
   | { method: 'wsReadBlob'; handle: string; ref: TrackedFile['ref'] }
   | { method: 'wsStatus'; handle: string }
   | { method: 'wsClose'; handle: string }
