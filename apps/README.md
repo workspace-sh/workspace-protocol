@@ -1,19 +1,16 @@
 # Apps
 
-Per-host harnesses that consume `@workspace.sh/p2p-runtime`. Empty until that platform's work begins (see [Status](../README.md#status)).
+Per-host harnesses that consume `@workspace.sh/p2p-runtime`. The Workspace
+apps themselves live in their own repository; these are the pieces that
+prove each host can run the runtime.
 
-When ready, scaffold:
+| dir | purpose |
+|---|---|
+| [`node/`](./node/README.md) | the demos: replication, bundles, key delivery, the membership gate and the SDK, as plain Node scripts. An npm workspace (`apps/*` in the root `package.json`) |
+| `macos/native/` | the React Native macOS TurboModule (`P2PRuntimeModule`) that spawns the Node child for `runtime.macos.ts` |
+| `macos-probe/` | a Swift script that spawns the same Node child with `Process` (NSTask) and checks the protocol: `swift apps/macos-probe/main.swift` from the repository root |
 
-| dir         | purpose                                         | scaffold command (rough)                                              | phase   |
-|-------------|-------------------------------------------------|-----------------------------------------------------------------------|---------|
-| `node/`     | standalone two-instance replication smoke test | `npm init -w apps/node` (plain Node script, no host framework)        | 1       |
-| `mobile/`   | Expo 55 dev-client with `react-native-bare-kit` | `npx create-expo-app@latest --template blank-typescript`              | 2       |
-| `macos/`    | react-native-macos host with bespoke TurboModule | scaffold from `react-native-macos` init template                      | 3       |
-| `web/`      | browser smoke harness for the TS interface only | Vite + React + RSD (matching `workspace-sh/table-file-format`'s shape) | (any)  |
-| `windows/`  | (placeholder; not yet in scope)    | not investigated                                                      | future |
-
-Once an app exists, add it to the root `package.json` `workspaces` array (alongside `packages/*`).
-
-## Why Empty for Now
-
-`npm install` at the repo root would otherwise pull in Expo's full toolchain, react-native-macos's CocoaPods/Xcode chain, etc., before any spike work begins. Keep the surface light until each phase actually starts.
+There is no mobile or web harness here. iOS and Android run the runtime in a
+Bare worklet (`runtime.ios.ts`, `runtime.android.ts`). In a browser the
+runtime is a stub (`runtime.web.ts`); a browser reaches a workspace only as a
+live-share guest (`@workspace.sh/workspace/share/guest`).

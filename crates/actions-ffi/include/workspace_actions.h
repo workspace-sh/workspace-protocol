@@ -1,9 +1,10 @@
 /* The actions engine (workspace-protocol, crates/actions) from C.
  *
  * One call: an operation's name and JSON text in, JSON text out. The
- * operations are describe, read, plan, run, answer, apply, record, check,
- * block, jsonToEdn and ednToJson; crates/actions/src/api.rs says what each
- * takes and gives.
+ * operations are describe, read, plan, run, answer, apply, reconnect,
+ * record, check, block, jsonToEdn and ednToJson (crates/actions/src/api.rs
+ * says what each takes and gives), and http, which performs a fetch
+ * (crates/actions-http).
  */
 #ifndef WORKSPACE_ACTIONS_H
 #define WORKSPACE_ACTIONS_H

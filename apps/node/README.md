@@ -90,8 +90,9 @@ from `@workspace.sh/portable-bootstrap` composed with `encryptedLog`.
 ## `demo:topic-auth` — connect-time membership gate (#10)
 
 The second revocation lever: gating who can *connect*, not just who can
-*decrypt*. Each peer runs with an `auth` hook that exchanges membership
-proofs on every connection. Alice + Bob (root-issued UCANs) verify each
+*decrypt*. Each peer runs with an `auth` hook. On every connection it
+presents a `/workspace/files/read/connect` invocation, signed by its own
+key, naming the peer it connects to, with its membership chain as proofs. Alice + Bob (root-issued UCANs) verify each
 other and replicate; Mallory (a UCAN from a *different* root) reaches the
 topic but fails the gate and replicates nothing.
 
@@ -101,8 +102,8 @@ npm -w @workspace.sh/p2p-spike-node run demo:topic-auth
 
 Runs over a real Hyperswarm against a private in-process bootstrap (no
 public DHT). Demonstrates the Noise-key↔DID binding (`identitySeed`), the
-`auth` gate in the runtime, and `verifyMembership` rejecting a wrong-root
-proof at connect time.
+`auth` gate in the runtime, `presentMembership`, and `verifyMembership`
+rejecting a chain from the wrong root at connect time.
 
 ## `demo:workspace` — the SDK facade end-to-end
 
@@ -149,17 +150,16 @@ their own infrastructure.
 ## Containerised: `docker compose up acme` (recommended)
 
 For anything iterative or unattended, run the live demo **inside
-Docker**. The bootstrap and the peer process each get their own
-container on a private bridge network; nothing leaks to the host
-network namespace and each container has hard memory + CPU caps. If
+Docker**. One container runs the demo with its own bootstrap node in the
+same process, on loopback (`SPAWN_BOOTSTRAP=1`). Nothing leaks to the
+host network, and the container has hard memory and CPU caps. If
 anything misbehaves, `docker compose down` cleans up reliably
 regardless of Node's state.
 
 From the repo root:
 
 ```sh
-docker compose build               # once, or after dep changes
-docker compose up acme             # runs the Acme demo end-to-end
+docker compose up --build --abort-on-container-exit acme
 ```
 
 See [`docker/README.md`](../../docker/README.md) for the full
@@ -181,10 +181,11 @@ swarm transport; bare host only when Docker isn't an option.
 - Topic rotation on departure — the membership gate (#10) is in, but
   rotating the discovery topic alongside K0_org so a revoked peer can't
   rediscover the swarm is still pending
-- Autobase multi-writer (#11) — the demos use a single-writer log per
-  peer; concurrent multi-writer editing with conflict resolution is
-  pending. (Transparent block encryption itself is done — `encryptedLog`
-  wraps any log; the demos use it.)
+- Multi-writer — the demos use a single-writer log per peer. The SDK's
+  workspaces are Autobase bases with many writers
+  (`packages/workspace/src/base.ts`); `demo:workspace` uses one, with a
+  single writer. Per-entity merge is not built. (Transparent block
+  encryption is done — `encryptedLog` wraps any log; the demos use it.)
 - LAN discovery (mDNS) — designed in
   [`docs/network/discovery-layers.md`](../../docs/network/discovery-layers.md);
   not yet implemented

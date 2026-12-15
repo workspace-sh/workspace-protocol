@@ -1,16 +1,17 @@
 // Topic-layer auth (#10) — the connect-time membership gate, live.
 //
 // Encryption stops a non-member from READING. This stops them CONNECTING.
-// Each peer runs with an `auth` hook: on every swarm connection it presents
-// its membership proof (a UCAN addressed to its own DID) and verifies the
-// peer's against the workspace root. Replication happens only on a positive
-// verdict; otherwise the connection is dropped.
+// Each peer runs with an `auth` hook. On every swarm connection it presents
+// a `/workspace/files/read/connect` invocation: signed by its own key, naming
+// the peer it connects to, with its membership chain as proofs. It checks the
+// peer's invocation against the workspace root. Replication happens only on a
+// positive verdict; otherwise the connection is dropped.
 //
 // Scenario:
-//   - Alice (admin) and Bob (member) hold UCANs delegated by the workspace
-//     root. They connect, verify each other, replicate — Bob reads Alice's log.
-//   - Mallory holds a UCAN from a DIFFERENT root. She reaches the topic but
-//     fails the gate; her connection is dropped and she replicates nothing.
+//   - Alice and Bob hold delegations from the workspace root. They connect,
+//     verify each other, replicate — Bob reads Alice's log.
+//   - Mallory holds a delegation from a DIFFERENT root. She reaches the topic
+//     but fails the gate; her connection is dropped and she replicates nothing.
 //
 // Runs over a real Hyperswarm against a private in-process bootstrap (no
 // public DHT, no host network impact). See docs/permissions/permissions-model.md
@@ -20,13 +21,13 @@ import { createRequire } from 'node:module';
 
 import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 import { didFromSeed, type ConnectionAuth, type Did } from '@workspace.sh/p2p-runtime';
-import { principalFromSeed } from '@workspace.sh/ucan-boundary';
+import { principalFromSeed, replayStore } from '@workspace.sh/ucan-boundary';
 import {
   createEnvelope,
+  presentMembership,
   verifyMembership,
   topicIdForRoot,
   workspaceIdForRoot,
-  type CapabilityDescriptor,
   type Principal,
 } from '@workspace.sh/portable-bootstrap';
 
@@ -54,18 +55,10 @@ function seed(byte: number): Uint8Array {
 
 const dummyKey = new Uint8Array(32);
 
-// Mint a membership proof: a UCAN delegated by `issuer` to `audienceDid`,
-// returned as the raw bytes a peer presents at connect time.
-async function membershipProofBytes(
-  audienceDid: Did,
-  issuer: Principal,
-  resource: string,
-  capability: CapabilityDescriptor,
-): Promise<Uint8Array> {
-  const env = await createEnvelope(
-    { did: audienceDid, resource, key: dummyKey, capability },
-    issuer,
-  );
+// Mint a membership: delegations from `issuer` to `audienceDid`, as the
+// container a peer holds. It is the chain its connect invocations rest on.
+async function membership(audienceDid: Did, issuer: Principal, resource: string): Promise<Uint8Array> {
+  const env = await createEnvelope({ did: audienceDid, resource, key: dummyKey, role: 'viewer' }, issuer);
   return env.ucan;
 }
 
@@ -90,7 +83,6 @@ async function main(): Promise<void> {
     const rootDid = root.did();
     const workspaceId = workspaceIdForRoot(rootDid);
     const resource = `workspace://v1/${workspaceId}`;
-    const capability: CapabilityDescriptor = { can: 'workspace/read', with: resource };
 
     // Peer identity seeds → deterministic runtime DIDs (known up front, so we
     // can mint each peer's proof addressed to its own DID before start-up).
@@ -106,32 +98,43 @@ async function main(): Promise<void> {
     log(`  bob    (member):  ${bobDid.slice(0, 44)}…`);
     log(`  mallory (outsider): ${malloryDid.slice(0, 44)}…`);
 
-    // Proofs: Alice and Bob delegated by the real root; Mallory by fakeRoot.
-    const aliceProof = await membershipProofBytes(aliceDid, root, resource, capability);
-    const bobProof = await membershipProofBytes(bobDid, root, resource, capability);
-    const malloryProof = await membershipProofBytes(malloryDid, fakeRoot, resource, capability);
+    // Memberships: Alice and Bob delegated by the real root; Mallory by fakeRoot.
+    const aliceMembership = await membership(aliceDid, root, resource);
+    const bobMembership = await membership(bobDid, root, resource);
+    const malloryMembership = await membership(malloryDid, fakeRoot, resource);
 
-    // The verify side is identical for every honest peer: bind the presented
-    // proof to the authenticated key and validate against the workspace root.
-    const verify = (proofOwner: string) =>
-      async (remotePublicKey: Uint8Array, remoteProof: Uint8Array): Promise<boolean> => {
-        const verdict = await verifyMembership({
-          proof: { ucan: remoteProof },
-          remotePublicKey,
-          rootDid,
-          resource,
-        });
-        log(
-          `    [${proofOwner}] connection from ${verdict.did?.slice(0, 24) ?? '?'}…: ` +
-            (verdict.ok ? 'ACCEPT' : `REJECT (${verdict.reason})`),
-        );
-        return verdict.ok;
+    // Each peer presents a fresh connect invocation to each remote peer, and
+    // checks the one it receives: signed by the authenticated key, naming this
+    // peer, resting on a chain from the workspace root, never seen before.
+    const authFor = async (
+      identitySeed: Uint8Array,
+      localProof: Uint8Array,
+      claimedRoot: Did,
+      owner: string,
+    ): Promise<ConnectionAuth> => {
+      const self = await principalFromSeed(identitySeed);
+      const seen = replayStore();
+      return {
+        localProof,
+        present: (remotePublicKey) =>
+          presentMembership({ self, membership: localProof, rootDid: claimedRoot, remotePublicKey }),
+        verify: async (remotePublicKey, remoteProof) => {
+          const verdict = await verifyMembership({
+            proof: remoteProof,
+            remotePublicKey,
+            rootDid,
+            self: self.did(),
+            replayStore: seen,
+            isRevoked: () => false,
+          });
+          log(
+            `    [${owner}] connection from ${verdict.did?.slice(0, 24) ?? '?'}…: ` +
+              (verdict.ok ? 'ACCEPT' : `REJECT (${verdict.reason})`),
+          );
+          return verdict.ok;
+        },
       };
-
-    const authFor = (localProof: Uint8Array, owner: string): ConnectionAuth => ({
-      localProof,
-      verify: verify(owner),
-    });
+    };
 
     // ---------------------------------------------------------------------
     section('Start Alice + Bob (members), join the topic');
@@ -141,13 +144,13 @@ async function main(): Promise<void> {
       storage: ':memory:',
       identitySeed: aliceSeed,
       bootstrap,
-      auth: authFor(aliceProof, 'alice'),
+      auth: await authFor(aliceSeed, aliceMembership, rootDid, 'alice'),
     });
     const bobRt = await createRuntime({
       storage: ':memory:',
       identitySeed: bobSeed,
       bootstrap,
-      auth: authFor(bobProof, 'bob'),
+      auth: await authFor(bobSeed, bobMembership, rootDid, 'bob'),
     });
     runtimes.push(aliceRt, bobRt);
 
@@ -181,7 +184,7 @@ async function main(): Promise<void> {
       storage: ':memory:',
       identitySeed: mallorySeed,
       bootstrap,
-      auth: authFor(malloryProof, 'mallory'),
+      auth: await authFor(mallorySeed, malloryMembership, fakeRoot.did(), 'mallory'),
     });
     runtimes.push(malloryRt);
 
@@ -205,8 +208,8 @@ async function main(): Promise<void> {
     // ---------------------------------------------------------------------
 
     log('  ✓ swarm keypair == did:key identity (Noise key binds to the DID)');
-    log('  ✓ Alice + Bob presented root-issued proofs, verified each other, replicated');
-    log('  ✓ Mallory presented a wrong-root proof, was rejected at connect, replicated nothing');
+    log('  ✓ Alice + Bob presented connect invocations on root-issued chains, verified each other, replicated');
+    log('  ✓ Mallory presented a chain from a wrong root, was rejected at connect, replicated nothing');
     log('');
     log('Lever 2 holds: membership is checked at the connection, not just at decryption.');
   } finally {

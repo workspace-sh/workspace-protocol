@@ -42,17 +42,22 @@ that care about full sovereignty self-host.
 
 ### Mitigation depth
 
-The relay we use is a **blind relay** — Holepunch's pattern, which we
-inherit by building on Hyperswarm. The relay forwards encrypted noise
-streams between peers; it does not see plaintext contents, does not
+The relay we use is a **blind relay**, Holepunch's pattern, built as our
+own WebSocket relay (`packages/relay`) rather than HyperDHT's. Two devices
+meet under a meeting key and run the same Noise handshake through it as
+over a direct connection, then the same gate. The relay forwards
+encrypted Noise streams; it does not see plaintext contents, does not
 hold keys, and cannot read what it carries.
 
 What a blind relay can observe:
 
-- That a connection exists between two peers (peer DIDs are visible
-  via topic-layer auth handshakes)
+- That two connections met under one meeting key. Between devices, that key
+  comes from a Diffie-Hellman exchange between their identity keys and
+  changes every hour, so the relay can't link one hour's meetings to the
+  next by key alone. It never sees DIDs or topics: the gate runs inside
+  Noise.
+- The devices' network addresses
 - Timing and volume of traffic
-- Which topics are being relayed
 
 What it cannot observe:
 
@@ -62,9 +67,12 @@ What it cannot observe:
 
 Self-host story:
 
-- A single binary (Node/Bare) + a Docker image
-- One-click deploy recipes for Fly.io, Railway, Hetzner, plain VPS
-- Org-specific relays declared in the workspace manifest
+- Built: a plain Node process (`npm start` in `packages/relay`) and a
+  Cloudflare Workers adapter
+- Not built yet: a Docker image, and one-click deploy recipes for
+  Fly.io, Railway, Hetzner, plain VPS
+- Org-specific relays named by a workspace's admin in a `relays` record in
+  the workspace's log (not the manifest)
 - Multi-relay fallback: a peer can know about many relays; tries
   them in order
 

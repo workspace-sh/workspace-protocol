@@ -2,7 +2,7 @@
 
 P2P runtime interface + per-platform implementations. The TypeScript shape every Workspace surface (web, mobile via Expo, macOS via react-native-macos, eventually Windows) talks to.
 
-**Status: Phase 1 done.** `runtime.node.ts` is implemented (corestore + hyperswarm) and verified end-to-end via [`apps/node`](../../apps/node). Phases 2 (BareKit on iOS/Android) and 3 (RN-macOS + spawned Node) are not yet started.
+**Status:** Node, iOS, Android and macOS are implemented. `runtime.node.ts` runs Corestore, Hyperswarm and Autobase directly, and is verified end-to-end via [`apps/node`](../../apps/node). iOS and Android (`runtime.ios.ts`, `runtime.android.ts`) run the same stack in a Bare worklet through `react-native-bare-kit`. macOS (`runtime.macos.ts`) spawns a Node child through a TurboModule. Both speak one JSON-RPC protocol (`ipc/`). Web and Windows are stubs that throw.
 
 ## Shape
 
@@ -40,4 +40,4 @@ import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 
 ## Why This Shape
 
-The interface is deliberately small (`createLog` / `openLog` / `joinTopic` / `leaveTopic`) so the same TypeScript surface compiles unchanged across hosts that route to wildly different runtimes underneath — a Bare worklet on mobile, a spawned Node child on macOS, a stub on web. See PLAN.md Phase 4 for the design rationale.
+The interface is deliberately small so the same TypeScript surface compiles unchanged across hosts that route to wildly different runtimes underneath — a Bare worklet on mobile, a spawned Node child on macOS, a stub on web. It covers single-writer logs (`createLog` / `openLog`), multi-writer bases (`createBase` / `openBase`), topics (`joinTopic` / `leaveTopic`) and who is connected (`peerCount`, `peerKeys`, `peerRoutes`, `peerRelays`). `src/types.ts` is the full interface.

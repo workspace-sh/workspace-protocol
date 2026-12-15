@@ -10,9 +10,10 @@ people offline, on phones, and across strict networks:
 
 A client can use blind peers "you run yourself… or shared ones". Whether
 Holepunch offers shared ones to other apps isn't documented. Blind
-peering needs a capability Workspace doesn't have yet: membership admits
-any `workspace/*` UCAN, so a peer that may seed but not read needs one of
-its own (`workspace/seed`).
+peering needs a capability Workspace doesn't have yet: the gate admits any
+chain that covers `/workspace/files/read/connect`, which every role's does,
+and every member holds the workspace key. A peer that may seed but not read
+needs a command of its own (`/workspace/seed`, say) and no key.
 
 - [Keet: Blind Peering](https://keet-support-docs-qptz7-commit-c21a8f3.kinsta.page/security-and-privacy/blind-peering/)
 - [Pear: Add blind peering to a chat app](https://docs.pears.com/how-to/blind-peering/add-blind-peering-to-a-chat-app/)

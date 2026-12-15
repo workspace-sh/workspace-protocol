@@ -119,7 +119,8 @@ Done:
 
 Next:
 
-- The Swift wrapper built and run on iOS and macOS.
+- The Swift wrapper run on iOS. It is compiled for iOS and macOS, and run
+  on the Mac.
 - One native library holding this and the `.table` core, so an app has
   the shared EDN reader once.
 - `:tap` on a canvas node, `[:edit …]`, and `.table` documents

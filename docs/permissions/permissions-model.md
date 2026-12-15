@@ -12,9 +12,10 @@ underlying cryptographic and protocol choices.
 boundary (UCAN 1.0 through `iso-ucan`), root attestation, bootstrap
 envelopes, the live key delivery log (#9), transparent log
 encryption, and the connection-time membership gate with its
-revocation check (#10). Still to build: rotating the discovery topic
-when someone leaves (#10), and the Autobase multi-writer wrapper
-(#11), whose merge rule is decided in
+revocation check (#10), revocation blocks, and the Autobase multi-writer
+base (#11, `packages/workspace/src/base.ts`). Still to build: rotating
+the workspace key and the discovery topic when someone leaves (#10), per-tier
+keys, and the per-entity merge decided in
 [ADR 0002](../adr/0002-autobase-merge-strategy.md) (#12). Tracked in
 [issue #5](https://github.com/workspace-sh/workspace-protocol/issues/5).
 
@@ -94,8 +95,9 @@ Encryption tiers still apply: each writer encrypts their fields with
 the appropriate `K_n` before appending to their own log.
 
 Autobase is part of the Holepunch stack, in production at Keet. Same
-DHT, same Hyperswarm, no central server. Validated as the answer for
-multi-writer; not yet spiked in this repo.
+DHT, same Hyperswarm, no central server. Built in this repo: a workspace
+is an Autobase base (`packages/workspace/src/base.ts`). Per-tier keys are
+not: the base is encrypted with `K0_org` as a whole.
 
 ---
 
@@ -267,6 +269,8 @@ to control what they receive next.
 
 ### Lever 1 — Encryption-layer
 
+**Not built yet.** Revoking a member does not rotate any key today.
+
 - The departing peer's UCAN is invalidated.
 - The affected symmetric key is **rotated for future writes**. New
   blocks use a fresh key, distributed via the key delivery log.
@@ -379,9 +383,10 @@ What remains cooperative is only the local cleanup a revoked peer's own
 app does on seeing the block. The revoked device reads the block too when it
 is connected at the time, and the apps say so — "Access revoked" in place
 of a peer count, which for a revoked device is misleading
-(workspace-sh/workspace#600, #602). A device revoked while offline reads
-it from nobody, since every member refuses it, so its silence is not
-evidence either way.
+(workspace-sh/workspace#600, #602). A device revoked while offline can't
+read the block from anyone, since every member refuses it. It learns of
+it from the refusal instead: the refusing member sends the signed
+revocations its chain runs through (below).
 
 #### What it does not do
 
@@ -469,8 +474,8 @@ insight into colleagues' activity (you can see when documents are being
 updated; you just can't read them).
 
 **Post-departure:** the topic-layer revocation (above) cuts off this
-observation channel entirely. Ex-employees lose both decryption and
-topic membership.
+observation channel. Ex-employees lose topic membership. They keep
+`K0_org` until it is rotated, and rotation is not built yet.
 
 **For documents whose existence is itself sensitive** (severance
 discussions, redundancy planning, board-level material): a separate
@@ -514,8 +519,8 @@ address is never shared with the wider org.
 
 ### Resolved (design + accepted contracts)
 
-- **Multi-writer** — Autobase: built in the workspace repository
-  (`packages/workspace/src/base.ts`), with writers, roles and membership
+- **Multi-writer** — Autobase: built in
+  `packages/workspace/src/base.ts`, with writers, roles and membership
   records checked in `apply`
 - **Forward-only revocation** — accepted contract, two cryptographic
   levers plus the cooperative policy hint
@@ -531,16 +536,17 @@ address is never shared with the wider org.
   (#10): rotate the discovery topic alongside `K0_org` so a revoked peer
   can't rediscover the swarm. (Connection-time membership auth itself is
   implemented — see above.)
-- **Autobase wrapper (#11)** + **merge (#12)** — the multi-writer
-  document API; the merge rule is decided (last writer wins per
-  format-defined entity, [ADR 0002](../adr/0002-autobase-merge-strategy.md)),
-  not built
-- **Revocation notice block + policy enforcement** — block format
-  defined above; needs the live key delivery log (#9) and
-  app-side honour-the-policy logic
+- **Merge (#12)** — the multi-writer base is built (#11); the merge rule
+  is decided (last writer wins per format-defined entity,
+  [ADR 0002](../adr/0002-autobase-merge-strategy.md)), not built
+- **Key rotation on departure** — Lever 1 above; nothing rotates `K0_org`
+  today
+- **Policy enforcement** — the revocation block is built and enforced at
+  the gate; app-side honour-the-policy logic is not
 - **Workspace policy file** — schema defined in
-  [`workspace-format.md`](../format/workspace-format.md); honoured by app at
-  revocation, key rotation, workspace deletion events
+  [`workspace-format.md`](../format/workspace-format.md); to be honoured by
+  apps at revocation, key rotation, workspace deletion events. No client
+  reads it yet
 
 ### Upgrade path (out of scope for v1)
 

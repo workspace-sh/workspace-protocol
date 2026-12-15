@@ -9,7 +9,9 @@ and WASI HTTP later. Highly likely, not decided.
 
 - `request`: what it's asked (the trigger's inputs: a row, a place name).
 - `env`: what it's been granted, and nothing else.
-  - `env/fetch`: GET to declared hosts (POST proposed).
+  - `env/fetch`: requests to declared hosts. Reading (GET, HEAD) and
+    sending (POST, PUT, PATCH, DELETE) are granted apart
+    ([Fetching](./http.md)).
   - `env/read`, `env/write`: files by relative path (`env/write` proposed).
   - `env/conn`: a named connection; the host attaches the credential.
   - `env/locate`, `env/now`.
