@@ -1,4 +1,4 @@
-// P2PRuntimeModule.mm — NSTask-backed IPC bridge for @workspace/p2p-runtime.
+// P2PRuntimeModule.mm — NSTask-backed IPC bridge for @workspace.sh/p2p-runtime.
 //
 // Architecture:
 //   JS SpawnedRuntime  →  MacOSTransport (TS)  →  this module (Obj-C++)

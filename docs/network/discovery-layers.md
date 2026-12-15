@@ -10,10 +10,12 @@ workspace whose members are spread across the world still has to
 work without manual configuration. Both cases must hold, and the
 runtime picks the right layer for the situation.
 
-**Status:** design — implementation pending. Only the WAN layer (the
-public Hyperswarm DHT) runs today; the LAN, Lighthouse-hint, and
-direct-pipe layers are in various states of design or partial
-implementation.
+**Status:** design — implementation pending. The WAN layer (the
+public Hyperswarm DHT, or a private one through the runtime's `bootstrap`
+option) runs today, with a fallback through a blind WebSocket relay
+(`packages/relay`) when no direct connection comes. The LAN,
+Lighthouse-hint and direct-pipe layers are in various states of design or
+partial implementation.
 
 ---
 
@@ -130,8 +132,9 @@ For the layered discovery to be testable and configurable:
 - A `lighthouses` list — pre-configured Lighthouse addresses tried
   as layer 3 hints before falling through to the DHT.
 
-Today's runtime accepts none of these. They land as the layers
-themselves are built.
+Today's runtime accepts `bootstrap` (`CreateRuntimeOptions.bootstrap`),
+which the demos use for a private DHT. It accepts neither `mdns` nor
+`lighthouses`; they land as those layers are built.
 
 ---
 

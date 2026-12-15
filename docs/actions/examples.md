@@ -24,7 +24,7 @@ Open this note in Workspace to keep these coordinates up to date.
 | Any other Markdown app | `Dublin: 53.3498, -6.2603`, and "Open this note in Workspace…" |
 | A device that hasn't granted it | The same value. Tapping the mark offers the grant. |
 
-Nominatim asks for at most one request a second and an identifying `User-Agent`. The app sets both, not the action.
+Nominatim asks for at most one request a second and an identifying `User-Agent`. The engine sets both, not the action: every request carries `User-Agent: workspace-actions/1`, and each host gets at most 5 requests at once, then one a second ([Fetching](./http.md)).
 
 ## Example 2. `.table`: a cover for each book
 

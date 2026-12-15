@@ -1,13 +1,12 @@
 # Two people writing into one workspace
 
-**Status:** plan, 17 Sep 2026. The merge behaviour was decided in
-[ADR 0002](../adr/0002-autobase-merge-strategy.md) and still stands; the
-foundation under it is decided here. Nothing is implemented yet: today a
-workspace has one writer, the device that created it.
+**Status:** plan, 17 Sep 2026, now partly built. The merge behaviour was
+decided in [ADR 0002](../adr/0002-autobase-merge-strategy.md) and still
+stands. The writer layer is built, on Autobase. The per-entity merge is not.
 
-ADR 0002's merge decision is kept whole. What this plan changes is the layer
-beneath it — the ADR said "over Autobase", and three of its assumptions have
-since been measured (§ Autobase, or a signed writer set).
+ADR 0002's merge decision is kept whole. This plan first proposed a signed
+writer set in place of Autobase (§ Autobase, or a signed writer set). The code
+went with Autobase instead.
 
 ---
 
@@ -15,28 +14,18 @@ since been measured (§ Autobase, or a signed writer set).
 
 | | Today |
 |---|---|
-| Writers | One: the device that created the workspace holds the data log's secret key |
-| What stops a member writing | Nothing but key custody. Its UCAN says `workspace/read`, checked when a connection is admitted and never again |
-| An entry | The document's **whole contents**, with a path and the author's clock. Two ops: put and delete |
-| How documents are derived | The entries in log order, last one per path wins |
-| Encryption | One key for the whole workspace, and it already covers several logs |
+| Writers | Every editor writes its own Autobase input core. The base is `createBase` in `@workspace.sh/p2p-runtime`; the rules are `workspaceApply` in `packages/workspace/src/base.ts` |
+| Becoming a writer | An admitted editor appends a `join` record carrying a `/workspace/files/edit/join` invocation. `apply` checks it against the workspace root and adds the core as a writer |
+| What stops a member writing | `apply`. A viewer's `join` is refused. Making a member a viewer, or removing it, removes its writers, and those of any device it vouched for |
+| An entry | Opaque bytes to the SDK (`Workspace.write`). The apps define it: a document entry holds the whole document; a `.table` entry holds only what changed |
+| Order | Autobase's linearised order. `apply` reads no clock |
+| Encryption | One key for the whole workspace (`K0_org`). The base is encrypted with it as a whole |
 
-So the one thing that decides who may write is the one thing that cannot be
-shared: a Hypercore's secret key. Everything else — the gate, the UCAN, the
-apps' read-only banners — is a friendlier restatement of that fact.
-
-**Writability belongs to a store, not to a device.** Observed 17 Sep 2026: one
-device, with one identity and holding the workspace's root key, opened a
-workspace it had created minutes earlier and was correctly told "Read-only —
-this workspace was shared with this device to read". Nothing was wrong. The
-logs had been created in a different store on the same machine, and writability
-follows the store that holds the log's secret key.
-
-So "can this device write?" already has three different answers — it holds the
-root key, it holds the log's secret key, it passed the gate — and only the
-middle one decides. A person cannot be expected to hold that distinction, and
-an app cannot explain it. Slice 2 below, where every device writes its own log,
-is what collapses the three into one.
+Not built: entries that name an entity rather than a document, per-entity
+merge, version vectors, and holding entries written concurrently with a
+writer's removal. Today a concurrent edit to one document is settled by the
+apps, whole-document: the later entry in the base's order takes the path, and
+the other is kept beside it as a conflict copy.
 
 ## Forks: what cannot happen, and what can
 
@@ -121,6 +110,10 @@ dispatch table over them, as ADR 0002 says.
 
 ## Autobase, or a signed writer set
 
+> **Superseded by the code.** The writer layer was built on Autobase, with
+> writers admitted in `apply`. This section is kept as the reasoning at the
+> time.
+
 ADR 0002 says "over Autobase". That part is worth re-deciding before it costs
 anything, and the answer is **a signed writer set now, Autobase when something
 needs an agreed order.**
@@ -175,6 +168,9 @@ Sizes are relative: S is a day or so, M a few, L a week or more.
 | 9 | **Write access is granted like read access.** Share… offers "can edit", and a device that gains it starts writing without reopening (#512–#515) | `workspace` IPC, apps | M |
 | 10 | **Removal.** A removed writer's later entries are refused everywhere; entries concurrent with the removal are held for an admin, as decided on 14 Sep | `workspace`, apps | M |
 | 11 | **Proof.** Two devices editing one workspace, including while apart; the 104-element round trip through the new entry format; app tests | scripts, apps | M |
+
+Built so far, on Autobase: 1, 2 and 8, plus roles and removal in `apply`
+(parts of 9 and 10). The rest is not built.
 
 1–3 are the spine, and nothing is usable until 4–5 land, because markdown is
 the primary format. 6 finishes the formats, 7 is what makes it safe to use,

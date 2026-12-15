@@ -2,6 +2,10 @@
 
 **Verdict: Go.**
 
+This records what the spike found and built, up to PR #22. Much more is
+built since: the [README's Status](./README.md#status) is current. Notes
+below mark where this record has been overtaken.
+
 Hypercore is a viable P2P data layer for Workspace across Node, macOS,
 and (by extension) mobile. The permissions, addressing, and discovery
 layers on top are designed and partially implemented.
@@ -43,11 +47,11 @@ Two-carrier permissions delivery, sharing one envelope atom:
 
 - **Bundle (offline first-contact)** — `createBundle` / `consumeBundle` compose wrap + ucan + attestation into the `.workspace` envelope flow, plus `writeBundleFolder` / `readBundleFolder` for disk round-trip. A recipient validates the attestation, unwraps the keys, joins.
 - **Live key delivery log (#9, steady-state)** — `publishDelivery` / `scanDeliveries` over a replicated Hypercore: an admin appends a sealed envelope addressed to a peer who joined *after* creation; that peer scans from a cursor, validates the UCAN against the workspace root, and unwraps. Same `createEnvelope` / `consumeEnvelope` as the bundle.
-- **Topic-layer membership auth (#10)** — `verifyMembership` binds a presented UCAN to the connection's authenticated Noise key, checks revocation, and validates the chain to the workspace root. Wired into the runtime via `CreateRuntimeOptions.auth` (gate replication behind a proof exchange) + `identitySeed` (Noise key == DID). Verified live: members replicate, a wrong-root peer is rejected at connect.
+- **Topic-layer membership auth (#10)** — a connecting peer presents a `/workspace/files/read/connect` invocation (`presentMembership`). `verifyMembership` checks it was signed by the connection's authenticated Noise key and names this peer, checks revocation and replay, and validates the chain to the workspace root. Wired into the runtime via `CreateRuntimeOptions.auth` (gate replication behind a proof exchange) + `identitySeed` (Noise key == DID). Verified live: members replicate, a wrong-root peer is rejected at connect.
 
 ### `@workspace.sh/workspace` — app-facing SDK facade
 
-The surface the Workspace app is built against. One object composes everything: `Workspace.create` (identity, K0_org, logs, bundle, topic, auth gate — one call), `.open` (attestation + envelope + K0_org recovery + gate + replication), `.invite` (sealed envelope to both carriers), `.write` / `.entries` (transparent encrypted log), `.on('change')`. Platform-agnostic — the runtime is injected, so the package is native-dep-free and unit-testable. v1 is single-writer; Autobase multi-writer (#11), the document/section model, and `workspace://` join are deferred behind the same API. The `demo:workspace` runs the Acme flow end-to-end over a private swarm in ~10 lines (vs ~200 hand-wired).
+The surface the Workspace app is built against. One object composes everything: `Workspace.create` (identity, K0_org, logs, bundle, topic, auth gate — one call), `.open` (attestation + envelope + K0_org recovery + gate + replication), `.invite` (sealed envelope to both carriers), `.write` / `.entries` (transparent encrypted log), `.on('change')`. Platform-agnostic — the runtime is injected, so the package is native-dep-free and unit-testable. It started single-writer. Since then a workspace is an Autobase base with many writers (`packages/workspace/src/base.ts`), and a device joins from a `workspace://` link or an invite (`Workspace.join`, `askToJoin`). The SDK treats entries as opaque bytes; the document model is the apps'. The `demo:workspace` runs the Acme flow end-to-end over a private swarm in ~10 lines (vs ~200 hand-wired).
 
 ### Tests
 
@@ -69,7 +73,7 @@ Nine design docs in `docs/`, all consistent and cross-referenced:
 | `uri-scheme.md` | `workspace://` URI scheme, path namespaces, locator alphabets per format |
 | `discovery.md` | DNS TXT + `.well-known/workspace` for domain-based discovery |
 | `discovery-layers.md` | Local-first / LAN / WAN peer-discovery hierarchy |
-| `lighthouse.md` | Trusted always-on node a workspace opts into for availability |
+| `lighthouse/README.md` | Trusted always-on node a workspace opts into for availability |
 | `permissions-model.md` | UCAN + Hypercore protocol, two-carrier envelope delivery, revocation, scaling |
 | `threat-model.md` | What Workspace protects / doesn't, forward-only revocation, cooperative-client policy, audit-trail = capability-chain |
 | `risks.md` | Failure modes, mitigations, identity-fusion migration cost, successor-chain |
@@ -103,15 +107,15 @@ On top of the runtime sits the permissions layer (wrap + UCAN + attestation + po
 
 - ~~**Live key delivery log** ([#9](https://github.com/workspace-sh/workspace-protocol/issues/9))~~ — **implemented**; remaining: scan-efficiency tuning + GC of superseded blocks
 - ~~**Topic-layer authentication** ([#10](https://github.com/workspace-sh/workspace-protocol/issues/10))~~ — **implemented**: connection-time membership gate (Noise key bound to DID, UCAN verified to root before replication); remaining: topic rotation on departure
-- **Autobase wrapper** ([#11](https://github.com/workspace-sh/workspace-protocol/issues/11)) + **merge strategy** ([#12](https://github.com/workspace-sh/workspace-protocol/issues/12)) — multi-writer document API
-- **Identity recovery / device linking** ([#17](https://github.com/workspace-sh/workspace-protocol/issues/17))
+- ~~**Autobase wrapper** ([#11](https://github.com/workspace-sh/workspace-protocol/issues/11))~~ — **implemented** (`packages/workspace/src/base.ts`); remaining: the per-entity **merge strategy** ([#12](https://github.com/workspace-sh/workspace-protocol/issues/12)), decided in ADR 0002, not built
+- **Identity recovery / device linking** ([#17](https://github.com/workspace-sh/workspace-protocol/issues/17)) — device linking is implemented (`grantDevice`); recovery is open
 - **MLS upgrade-path placeholder** ([#18](https://github.com/workspace-sh/workspace-protocol/issues/18))
-- **UCAN library choice ADR** ([#19](https://github.com/workspace-sh/workspace-protocol/issues/19))
+- ~~**UCAN library choice ADR** ([#19](https://github.com/workspace-sh/workspace-protocol/issues/19))~~ — **done**: [ADR 0001](./docs/adr/0001-ucan-library.md)
 - **`.workspace` folder + archive shape** ([#24](https://github.com/workspace-sh/workspace-protocol/issues/24))
 - **DNS discovery design** ([#25](https://github.com/workspace-sh/workspace-protocol/issues/25)) — doc done; implementation pending
 - **LAN discovery via mDNS** — designed in [`docs/network/discovery-layers.md`](./docs/network/discovery-layers.md); implementation deferred (~200 lines on top of Holepunch's `multicast-dns`)
 - **PAN discovery (Bluetooth / Wi-Fi Direct / AWDL)** — backlogged; revisit when mobile is in scope
-- **Mobile path** ([#6](https://github.com/workspace-sh/workspace-protocol/issues/6)) — separate workstream
+- ~~**Mobile path** ([#6](https://github.com/workspace-sh/workspace-protocol/issues/6))~~ — **implemented**: iOS and Android run the runtime in a Bare worklet (`runtime.ios.ts`, `runtime.android.ts`)
 
 Project board: https://github.com/orgs/workspace-sh/projects/6
 

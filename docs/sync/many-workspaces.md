@@ -15,8 +15,8 @@ Every workspace it has open lives inside that runtime.
 ```
 device
 └── runtime                       one corestore, one swarm, one peer identity
-    ├── workspace A               data log, key-delivery log, blob log
-    ├── workspace B               data log, key-delivery log, blob log
+    ├── workspace A               data base, key-delivery log, blob logs
+    ├── workspace B               data base, key-delivery log, blob logs
     └── workspace C               …
 ```
 
@@ -36,7 +36,7 @@ more workspaces means more connections.
 | Peer identity | **one per device** |
 | DHT topic announcement | one per workspace |
 | **Connection** | **one per PEER** — not per workspace |
-| Logs | three per workspace (data, key delivery, blobs) |
+| Logs | per workspace: the data base (an Autobase: one input core per writer, plus its views), one key-delivery log, and a blob log per writing device |
 
 The connection row is the important one. `store.replicate(connection)`
 multiplexes **every core the store holds** over a single stream. So if you and

@@ -30,7 +30,7 @@ services:
     # loopback, so the whole flow is self-contained in this one container.
     environment:
       SPAWN_BOOTSTRAP: "1"
-    command: npm -w @workspace/p2p-spike-node run demo:acme:live
+    command: npm -w @workspace.sh/p2p-spike-node run demo:acme:live
     # Hard limits: bootstrap + 3 peers in one process. 512MB caps any runaway.
     deploy:
       resources:

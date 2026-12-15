@@ -336,7 +336,7 @@ An invite link is the workspace link plus one fragment parameter:
 workspace://v1/z6Mk…#invite=<code>
 ```
 
-- **What it is.** `<code>` is a bearer invite in z-base-32 ([`join-by-link.md`](../permissions/join-by-link.md) § Links). Opening the link claims the invite, and then the URI resolves as it would without it.
+- **What it is.** `<code>` is a bearer invite in z-base-32: a 32-byte seed for a key made for this invite, then a UCAN chain delegating `/workspace/manage/members/invite` to that key. The delegation's policy fixes the role, and its expiry is the invite's ([`join-by-link.md`](../permissions/join-by-link.md) § Links). Opening the link claims the invite, and then the URI resolves as it would without it.
 - **Not routing.** The resource is the same with the code or without it.
 - **Why the fragment.** A fragment isn't sent to any server a URL passes through.
 - **Fails safe.** A previewer that strips the fragment leaves the plain link, which grants nothing.
@@ -358,7 +358,7 @@ Proving whose workspace it is needs a domain paired with it in both directions
 — a DNS record naming the workspace, and a signed claim naming the domain —
 which is where this is going.
 
-Workspaces with strict privacy posture should use the `policy.json` workspace policy (see [`workspace-format.md`](./workspace-format.md)) to declare `stripFragmentsOnShare: true`, telling cooperating clients to strip any user-added fragments before producing a share link.
+Workspaces with strict privacy posture are meant to use the `policy.json` workspace policy (see [`workspace-format.md`](./workspace-format.md)) to declare `stripFragmentsOnShare: true`, telling cooperating clients to strip any user-added fragments before producing a share link. Not built yet: no client reads `policy.json` today.
 
 ---
 
@@ -427,11 +427,11 @@ workspace://v1/z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc#invite=yyb8…
 ```
 
 The admin's Copy Invite Link made this, and Bob opens it. His Workspace app:
-- claims the invite from the admin's device, which seals an envelope to Bob's device key;
+- claims the invite: an invocation signed with the invite's key, naming Bob's device. Any admin that is online checks it against the workspace's root and seals an envelope to Bob's device key;
 - validates the UCAN inside and unwraps the workspace key;
 - joins as a member.
 
-The invite is single-use and expires after 7 days by default, so a forwarded link admits whoever claims it first. The admin can revoke an unclaimed invite. With the fragment stripped, it is the workspace link, which grants nothing ([`join-by-link.md`](../permissions/join-by-link.md)).
+The invite is single-use and expires after 7 days by default, so a forwarded link admits whoever claims it first. The admin can take back an unclaimed invite: a `/ucan/revoke` of its delegation. With the fragment stripped, it is the workspace link, which grants nothing ([`join-by-link.md`](../permissions/join-by-link.md)).
 
 ### Document
 
@@ -532,7 +532,10 @@ Honest accounting of what an outsider (no workspace access) learns from a `works
 - The resource's *type category* (document / user / team), via the path namespace
 - For an invite link: a bearer invite, which admits whoever claims it first until it is used, expires or is revoked
 - For sub-resources via the locator: the locator form (structural address, opaque ID, or positional) — which narrows the format type. Not the locator's *meaning*.
-- **Who is in the workspace, as it is built today.** The id is also the topic, so a holder can join it and see which devices are online and from where; and the root-signed grant index lists every grant, each of which is a UCAN naming the device it was sealed for. So a URL is enough to enumerate a workspace's devices and watch when they appear. This is a gap rather than a design: it is tracked as workspace-sh/workspace#533, whose fix encrypts a grant under a key derived from the root and device keys together, so only someone who already knows a device can find its grant.
+- **Which devices are online, and from where.** The id is also the topic, so a holder can join it and see the keys and addresses of the devices that are online. The gate refuses them after the handshake, but the handshake has already shown each key.
+- **Up to four devices that answer for the workspace.** The root-signed grant index names them by key, so a joining device knows whom to ask.
+
+The grants themselves no longer name devices to a stranger (workspace-sh/workspace#533). Each grant record is encrypted under a key derived from the root and device keys together, and the index lists grants by a tag that needs both keys. Only someone who already knows a device can find its grant.
 
 What does NOT leak:
 
@@ -542,13 +545,13 @@ What does NOT leak:
 - When it was created
 - The workspace's friendly name
 
-Until workspace-sh/workspace#533 lands, treat a link as naming the workspace's
-devices as well as the workspace. A link shared in a group chat tells everyone
-in that chat which devices belong to it.
+Treat a link as naming the workspace's online devices as well as the
+workspace. A link shared in a group chat lets everyone in that chat see which
+devices are online.
 
 For sensitivity beyond what this provides — e.g. a workspace whose *existence* must remain unknown to non-members — the answer is don't share its URI in any context that reaches non-members. The URI scheme can't defend against URLs being copied into public places by their holders; only against information being readable in URLs that legitimately reach the wrong audience.
 
-For high-privacy workspaces (sensitive investigations, regulated content), the workspace policy file (`policy.json`) supports `stripFragmentsOnShare` and related strict-URL options.
+For high-privacy workspaces (sensitive investigations, regulated content), the workspace policy file (`policy.json`) is designed to support `stripFragmentsOnShare` and related strict-URL options. It is not built yet.
 
 ---
 

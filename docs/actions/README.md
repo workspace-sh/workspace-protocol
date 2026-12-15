@@ -6,7 +6,8 @@ has agreed to run them, and can show a live value or keep one in the
 content they belong to.
 
 **Status:** a spike within this spec. Nothing here is decided unless it
-says so, and nothing is built. It records the thinking so far on
+says so. The engine and its bindings are built: see
+[Status](./status.md) § First step. It records the thinking so far on
 content carrying functions that work over Workspace's peer-to-peer
 loop, what they could be used for, and prior art: naive on purpose, so
 the thinking can move. Tracking: workspace-sh/workspace#699.

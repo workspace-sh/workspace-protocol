@@ -9,6 +9,8 @@ npm test
 ```
 
 ```js
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
 const actions = require("./native/actions.linux-x64.node");
 
 JSON.parse(actions.call("plan", JSON.stringify({ format: "markdown", text, event: "open", now, grants: {} })));
@@ -24,7 +26,8 @@ JSON.parse(await actions.callWithin("run", JSON.stringify({ edn, input }), 5000)
   does. It never rejects.
 
 Neither throws for a mistake in the input: that's `{"error": "…"}`. The
-operations are the engine's own (`crates/actions/src/api.rs`).
+operations are the engine's own (`crates/actions/src/api.rs`), plus `http`,
+which performs a fetch (`crates/actions-http`).
 [`packages/actions`](../../packages/actions) wraps them for a host.
 
 Workspace's apps load one native library for both `.table` formulas and

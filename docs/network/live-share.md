@@ -10,16 +10,15 @@ what it has read, to show while no member is online.
 Status: December 2026. View and edit, served by any member online
 (workspace-protocol#159), with the guest told how many of the workspace's
 devices are online (#160). [Forms](#forms) are a third access, for many
-people on one link. Proposed below and not built yet: several
-browser windows on one link, what the guest is told in each state, and
-sending a link again.
+people on one link. Proposed below and not built yet: what the web page
+says in each state.
 
 ## The parts
 
 | Part | Where | What it does |
 |---|---|---|
 | Link | `@workspace.sh/workspace/share` (`link.ts`) | Everything a guest needs, in the URL fragment |
-| Grant | `@workspace.sh/ucan-boundary` | A UCAN delegation from the sharing device to the guest's key |
+| Grant | `@workspace.sh/workspace/share` (`grant.ts`) | The sharing member's chain, then a UCAN delegation from it to the guest's key |
 | Guest | `@workspace.sh/workspace/share/guest` | `connect(link)`: the files as a TableFs, the access, change and close events. Browser-safe |
 | File service | `@workspace.sh/workspace/share` (`serve.ts`) | The sharing device's side of one guest connection |
 | Folder | `@workspace.sh/workspace/share/folder` | A folder on the sharing device as the share's files |
@@ -48,8 +47,10 @@ workspace's other devices.
 - the relay's URL;
 - the sharing device's public key;
 - a key seed made for this share's guest;
-- the grant, signed by the sharing device to the guest's key: the share's
-  id, `share/view` or `share/edit`, and the expiry;
+- the grant: the sharing member's chain from the workspace's root, then its
+  delegation to the guest's key of `/workspace/files/read`, and of
+  `/workspace/files/edit` for an edit link. Each names the share's id in its
+  policy (`.share`), and carries the expiry;
 - the meeting key: 32 bytes where any member waits for this guest at the
   relay;
 - what the share covers, its access and expiry, for the page to show.
@@ -70,7 +71,11 @@ devices already fall back to:
 2. Every member online keeps connections waiting at the relay under that key
    for each share on record that is on (the device that made it, and every
    other member, which reads the record every 15 s), and opens the next when
-   one is taken, ends, or the relay lets a wait go.
+   one is taken, ends, or the relay lets a wait go. A wait lasts up to
+   30 minutes at the relay while the device keeps its heartbeat, a `ping`
+   every 20 s (`serveWaitMs` in the relay, `SERVE_WAIT_MS` in
+   `@workspace.sh/share`). A device whose membership can't prove what a link
+   gives doesn't wait for it, and asks again every minute.
 3. The browser opens a WebSocket under the same key (`/v1/reach`), and the
    relay pairs it with one member that is waiting.
 4. Both run Noise (`@hyperswarm/secret-stream`) end to end over the pipe, so
@@ -87,9 +92,10 @@ and optional bytes:
 
 | From | Frame | |
 |---|---|---|
-| guest | `hello` | the share's id, and the grant |
-| sharer | `ready` | the access the grant gives, its expiry, and the device's own chain from the workspace's root |
-| guest | `req` | `list`, `size`, `stamp`, `read` (a range), `write` (a piece of the edit, or with `part: "base"` a piece of what it was made to), `mkdir`, `rename`, `remove` |
+| guest | `hello` | the share's id, and an invocation to list the share, on the grant |
+| sharer | `ready` | the access the share gives, its expiry, the paths it covers, and the device's own chain from the workspace's root |
+| sharer | `online` | how many of the workspace's devices are online, when it changes |
+| guest | `req` | `list`, `size`, `stamp`, `read` (a range), `write` (a piece of the edit, or with `part: "base"` a piece of what it was made to), `mkdir`, `rename`, `remove`, each with its invocation |
 | sharer | `res` | the answer, with bytes for a read |
 | sharer | `changed` | a covered file changed |
 | sharer | `moved` | what was shared at `from` is at `to` now, and the share covers it there |
@@ -100,10 +106,15 @@ The relay limits a frame to 1 MiB, so reads and writes move in pieces of
 
 ## What the sharing device checks
 
-On `hello`, the grant: signed by this device, straight to this guest's key
-(never passed on), for this share, and not expired.
+On `hello` and on every request, an invocation: of `/workspace/files/read`
+or `/workspace/files/edit`, signed by the guest's key on this connection, with
+`{share, path}` naming this share and this path. Its chain must run from the
+workspace's root through a member to the guest's key. The policy, expiry,
+revocation and replay are checked as for any invocation. The guest's key
+passes nothing on: a delegation it signed is refused. Any member can check
+this, because nothing in the chain names the device that made the link.
 
-On every request:
+And on every request:
 
 - the share is still on, and the grant has not expired, whatever the guest's
   clock says;
@@ -171,11 +182,8 @@ two tabs, or a phone and a laptop. The relay already lets several
 connections wait under one key (`RELAY_MAX_WAITING`, 16 by default). So a
 member does not wait for its guest to leave before waiting again: as soon
 as a wait is taken it opens the next, and serves each connection on its
-own, up to 8 at once per link on that member. Every window hears `changed`
-for the others' saves, as two guests of one file do.
-
-Built: one connection per link per member, opened again only when the
-guest leaves, so a second window finds nobody waiting. Proposed: the above.
+own, up to 8 at once per link on that member (`WINDOWS`). Every window hears
+`changed` for the others' saves, as two guests of one file do.
 
 ## What the guest is told
 
@@ -195,15 +203,17 @@ Connected by itself, without a reload. A document is never called gone
 because no member answered: "no longer there" is only for a path the
 share no longer covers, said by a member that is connected.
 
-Built: the online count reaches the guest. Proposed: the rest of this
-section, in the web client.
+Built: the online count reaches the guest, and the guest library
+(`connect`) keeps trying while the page is open: after 1 s, then doubling to
+every 30 s, until a member says the link is over or it expires. Proposed: the
+rest of this section, in the web client.
 
 ## Sending a link again
 
 A link is a key. The workspace's record of a share holds everything the
 link holds except the guest's key seed: what it covers, its access and
-expiry, the meeting key, and, proposed here, the grant (a delegation to
-the guest's public key, which is useless without the seed). So the record
+expiry, the meeting key, and the grant (a delegation to the guest's public
+key, which is useless without the seed). So the record
 lets every member serve and list a link, and none can open it as the
 guest.
 
@@ -479,7 +489,7 @@ link's key signed is refused before it is checked.
 |---|---|
 | `revoked` | The sharing device turned the share off, or the grant did not check out |
 | `expired` | The grant's expiry passed. Both sides keep time, and the sharing device's clock decides |
-| `offline` | No member is serving it: the connection dropped and one more try did not reach any. Not an end: the guest keeps trying, as "What the guest is told" says |
+| `offline` | No member is serving it: the connection dropped and no member answered. Not an end: the guest keeps trying, as "What the guest is told" says |
 
 ## Not yet
 

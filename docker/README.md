@@ -13,15 +13,15 @@ isolating the test load is the cheap insurance.
 
 | Concern | Bare host | Container |
 |---|---|---|
-| Runaway memory | Eats whole machine | Killed at limit (512MB for Acme) |
+| Runaway memory | Eats whole machine | Killed at limit (512 MB for Acme) |
 | Runaway CPU | Slows machine | Limited to 1.0 CPU |
 | Socket exhaustion | Affects host networking | Confined to container namespace |
 | Cleanup if Node hangs | `kill -9` + hope | `docker compose down` always works |
 | Network impact | Real packets on host network | Stay inside Docker's bridge |
 | Reproducibility | Depends on host state | Same image, same behaviour |
 
-The bare-host scripts (`npm run smoke`, `demo:end-to-end`,
-`demo:acme:live`) still exist for when you're explicitly testing the
+The bare-host scripts (`smoke`, `demo:end-to-end`, `demo:acme:live`, in
+`apps/node`) still exist for when you're explicitly testing the
 real Hyperswarm or local-host setup. The container is the default for
 anything iterative.
 
@@ -84,16 +84,14 @@ and most things work).
 From the repo root, once you have a runtime installed and running:
 
 ```sh
-# Build the image once (or after dep changes)
-docker compose build
-
-# Run the Acme demo against a containerised private DHT
-docker compose up acme
+# Build the image and run the Acme demo against a private DHT
+docker compose up --build --abort-on-container-exit acme
 ```
 
-`docker compose up acme` brings up the `bootstrap` service first, then
-runs `acme` against it. The demo runs to completion and exits;
-the bootstrap stops when the compose command tears down.
+There is one service, `acme`. With `SPAWN_BOOTSTRAP=1` set, the demo
+starts its own bootstrap node in the same process, on loopback, and runs
+all three peers against it. The demo runs to completion and exits. One
+container avoids hyperdht discovery across Docker's bridge network.
 
 Clean shutdown if anything's stuck:
 
@@ -126,9 +124,9 @@ explicitly verifying the public-DHT path.
 - `docker/Dockerfile` — Node 22 with the build toolchain for native
   modules (`sodium-universal`, `hypercore-crypto`, `corestore`). Slim
   image; ~200MB.
-- `docker-compose.yml` — two services: `bootstrap` and `acme`, on a
-  private `p2p-internal` bridge network. Hard resource limits per
-  container.
+- `docker-compose.yml` — one service, `acme`, which runs
+  `demo:acme:live` with its bootstrap in-process. It publishes no ports.
+  Hard limits: 512 MB of memory and one CPU.
 - `.dockerignore` — excludes `node_modules`, build artefacts, the
   macOS app sources, and other things the build doesn't need.
 

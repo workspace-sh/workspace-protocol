@@ -18,10 +18,10 @@ A join crosses three layers. Each does one job and hands over.
 | Layer | Its job | Where it stops |
 |---|---|---|
 | **Holepunch transport**: HyperDHT, Hyperswarm, Protomux | Find peers by topic, hole-punch, open a Noise connection that proves each side holds its device key, multiplex channels over it | Two devices that know each other's device key, with an encrypted pipe and channels |
-| **UCAN**, via ucanto | Say who may do what: the root, or someone the root delegated to, grants a device `workspace/read` on `workspace://v1/<id>` until a time | At the connection gate: the chain verifies to the root, names this workspace, and its audience is the key Noise just proved. After that UCAN is not consulted |
+| **UCAN 1.0**, via iso-ucan | Say who may do what: the root, or someone the root delegated to, grants a device the commands its role carries (`/workspace/files/read` for a Viewer, `/workspace/files` for a Collaborator), with the workspace's root as subject, until a time | At the connection gate: the device presents a `/workspace/files/read/connect` invocation whose chain verifies to the root and whose issuer is the key Noise just proved. After that, UCAN is consulted again only for records that carry invocations (a writer's `join`, membership changes), in `apply` |
 | **Hypercore**, Corestore | Append-only logs signed by their writer; replication sends blocks a reader verifies against the log key | "These are exactly the bytes the writer appended". It knows keys, not people, and does not encrypt |
 
-What is ours, not Holepunch's or ucanto's:
+What is ours, not Holepunch's or iso-ucan's:
 
 - **The device key.** One ed25519 key is both the Noise static key and the
   UCAN audience (`did:key`). That binding is what makes a copied UCAN useless
@@ -37,11 +37,11 @@ A join in order, with the owner of each step:
 | # | Step | Layer |
 |---|---|---|
 | 1 | B has a device key; its DID is its ID | ours |
-| 2 | An admin issues root → B `workspace/read`, and seals K0 to B: the envelope | UCAN, ours |
+| 2 | An admin delegates B's role from the root, and seals K0 to B: the envelope | UCAN, ours |
 | 3 | The envelope reaches B | this document |
 | 4 | B verifies the attestation, validates its UCAN, unwraps K0 | ours, UCAN |
 | 5 | B joins the topic, hole-punches to a member, Noise proves both keys | Holepunch |
-| 6 | Both present UCANs on `workspace/auth@1`; each verifies the other | UCAN over Protomux |
+| 6 | Both present connect invocations on `workspace/auth@1`; each verifies the other | UCAN over Protomux |
 | 7 | Replication of the workspace's cores | Hypercore |
 | 8 | B decrypts blocks with K0 | ours |
 
@@ -78,8 +78,8 @@ Two notes for the folder:
   `yarn p2p:smoke:two-device` proves both routes through the apps' own child
   processes over a private DHT.
 - **Step 6** verifies every link's signature, the chain to the root, and that
-  the capability names this workspace (workspace#430, #448). It also refuses a
-  revoked device (workspace#433).
+  the invocation's subject is this workspace's root (workspace#430, #448). It
+  also refuses a revoked device (workspace#433).
 - **Asking to join.** A device with no grant opens a request, both screens show
   the same six digits, and an admin's Accept seals the envelope on the same
   channel (workspace#507, #510, #535). `yarn p2p:smoke:request-to-join`.
@@ -88,8 +88,8 @@ Two notes for the folder:
   the topic and the log keys (Decide 1, workspace#466).
 
 - **Joining from an invite link.** A device holding
-  `workspace://v1/<id>#invite=<code>` presents the secret on the request
-  channel and is admitted with no code compared and nobody answering; a second
+  `workspace://v1/<id>#invite=<code>` signs a claim with the invite's key on
+  the request channel and is admitted with no code compared and nobody answering; a second
   claim of a single-use invite, a revoked one, and one nobody minted are each
   refused with their own reason (workspace#492).
   `yarn p2p:smoke:invite-link`.
@@ -142,14 +142,15 @@ workspace://v1/<id>#invite=<code>    the same link, plus a bearer invite
 - **Stripping the fragment** leaves the plain link.
 - **Out of transit:** a fragment isn't sent to any server a URL passes through.
 - **One parser:** links are parsed in one place, so the pairing survives a change to the part before the fragment (spike #59, z-base-32 ids in the host position).
-- **The code** (decided 19 Sep 2026): a random 32-byte secret in z-base-32, the
-  alphabet Holepunch writes keys in — it drops the characters an eye slips on
-  (`0`/`O`, `1`/`l`/`I`), which matters for something a person may read aloud or
-  retype.
-  - 32 bytes is 52 characters, and a whole invite link about 120.
+- **The code**: a 32-byte seed for a key made for this invite, then the UCAN
+  chain delegating `/workspace/manage/members/invite` to that key, in
+  z-base-32, the alphabet Holepunch writes keys in — it drops the characters
+  an eye slips on (`0`/`O`, `1`/`l`/`I`). The delegation's policy fixes the
+  role whoever claims it gets, and its expiry is the invite's.
+  - The chain makes a link several hundred characters long.
   - The encoding is strict about canonical spelling: a trailing group whose
     padding bits are not zero is refused, so one invite cannot be written
-    several ways when only one of them was ever hashed.
+    several ways.
 
 ### Share options
 
@@ -186,31 +187,38 @@ Blinded discovery is worth having; it is worth having for *both* entry points,
 as its own decision, and the rendezvous below is deliberately the only layer it
 would replace.
 
-1. **The admin's device mints the invite.** A random 32-byte secret. The device
-   stores SHA-256(secret) with `{ expires, usesLeft, revoked }` in its own data
-   directory, never in the folder — the folder is the thing people copy.
-   - It never stores the secret, so a store that leaks cannot mint a working
-     link, and Copy Invite Link always makes a new invite.
-   - The link carries the secret as z-base-32, 52 characters.
-2. **The admin's device answers claims** while it holds any invite that is
-   unexpired, unspent and unrevoked — independently of whether *access
+1. **The Owner's device mints the invite.** It makes a key for this invite
+   alone and delegates `/workspace/manage/members/invite` to it from the
+   root, with the role in the policy and the expiry as `exp`. The link
+   carries the key's seed and that chain. The device keeps a record of the
+   invite, keyed by the delegation's CID, in its own data directory, never in
+   the folder — the folder is the thing people copy. Copy Invite Link always
+   makes a new invite.
+2. **Admin devices answer claims** — independently of whether *access
    requests* are on. They are two doors, and a person who has handed out a link
    has not thereby invited strangers to ask.
 3. **The joiner claims.** On `workspace/request@1`, it sends
-   `{ name, secret }` — a `claim` message beside `ask`. The Noise connection
+   `{ invitation, name }` — a `claim` message beside `ask`. The invitation is
+   an invocation of `/workspace/manage/members/invite`, signed with the
+   invite's key, naming the joiner's device and the role. The Noise connection
    has already proved the joiner's device key, which is what the envelope is
    sealed to.
-4. **The admin's device** looks the secret's hash up in its store, checks the
-   invite is unrevoked, unexpired and has uses left, spends a use, runs
-   `invite(deviceDid)`, and sends the sealed envelope as the same `grant`
+4. **An admin's device** checks the invocation as every invocation is checked:
+   its chain to the root, its policy against its arguments, expiry,
+   revocation and replay, and that it names the device that sent it. Then it
+   spends a use from its own count for the invite, keyed by the delegation's
+   CID, admits the device, and sends the sealed envelope as the same `grant`
    message an accepted request uses.
 5. **The joiner** validates the envelope's UCAN against the link's root and
    unwraps K0, then joins as a device with a grant: topic, gate, welcome —
    the identical tail.
 
 No code is compared, and that is the difference between being invited and
-asking: possession of the secret is the whole claim. Without it nothing
-happens, because nothing in the store matches. A leaked invite admits whoever
+asking: possession of the seed is the whole claim. Without it there is no
+invocation to sign. Taking an invite back is a `/ucan/revoke` of its
+delegation. How many times an invite may be claimed is the one thing UCAN
+does not express: each admin keeps that count, and an admin that did not mint
+an invite learns of it from its first claim. A leaked invite admits whoever
 claims it first, once, within 7 days.
 
 **Single use earns its default.** A bearer link has no human checkpoint the way
@@ -246,7 +254,7 @@ reasons of different weight:
   its holder is that it expired. A separate "no such invite" message would be
   shown to exactly the people it is wrong for.
 - The lesser one is that an invented string gets no confirmation it was never
-  real. That is worth little on its own — a secret is 32 random bytes, and
+  real. That is worth little on its own — an invite's seed is 32 random bytes, and
   nobody finds a live one by guessing — but it costs nothing, where the
   opposite would make every refusal a small oracle.
 
@@ -263,7 +271,7 @@ A spent or revoked record is **kept until it expires**, so the device can still
 say which no it is; dropping it the moment it was spent would answer "expired"
 to the person who just used it. Only expiry makes a record worthless.
 
-**Only the creating device admits.** The invite store is on the device that made the invite, so that device has to be online for the claim to complete, even if the workspace has other admin devices.
+**Any admin admits.** A claim carries everything needed to check it, so any admin device that is online can answer it. Each admin keeps its own count of uses, so an invite with one use left could be claimed once on each of two admins that have not heard of each other's claim.
 
 ### What the joiner sees
 
@@ -298,7 +306,7 @@ a secret. Both entry points share this one channel: what the joiner sends —
    - `name` is at most 64 characters.
    - `commitment` = SHA-256(`nR`), for a random 32-byte `nR`.
 3. **The exchange.** The admin's device replies `{ nA }`, a random 32-byte nonce. The joiner reveals `nR`, and the admin checks it against the commitment.
-4. **The code.** Both devices show the same code: the first 20 bits of SHA-256(`"workspace join code\0"` ‖ workspace id ‖ joiner key ‖ admin key ‖ `nR` ‖ `nA`), as 6 digits.
+4. **The code.** Both devices show the same code: the first 32 bits of SHA-256(`"workspace join code\0"` ‖ workspace id ‖ joiner key ‖ admin key ‖ `nR` ‖ `nA`), reduced modulo 1,000,000, as 6 digits.
 5. **Accept.** It runs `invite(deviceDid)` for the joiner's key and sends the sealed envelope on the same channel. Ignore or Decline sends nothing.
    - **Let the grant reach the wire before closing.** Sending and then
      destroying the connection in the same tick loses the write — the one
@@ -320,7 +328,7 @@ A request grants nothing until Accept.
 **Requests and the gate.** A request is heard without its device being let in:
 
 1. **Topics.** An admin's device with requests on announces the request topic, `swarm.join(topic, { server: true, client: false })`. An asking device looks it up, `{ server: false, client: true }`. Hyperswarm keeps one connection per pair of devices whichever topic found it, so the gate can't tell a request's connection from a member's by topic; what the peer sends decides.
-2. **No proof, no auth message.** A device without a grant sends nothing on `workspace/auth@1`. Today it sends an empty proof, which a member refuses at once, closing the connection before a request could open.
+2. **No proof, no auth message.** A device without a grant sends nothing on `workspace/auth@1`, and waits until it has one.
 3. **Pairing.** A runtime pairs `workspace/request@1` only while its workspace has requests on. Otherwise Protomux refuses the channel and the auth timeout drops the connection, as it does today.
 4. **An open request.** When a peer opens the request channel before presenting a proof, its auth timeout is replaced by the request's 10-minute expiry, and the request goes to the inbox under its limits. The connection is never admitted: nothing replicates and it isn't counted as a peer. Accept sends the envelope on the channel; Accept, Decline and expiry each close the connection.
 5. **After Accept.** The asking device connects again on the workspace topic as a member, presenting the UCAN from its envelope.
@@ -520,7 +528,7 @@ policy holds on a device that has already received data.
 ### What is not yet specified, and not built
 
 Specified above but not built: per-document keys and roles, tier keys, field
-tiers, Autobase writers, key delivery scanning. Not yet specified anywhere:
+tiers. Not yet specified anywhere:
 
 1. **A public grant**: an "anyone" audience (or its equivalent outside UCAN),
    and a published key for a public scope.
@@ -532,8 +540,9 @@ tiers, Autobase writers, key delivery scanning. Not yet specified anywhere:
    for documents whose existence is sensitive. Whether scopes should also
    restrict which cores a connection receives (#47) is open.
 
-Built today: one key, one writer and one gate per workspace, so a member reads
-everything and writes nothing.
+Built today: one key and one gate per workspace. Every member reads
+everything. A Collaborator writes through the workspace's Autobase base; a
+Viewer writes nothing.
 
 **Prior art to study before designing 1 and 2:** Fission's WNFS (Webnative File
 System) — public and private file trees in one filesystem, UCAN for write
@@ -610,15 +619,16 @@ Autobase's settled order:
   1.0.0-rc.1. It is not tied to IPFS: tokens are DAG-CBOR with a Varsig header,
   verified offline.
 - `iso-ucan` implements the 1.0 shape (`sub`, `cmd`, policies, delegations,
-  invocations), latest 0.5.0 (Apr 2026), without a revocation module. `ucanto`
+  invocations); this repo uses 3.0.0. Revocation is built on it here
+  (`packages/ucan-boundary`). `ucanto`
   still targets 0.9.1; its "Upgrade to UCAN 1.0" issue has been open since Mar 2024
   ([storacha/ucanto#345](https://github.com/storacha/ucanto/issues/345)).
 - **Done:** `@workspace.sh/ucan-boundary` runs on `iso-ucan` (workspace#462; ADR
-  0001 records why): subject the workspace root, the resource in the policy.
-  Every grant is still `/workspace/read`.
-- **Still to do:** capabilities as 1.0 commands (`/document/read`,
-  `/document/edit`, `/document/publish`) with scope in the policy, and
-  revocation in the rc.1 shape, stored inside the workspace.
+  0001 records why), with the workspace root as subject. Grants are 1.0
+  commands per role ([`roles-and-sharing.md`](./roles-and-sharing.md) §
+  Grants). Revocation is the rc.1 shape, published on the key delivery log.
+- **Still to do:** scope in the policy (a `.path` for a folder or file), and a
+  `publish` command.
 
 ## Implementation order (after the decisions)
 
@@ -660,9 +670,10 @@ Built through step 10 except where marked.
   (and should learn the new topic through the key delivery log) or revoked (and
   should not).
 - Per-workspace admission when one connection carries several workspaces (#47).
-- Revocation is enforced at every member's gate (workspace#433, #549, #599),
-  but a device revoked while offline never learns it: every member refuses it,
-  so there is nobody to read the revocation from.
+- Revocation is enforced at every member's gate (workspace#433, #549, #599).
+  A device revoked while offline can't read the revocation from anyone, as
+  every member refuses it; it learns of it from the refusal, which carries
+  the signed revocations. What its app then does locally is up to the app.
 
 ## Cross-references
 

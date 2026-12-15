@@ -57,6 +57,11 @@ Notes per platform:
 
 ## Rules
 
+These are the stage 1 target, not yet what the runtime does. Today
+`runtime.node.ts` passes the device's identity seed as Corestore's
+`primaryKey` (with `unsafe: true`) and derives the swarm keypair from
+`store.primaryKey`. Rules 1 and 2 are the change.
+
 1. **The store key is Corestore's own.** An implementation MUST NOT pass
    the device key (or any other long-lived secret) as Corestore's
    `primaryKey`. Corestore writes the key it is given into the store
