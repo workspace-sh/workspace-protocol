@@ -93,6 +93,30 @@ Two notes for the folder:
   claim of a single-use invite, a revoked one, and one nobody minted are each
   refused with their own reason (workspace#492).
   `yarn p2p:smoke:invite-link`.
+- **Invites and requests from any Admin or Manager**, not only the Owner's
+  device (workspace-protocol#183). An Admin's or Manager's device makes an
+  invite from its own chain, for a role up to its own, and answers claims and
+  requests on the same request channel: it checks the claim, admits the device
+  in the log, and hands the grant back on that channel. Every invite is
+  recorded in the log (an `invite` record: its chain, never its seed), so
+  every Owner's, Admin's and Manager's device knows every invite, answers any
+  it can give the role of, and lists them all. An invite is taken back by the
+  device that made it, or by the Owner's or an Admin's. `manager-invites.test.ts`,
+  and `manager-invite-e2e.test.ts` over a local DHT with the Owner's device
+  closed.
+- **Who a joiner meets through a relay.** The root-signed grant index names
+  the devices answering for the workspace: the Owner's device first, then
+  Admins' devices, then Managers', newest first, at most four. Four keeps the
+  index one DHT record (1,091 bytes with 20 grants). A device that reads the
+  index refuses one naming more than four, so the cap can't be raised without
+  every device updating. The Owner's device republishes the index when the
+  Admins and Managers in the log change.
+- **Link-only joins stay with the Owner's device.** The grant records a device
+  with only `workspace://v1/<id>` finds on the DHT are signed by the root, so
+  only the Owner's device publishes them, the index above included. With the
+  Owner's device offline for long, the index lapses on the DHT. A member admitted by an Admin or a
+  Manager gets its grant by the request channel, by hand (`Workspace.join`'s
+  `grant`), or from the base once it is connected.
 - **Revoking a member**, and the gate refusing them at their next connection
   (workspace#433) — on every member, not only the admin: members keep the key
   delivery log downloading, so a connected member holds a revocation within
@@ -166,7 +190,7 @@ workspace://v1/<id>#invite=<code>    the same link, plus a bearer invite
 |---|---|
 | Invites | Single-use, expiring after 7 days ("yes!"). A reusable invite when the admin asks for one: 1, 5 or 25 uses, lasting 1, 7 or 30 days, and nothing past that — a bearer link's limits are its blast radius (built, workspace#587, #590) |
 | Requests | Off until the admin turns them on, per workspace ("sure!") |
-| Who admits | Admins only, for now ("okay!"). Delegating to members or a Lighthouse comes later |
+| Who admits | Admins only, for now ("okay!"). Since roles, that is the Owner's device, an Admin's or a Manager's, each up to its own role; any of them answers invites, with no Owner-only exception for invite links. Delegating to other members or a Lighthouse comes later |
 
 Parked: a folder carrying an invite ("park this thinking").
 
@@ -187,15 +211,22 @@ Blinded discovery is worth having; it is worth having for *both* entry points,
 as its own decision, and the rendezvous below is deliberately the only layer it
 would replace.
 
-1. **The Owner's device mints the invite.** It makes a key for this invite
-   alone and delegates `/workspace/manage/members/invite` to it from the
-   root, with the role in the policy and the expiry as `exp`. The link
-   carries the key's seed and that chain. The device keeps a record of the
+1. **The Owner's device, an Admin's or a Manager's mints the invite.** It
+   makes a key for this invite alone and delegates
+   `/workspace/manage/members/invite` to it: from the root on the Owner's
+   device, else from the device's own chain. The role is in the policy and
+   can be no higher than the device's own (a Manager's: Manager, Collaborator
+   or Viewer). The expiry is `exp`, and no later than the device's own chain. The link
+   carries the key's seed and that chain. The device records the invite in
+   the workspace's log: its chain, which names the delegation, its maker,
+   role, expiry and uses, never the seed. The log takes the record only from
+   a maker that reaches the role. The device also keeps its own count of the
    invite, keyed by the delegation's CID, in its own data directory, never in
    the folder — the folder is the thing people copy. Copy Invite Link always
    makes a new invite.
-2. **Admin devices answer claims** — independently of whether *access
-   requests* are on. They are two doors, and a person who has handed out a link
+2. **The Owner's, Admin's and Manager's devices answer claims**, whether or
+   not *access requests* are on: each is on the request topic while an invite
+   in the log is live that it can give the role of. They are two doors, and a person who has handed out a link
    has not thereby invited strangers to ask.
 3. **The joiner claims.** On `workspace/request@1`, it sends
    `{ invitation, name }` — a `claim` message beside `ask`. The invitation is
@@ -203,11 +234,16 @@ would replace.
    invite's key, naming the joiner's device and the role. The Noise connection
    has already proved the joiner's device key, which is what the envelope is
    sealed to.
-4. **An admin's device** checks the invocation as every invocation is checked:
+4. **The answering device** checks the invocation as every invocation is checked:
    its chain to the root, its policy against its arguments, expiry,
-   revocation and replay, and that it names the device that sent it. Then it
-   spends a use from its own count for the invite, keyed by the delegation's
-   CID, admits the device, and sends the sealed envelope as the same `grant`
+   revocation and replay, and that it names the device that sent it. It
+   checks the log as well: the invite was not taken back there, its chain
+   passes through nobody removed, and its maker still reaches the role it
+   gives. A claim for a role the answering device can't give itself is left
+   to another device, with no use spent. Then it spends a use from its own
+   count for the invite, keyed by the delegation's CID, less the members the
+   log says the invite already admitted. It admits the device in the log,
+   naming the invite, and sends the sealed envelope as the same `grant`
    message an accepted request uses.
 5. **The joiner** validates the envelope's UCAN against the link's root and
    unwraps K0, then joins as a device with a grant: topic, gate, welcome —
@@ -216,7 +252,10 @@ would replace.
 No code is compared, and that is the difference between being invited and
 asking: possession of the seed is the whole claim. Without it there is no
 invocation to sign. Taking an invite back is a `/ucan/revoke` of its
-delegation. How many times an invite may be claimed is the one thing UCAN
+delegation on the Owner's device, for an invite it made. From any other
+device, it is an `uninvite` record in the log. Every answering device honours
+the record when it comes from the invite's maker, the Owner or an Admin, as
+every gate honours a removal. How many times an invite may be claimed is the one thing UCAN
 does not express: each admin keeps that count, and an admin that did not mint
 an invite learns of it from its first claim. A leaked invite admits whoever
 claims it first, once, within 7 days.
@@ -271,7 +310,7 @@ A spent or revoked record is **kept until it expires**, so the device can still
 say which no it is; dropping it the moment it was spent would answer "expired"
 to the person who just used it. Only expiry makes a record worthless.
 
-**Any admin admits.** A claim carries everything needed to check it, so any admin device that is online can answer it. Each admin keeps its own count of uses, so an invite with one use left could be claimed once on each of two admins that have not heard of each other's claim.
+**Any admin admits.** A claim carries everything needed to check it, so any online Owner's, Admin's or Manager's device can answer it. Each device counts an invite's uses itself, and every admission on an invite names it in the log, so the counts converge as the log syncs. An invite with one use left can still be claimed once on each of two devices that answer before either has the other's admission.
 
 ### What the joiner sees
 

@@ -1105,8 +1105,8 @@ export class WorkspaceChild {
         const evt: StatusEvent = { event: 'status', handle, ...status };
         this.send(evt);
       }),
-      // Only ever fires for an admin handle; a member's Workspace has no
-      // request inbox to raise these from.
+      // Only ever fires for the Owner's, an Admin's or a Manager's handle:
+      // no other device turns requests on.
       ws.onRequest((request) => {
         const evt: RequestEvent = { event: 'request', handle, ...request };
         this.send(evt);

@@ -96,7 +96,7 @@ export class RemoteWorkspace {
   readonly did: string;
   /** The workspace root authority DID. */
   readonly rootDid: string;
-  /** True if this handle can invite members (i.e. holds the root key). */
+  /** True if this handle can invite members: it holds the root key, or an Admin's or a Manager's grant. */
   readonly isAdmin: boolean;
 
   private transport: Transport;
@@ -290,8 +290,8 @@ export class RemoteWorkspace {
   }
 
   /**
-   * Invite a peer by DID. Admin-only (requires the root key) — throws
-   * (via the child's own check) if this handle isn't the admin.
+   * Invite a peer by DID, for a role up to this device's own. The Owner's,
+   * an Admin's or a Manager's device — throws (via the child's own check) otherwise.
    */
   async invite(recipientDid: string, role?: Role): Promise<void> {
     await this.rpc({ method: 'wsInvite', handle: this.handle, recipientDid, ...(role === undefined ? {} : { role }) });
@@ -370,7 +370,7 @@ export class RemoteWorkspace {
     return (await this.rpc({ method: 'wsStatus', handle: this.handle })) as WsStatusResult;
   }
 
-  /** Start or stop answering requests to join. Admin-only. */
+  /** Start or stop answering requests to join. The Owner's, an Admin's or a Manager's device. */
   async setRequestsEnabled(enabled: boolean): Promise<boolean> {
     const r = (await this.rpc({ method: 'wsRequestsEnabled', handle: this.handle, enabled })) as {
       enabled: boolean;
@@ -390,7 +390,8 @@ export class RemoteWorkspace {
   }
 
   /**
-   * Mint an invite link. Admin-only.
+   * Mint an invite link, for a role up to this device's own. The Owner's, an
+   * Admin's or a Manager's device.
    *
    * The returned link holds the only copy of its secret — the child keeps a
    * hash — so an invite shown once cannot be shown again, and Copy Invite Link
@@ -415,14 +416,14 @@ export class RemoteWorkspace {
     return result.invites;
   }
 
-  /** Take back an invite nobody has claimed. False if there was none to take back. */
+  /** Take back an invite nobody has claimed: from the device that made it, or the Owner's or an Admin's. False if there was none to take back. */
   async revokeInvite(id: string): Promise<boolean> {
     const result = (await this.rpc({ method: 'wsRevokeInvite', handle: this.handle, id })) as WsRevokeInviteResult;
     return result.revoked;
   }
 
   /**
-   * Stop admitting a device. Admin-only.
+   * Stop admitting a device. The Owner's, an Admin's or a Manager's device.
    *
    * Forward-only: it refuses that device the next time it connects, does not
    * cut a connection already open, and recalls nothing already replicated. An
@@ -432,7 +433,7 @@ export class RemoteWorkspace {
     await this.rpc({ method: 'wsRevokeMember', handle: this.handle, memberDid });
   }
 
-  /** Make a member an editor or a viewer. Admin-only. Takes effect on their devices while they are connected. */
+  /** Give a member a role up to this device's own. The Owner's, an Admin's or a Manager's device. Takes effect on their devices while they are connected. */
   async setMemberRole(memberDid: string, role: Role): Promise<void> {
     await this.rpc({ method: 'wsSetMemberRole', handle: this.handle, memberDid, role });
   }
@@ -452,7 +453,8 @@ export class RemoteWorkspace {
   }
 
   /**
-   * Everyone this device let in, and how each got in, newest first. Admin-only.
+   * Everyone in the workspace, and how each got in, newest first. The
+   * Owner's, an Admin's or a Manager's device.
    *
    * A request's `claimedName` is what the asker typed, not who they are:
    * anything showing it must show it as their claim.
