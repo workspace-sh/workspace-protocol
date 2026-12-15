@@ -28,6 +28,7 @@ import {
   admit,
   deadlineFor,
   limitsFrom,
+  lobbyKeepsUntil,
   addEvent,
   allTimeFrom,
   countActive,
@@ -272,6 +273,8 @@ export class Meeting extends DurableObject<Env> {
       const d = this.deadlineOf(ws);
       if (d.at <= now) this.end(ws, d.code, d.reason);
     }
+    // A meeting whose last side went without a close event still lets its lobby know.
+    if (this.open().length === 0) this.leftLobby();
     await this.scheduleAlarm();
   }
 
@@ -289,9 +292,13 @@ export class Meeting extends DurableObject<Env> {
       (async () => {
         const at = await this.ctx.storage.get<Placed>('placed');
         if (!at) return;
-        await this.lobby(at).taken(at.meeting);
-        // Kept if a connection arrived meanwhile: it is the meeting now.
-        if (this.open().length === 0) await this.ctx.storage.delete('placed');
+        try {
+          await this.lobby(at).taken(at.meeting);
+        } finally {
+          // Kept if a connection arrived meanwhile: it is the meeting now. Not
+          // kept when the lobby could not be told: it lets the meeting go itself.
+          if (this.open().length === 0) await this.ctx.storage.delete('placed');
+        }
       })().catch(() => undefined),
     );
   }
@@ -382,13 +389,12 @@ export class Totals extends DurableObject<Env> {
  */
 export class Lobby extends DurableObject<Env> {
   private readonly limits = limitsFrom(this.env as unknown as Record<string, unknown>);
-  private readonly waitMs = this.limits.waitMs;
 
   private async entries(): Promise<Map<string, { role: Role; joinedAt: number }>> {
     const all = await this.ctx.storage.list<{ role: Role; joinedAt: number }>({ prefix: 'm:' });
     // A meeting that failed to say it ended is let go once nobody could still be waiting in it.
-    const longest = (role: Role) => (role === 'serve' ? Math.max(this.waitMs, this.limits.serveWaitMs) : this.waitMs) + this.waitMs;
-    const stale = [...all].filter(([, e]) => e.joinedAt + longest(e.role) < Date.now()).map(([k]) => k);
+    const now = Date.now();
+    const stale = [...all].filter(([, e]) => lobbyKeepsUntil(e, this.limits) < now).map(([k]) => k);
     if (stale.length > 0) await this.ctx.storage.delete(stale);
     return new Map([...all].filter(([k]) => !stale.includes(k)).map(([k, e]) => [k.slice(2), e]));
   }
@@ -401,13 +407,31 @@ export class Lobby extends DurableObject<Env> {
     // Taken at once, or written as waiting at once, so two connections
     // arriving together are never both sent to one meeting.
     if (placed.pairs) await this.ctx.storage.delete(`m:${placed.meeting}`);
-    else await this.ctx.storage.put(`m:${placed.meeting}`, { role, joinedAt: Date.now() });
+    else await this.keep(placed.meeting, { role, joinedAt: Date.now() });
     return { ok: true, meeting: placed.meeting, pairs: placed.pairs };
   }
 
   /** The meeting has a connection waiting in it (also when one placed to pair found its partner gone). */
   async waiting(meeting: string, role: Role, joinedAt: number): Promise<void> {
-    await this.ctx.storage.put(`m:${meeting}`, { role, joinedAt });
+    await this.keep(meeting, { role, joinedAt });
+  }
+
+  /**
+   * Writes a waiting meeting, and makes sure the lobby wakes to let it go if
+   * it is never told the meeting ended: without that, a key nobody uses again
+   * would keep the record for good.
+   */
+  private async keep(meeting: string, entry: { role: Role; joinedAt: number }): Promise<void> {
+    await this.ctx.storage.put(`m:${meeting}`, entry);
+    const at = lobbyKeepsUntil(entry, this.limits) + 1;
+    const set = await this.ctx.storage.getAlarm();
+    if (set === null || set > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** Lets go of meetings nobody can still be waiting in, and wakes again for the next one. */
+  override async alarm(): Promise<void> {
+    const left = [...(await this.entries()).values()].map((e) => lobbyKeepsUntil(e, this.limits) + 1);
+    if (left.length > 0) await this.ctx.storage.setAlarm(Math.min(...left));
   }
 
   /** The meeting is paired, or ended: not one to offer. */

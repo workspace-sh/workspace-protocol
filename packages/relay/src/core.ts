@@ -136,6 +136,15 @@ export function limitsFrom(env: Record<string, unknown>, base: Limits = DEFAULT_
   };
 }
 
+/**
+ * Until when a lobby keeps a meeting it was told waits, if the meeting never
+ * says it ended: past this nobody can still be waiting in it.
+ */
+export function lobbyKeepsUntil(entry: { role: Role; joinedAt: number }, limits: Limits): number {
+  const wait = entry.role === 'serve' ? Math.max(limits.waitMs, limits.serveWaitMs) : limits.waitMs;
+  return entry.joinedAt + wait + limits.waitMs;
+}
+
 const MEET_PATH = /^\/v1\/(pair|serve|reach)\/([0-9a-f]{64})$/;
 
 /** How a connection takes part: one of two in a meeting, or serving a key or reaching one that is served. */
