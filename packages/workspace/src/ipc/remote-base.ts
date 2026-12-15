@@ -758,6 +758,74 @@ export class RemoteWorkspace {
   }
 }
 
+/**
+ * Live share from this device as its own root, for files and folders in no
+ * workspace (#186 § 7): a child that holds no workspace, only links. Each link
+ * is served while the child runs and nowhere else, and nothing records it but
+ * the app. A guest's save is written to the file as it is.
+ */
+export class RemoteOwnSharing {
+  private pending = new Map<number, Pending>();
+  private readonly transport: Transport;
+  private readonly identitySeedHex: Hex;
+  /** Whether closing this closes the child too: false where the child is shared with workspaces. */
+  private readonly ownsTransport: boolean;
+
+  constructor(transport: Transport, identitySeedHex: Hex, ownsTransport = true) {
+    this.transport = transport;
+    this.identitySeedHex = identitySeedHex;
+    this.ownsTransport = ownsTransport;
+    this.transport.onMessage((msg) => {
+      const r = msg as { id?: number; ok: boolean; result?: unknown; error?: { message: string } };
+      if (typeof r.id !== 'number') return;
+      const pending = this.pending.get(r.id);
+      if (!pending) return;
+      this.pending.delete(r.id);
+      if (r.ok) pending.resolve(r.result);
+      else pending.reject(new Error(r.error?.message ?? 'IPC error'));
+    });
+  }
+
+  /**
+   * Share the file or folder at `path` (absolute, inside `folder`) for one
+   * person: the link's value, for `<web client>#share=`. `folder` is what the
+   * link is made from, a file's own folder; `with`, more of it the link also
+   * covers, as a Markdown file's `Name.assets/`.
+   */
+  async share(opts: { folder: string; path: string; with?: string[]; access: 'view' | 'edit'; expiresAt: number | null; relay?: string }): Promise<WsShareResult> {
+    return (await this.rpc({ method: 'ownShare', identitySeedHex: this.identitySeedHex, ...opts })) as WsShareResult;
+  }
+
+  /** Turn a link off: its guest is told, and it stops working. */
+  async revoke(id: string): Promise<void> {
+    await this.rpc({ method: 'wsShareRevoke', id });
+  }
+
+  /** The file at `path` (absolute) changed: its guests are told. Only where the child can't watch the folder. */
+  async changed(path: string): Promise<void> {
+    await this.rpc({ method: 'wsShareChanged', path });
+  }
+
+  /** What was at `from` is at `to` now (both absolute): every link covering it follows it. */
+  async moved(from: string, to: string): Promise<void> {
+    await this.rpc({ method: 'wsShareMoved', from, to });
+  }
+
+  /** Every link stops: its guest sees this device go offline. */
+  async close(): Promise<void> {
+    if (this.ownsTransport) await this.transport.close();
+  }
+
+  private rpc(params: Params): Promise<unknown> {
+    const id = nextRequestId++;
+    const req: Request = { id, method: params.method as Method, params };
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.transport.send(encode(req));
+    });
+  }
+}
+
 // ----- hex helpers ----------------------------------------------------------
 
 function hexToBytes(hex: Hex): Uint8Array {
