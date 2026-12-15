@@ -833,7 +833,7 @@ interface KnownGrant {
 /** A grant's role and chains from its container, or null if it gives no role. */
 async function knownGrant(ucan: Uint8Array): Promise<KnownGrant | null> {
   const chains = await readChains(ucan);
-  const role = grantRole(chains.map((c) => c.at(-1)!.cmd));
+  const role = grantRole(chains);
   return role === null ? null : { role, chains };
 }
 
@@ -2271,8 +2271,8 @@ export class Workspace {
   private async reach(state: Membership): Promise<number> {
     if (this.root) return reachOf({ issuer: this.rootDid, held: null }, this.rootDid, state);
     try {
-      const held = chainFor(await readChains(this.membership()), MEMBERS_ADD)?.at(-1)?.cmd ?? null;
-      return reachOf({ issuer: this.did, held }, this.rootDid, state);
+      const chain = chainFor(await readChains(this.membership()), MEMBERS_ADD);
+      return reachOf({ issuer: this.did, held: chain?.at(-1)?.cmd ?? null, limited: chain?.some((d) => d.policy.length > 0) ?? false }, this.rootDid, state);
     } catch {
       return -1;
     }
@@ -2607,8 +2607,9 @@ export class Workspace {
       const mints = new Map<Role, boolean>();
       const live: number[] = [];
       for (const i of state.invites.values()) {
-        if (i.expiresAt * 1000 <= Date.now() || reach < Math.max(RANK.manager, RANK[i.role])) continue;
-        if (i.path !== undefined && !this.root && pathRank(state, this.rootDid, this.did, i.path) < Math.max(RANK.manager, RANK[i.role])) continue;
+        // A path invite: this device's rank on its path, as answering one checks.
+        const here = i.path === undefined || this.root ? reach : pathRank(state, this.rootDid, this.did, i.path);
+        if (i.expiresAt * 1000 <= Date.now() || here < Math.max(RANK.manager, RANK[i.role])) continue;
         if (!mints.has(i.role)) mints.set(i.role, await this.mints(i.role));
         if (mints.get(i.role)) live.push(i.expiresAt * 1000);
       }
@@ -3024,14 +3025,15 @@ export class Workspace {
     } else {
       await this.asManager();
       await this.base.update();
-      const reach = await this.reach(membership(await systemRecords(this.base)));
-      if (reach < RANK.manager) throw new Error('only the Owner, an Admin or a Manager of this workspace can do that');
-      if (RANK[role] > reach) throw new Error(`this device may not give the role ${role}`);
-      if (!(await this.mints(role))) throw new Error(`this device can't make a grant for the role ${role}: its own grant doesn't cover it`);
       const state = membership(await systemRecords(this.base));
       if (path === undefined && state.scoped.has(state.via.get(this.did) ?? this.did)) {
         throw new Error('this device was given paths alone: it invites to those paths, never to the whole workspace');
       }
+      // A path invite is checked on its path, below.
+      const reach = path === undefined ? await this.reach(state) : OWNER_RANK;
+      if (reach < RANK.manager) throw new Error('only the Owner, an Admin or a Manager of this workspace can do that');
+      if (RANK[role] > reach) throw new Error(`this device may not give the role ${role}`);
+      if (!(await this.mints(role))) throw new Error(`this device can't make a grant for the role ${role}: its own grant doesn't cover it`);
       if (path !== undefined && pathRank(state, this.rootDid, this.did, path) < Math.max(RANK.manager, RANK[role])) {
         throw new Error('this device may not invite anyone to that path: it isn’t a Manager there, at that role');
       }
@@ -3113,18 +3115,21 @@ export class Workspace {
     await this.base.update();
     const state = membership(await systemRecords(this.base));
     const maker = leaf.issuer;
-    const makerReach = maker === this.rootDid ? OWNER_RANK : reachOf({ issuer: maker, held: invocation.proofs.at(-2)?.cmd ?? null }, this.rootDid, state);
-    const makerOnPath = path === undefined || maker === this.rootDid || pathRank(state, this.rootDid, maker, path) >= Math.max(RANK.manager, RANK[role]);
-    if (takenBack(state, this.rootDid, leaf.cid, maker) || !this.chainsHold([invocation.proofs]) || makerReach < Math.max(RANK.manager, RANK[role]) || !makerOnPath) {
+    // Its maker reaches its role: over the whole workspace, or for a path invite, on its path (a Manager there at least).
+    const need = Math.max(RANK.manager, RANK[role]);
+    const limited = invocation.proofs.slice(0, -1).some((d) => d.policy.length > 0);
+    const makerReach =
+      maker === this.rootDid
+        ? OWNER_RANK
+        : path === undefined
+          ? reachOf({ issuer: maker, held: invocation.proofs.at(-2)?.cmd ?? null, limited }, this.rootDid, state)
+          : pathRank(state, this.rootDid, maker, path);
+    if (takenBack(state, this.rootDid, leaf.cid, maker) || !this.chainsHold([invocation.proofs]) || makerReach < need) {
       this.invites.revoke(leaf.cid);
       return { verdict: 'revoked', inviteId: leaf.cid };
     }
-    // One this device can't give is another's to answer: nothing spent here.
-    if (this.root === null && ((await this.reach(state)) < Math.max(RANK.manager, RANK[role]) || !(await this.mints(role)))) {
-      return { verdict: 'unknown', inviteId: '' };
-    }
-    // A path invite: this device must reach its role on its path, and share it.
-    if (path !== undefined && this.root === null && pathRank(state, this.rootDid, this.did, path) < Math.max(RANK.manager, RANK[role])) {
+    // One this device can't give is another's to answer: nothing spent here. A path invite: it must reach its role on its path, and share it.
+    if (this.root === null && (path === undefined ? (await this.reach(state)) < need || !(await this.mints(role)) : pathRank(state, this.rootDid, this.did, path) < need)) {
       return { verdict: 'unknown', inviteId: '' };
     }
     const uses = typeof leaf.meta?.uses === 'number' ? leaf.meta.uses : DEFAULT_INVITE_USES;
