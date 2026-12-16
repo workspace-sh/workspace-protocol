@@ -271,6 +271,12 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
         void dropped(told);
       });
       conn.on('error', () => {});
+      // Met, but not made ready in time: whoever answered isn't serving this link (a device that never sends
+      // its details, or a stranger at the meeting place). Let it go; the guest tries again as when offline.
+      const notReady = setTimeout(() => {
+        if (!ready) conn.destroy();
+      }, timeoutMs);
+      conn.once('close', () => clearTimeout(notReady));
       channel.open();
       // Hello is the grant used once: an invocation to list the share.
       function hello(): void {

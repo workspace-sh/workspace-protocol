@@ -296,8 +296,13 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     if (access === null) {
       if (header.t === 'hello') return hello(header, data);
       // A link holding no grant asks for it first: given only to the guest's own key, which the connection proved.
-      if (header.t === 'link?' && opts.grant !== undefined && didFromPublicKey(conn.remotePublicKey) === opts.guest) {
-        return send({ t: 'link', id: opts.id, paths: scope.paths, access: opts.access, expiresAt: opts.expiresAt ?? null }, opts.grant);
+      if (header.t === 'link?') {
+        if (opts.grant !== undefined && didFromPublicKey(conn.remotePublicKey) === opts.guest) {
+          return send({ t: 'link', id: opts.id, paths: scope.paths, access: opts.access, expiresAt: opts.expiresAt ?? null }, opts.grant);
+        }
+        // Without the grant to give, or to another key: not this device's to answer. Not "turned off", which
+        // would end the link for its guest; dropped, so the guest tries again and may reach a member that has it.
+        return done();
       }
       return end('revoked');
     }
