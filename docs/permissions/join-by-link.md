@@ -217,9 +217,14 @@ would replace.
    device, else from the device's own chain. The role is in the policy and
    can be no higher than the device's own (a Manager's: Manager, Collaborator
    or Viewer). The expiry is `exp`, and no later than the device's own chain. The link
-   carries the key's seed and that chain. The device records the invite in
-   the workspace's log: its chain, which names the delegation, its maker,
-   role, expiry and uses, never the seed. The log takes the record only from
+   carries the key's seed alone: `workspace://v1/<id>#invite=<seed>`, 52
+   z-base-32 characters after the id, about 125 in all (workspace-protocol#197).
+   The device records the invite in
+   the workspace's log: its chain, which names the delegation, the invite
+   key, its maker, role, expiry and uses, never the seed. It also puts the
+   chain on the DHT with `mutablePut` under the invite key, sealed with
+   `SHA-256("workspace invite chain\0" ‖ seed)`, and publishes it again
+   every six hours while it runs, until the invite is spent, revoked or expires. The log takes the record only from
    a maker that reaches the role. The device also keeps its own count of the
    invite, keyed by the delegation's CID, in its own data directory, never in
    the folder — the folder is the thing people copy. Copy Invite Link always
@@ -228,13 +233,23 @@ would replace.
    not *access requests* are on: each is on the request topic while an invite
    in the log is live that it can give the role of. They are two doors, and a person who has handed out a link
    has not thereby invited strangers to ask.
-3. **The joiner claims.** On `workspace/request@1`, it sends
+3. **The joiner gets the chain.** Holding the seed alone, it asks the device
+   that answers (`chain-ask`): the invite key, and its signature over the
+   joining device's DID, which the connection has proved. That device finds
+   the invite in the log by its key and sends its chain (`chain`). One more
+   message on a channel that is already open; measured, joining by invite
+   takes as long as it did when links carried the chain (2.1–2.9 s on a local
+   testnet either way). When no device answers within three seconds, the
+   joiner also looks the chain up on the DHT, so it can read the invite
+   while it waits. Not at once: beside finding a device to answer, the
+   lookup slowed joining by about 0.4 s.
+4. **The joiner claims.** On `workspace/request@1`, it sends
    `{ invitation, name }` — a `claim` message beside `ask`. The invitation is
    an invocation of `/workspace/manage/members/invite`, signed with the
    invite's key, naming the joiner's device and the role. The Noise connection
    has already proved the joiner's device key, which is what the envelope is
    sealed to.
-4. **The answering device** checks the invocation as every invocation is checked:
+5. **The answering device** checks the invocation as every invocation is checked:
    its chain to the root, its policy against its arguments, expiry,
    revocation and replay, and that it names the device that sent it. It
    checks the log as well: the invite was not taken back there, its chain
@@ -245,7 +260,7 @@ would replace.
    log says the invite already admitted. It admits the device in the log,
    naming the invite, and sends the sealed envelope as the same `grant`
    message an accepted request uses.
-5. **The joiner** validates the envelope's UCAN against the link's root and
+6. **The joiner** validates the envelope's UCAN against the link's root and
    unwraps K0, then joins as a device with a grant: topic, gate, welcome —
    the identical tail.
 
