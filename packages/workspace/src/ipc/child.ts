@@ -59,6 +59,7 @@ import type {
   WsSetRelaysAllowedResult,
   WsGroupResult,
   WsListGroupsResult,
+  WsFormResult,
   WsRevokedMembersResult,
   WsListMembersResult,
   WsAuthoredEntriesResult,
@@ -820,6 +821,23 @@ export class WorkspaceChild {
         else if (params.op === 'delete') await ws.deleteGroup(id);
         else await ws.setGroupRole(id, need(params.role, 'a role'));
         return { ok: true } satisfies WsGroupResult;
+      }
+      case 'wsForm': {
+        const ws = this.require(params.handle);
+        const need = <T>(v: T | undefined, what: string): T => {
+          if (v === undefined) throw new Error(`a form ${params.op} needs ${what}`);
+          return v;
+        };
+        if (params.op === 'forSending') return { ok: true, forms: await ws.formsFor() } satisfies WsFormResult;
+        const path = need(params.path, 'a path');
+        if (params.op === 'entries') return { ok: true, entries: await ws.formEntries(path) } satisfies WsFormResult;
+        const form = need(params.form, 'a form');
+        if (params.op === 'publish') await ws.publishForm({ path, form, definition: need(params.definition, 'a definition'), senders: need(params.senders, 'who may send') });
+        else if (params.op === 'unpublish') await ws.unpublishForm(path, form);
+        else if (params.op === 'published') return { ok: true, published: await ws.publishedForm(path, form) } satisfies WsFormResult;
+        else if (params.op === 'send') return { ok: true, entry: (await ws.sendFormEntry({ path, form, entry: need(params.entry, 'an entry') })).entry } satisfies WsFormResult;
+        else await ws.entryTaken(path, form, need(params.entryId, 'an entry id'));
+        return { ok: true } satisfies WsFormResult;
       }
       case 'wsListGroups': {
         const ws = this.require(params.handle);

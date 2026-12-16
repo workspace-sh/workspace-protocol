@@ -21,6 +21,7 @@
 // The `Transport` type below is erased at compile time and never reaches the
 // bundler, so it can keep coming from the barrel.
 import type { Role } from '../base.ts';
+import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
 import type { Transport } from '@workspace.sh/p2p-runtime/ipc/contract';
@@ -56,6 +57,7 @@ import type {
   WsListMembersResult,
   WsGroupResult,
   WsListGroupsResult,
+  WsFormResult,
   WireGroup,
   WsAuthoredEntriesResult,
   WsDeviceNamesResult,
@@ -532,6 +534,43 @@ export class RemoteWorkspace {
   /** The workspace's groups. */
   async listGroups(): Promise<WireGroup[]> {
     return ((await this.rpc({ method: 'wsListGroups', handle: this.handle })) as WsListGroupsResult).groups;
+  }
+
+  // Forms inside the workspace (Workspace.publishForm and the rest; workspace-protocol#166).
+
+  /** Publish one of a table's form views, or publish it again. From someone who manages the table's path. */
+  async publishForm(input: { path: string; form: string; definition: Record<string, unknown>; senders: FormSenders }): Promise<void> {
+    await this.rpc({ method: 'wsForm', handle: this.handle, op: 'publish', ...input });
+  }
+
+  /** Take a form back: nobody sends to it from now on. */
+  async unpublishForm(path: string, form: string): Promise<void> {
+    await this.rpc({ method: 'wsForm', handle: this.handle, op: 'unpublish', path, form });
+  }
+
+  /** A form as published now, or null. */
+  async publishedForm(path: string, form: string): Promise<PublishedForm | null> {
+    return ((await this.rpc({ method: 'wsForm', handle: this.handle, op: 'published', path, form })) as WsFormResult).published ?? null;
+  }
+
+  /** The forms this device's member may send to. */
+  async formsFor(): Promise<FormToSend[]> {
+    return ((await this.rpc({ method: 'wsForm', handle: this.handle, op: 'forSending' })) as WsFormResult).forms ?? [];
+  }
+
+  /** Send an entry (the `.table` library's FormEntry) to a form. Throws when the workspace refuses it. */
+  async sendFormEntry(input: { path: string; form: string; entry: Record<string, unknown> }): Promise<{ entry: string }> {
+    return { entry: ((await this.rpc({ method: 'wsForm', handle: this.handle, op: 'send', ...input })) as WsFormResult).entry! };
+  }
+
+  /** The entries sent to the forms on `path` that haven't become rows, opened. For a device that reads the table. */
+  async formEntries(path: string): Promise<OpenedFormEntry[]> {
+    return ((await this.rpc({ method: 'wsForm', handle: this.handle, op: 'entries', path })) as WsFormResult).entries ?? [];
+  }
+
+  /** Say an entry became a row of its table. From a device that edits the table. */
+  async entryTaken(path: string, form: string, entry: string): Promise<void> {
+    await this.rpc({ method: 'wsForm', handle: this.handle, op: 'taken', path, form, entryId: entry });
   }
 
   /** Hear a request arrive: both nonces are in, so it has a code to show. */
