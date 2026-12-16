@@ -34,7 +34,30 @@ const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
-import { appendKey, asFolder, keyRecords } from './base.ts';
+import { appendKey, appendManaging, asFolder, keyRecords, signedOrSelf } from './base.ts';
+import {
+  closesOf,
+  entryDigest,
+  formKey,
+  formsIn,
+  maySend,
+  newSealer,
+  onePerMember,
+  openEntry,
+  openSealer,
+  sealEntry,
+  ENTRY_ID,
+  FORM_PUBLISH,
+  FORM_SUBMIT,
+  FORM_TAKE,
+  type FormEntryRecord,
+  type FormRecord,
+  type FormSenders,
+  type FormsRecord,
+  type FormToSend,
+  type OpenedFormEntry,
+  type PublishedForm,
+} from './forms.ts';
 export type { PathHolder } from './access.ts';
 import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
 import { scopeName } from './keys.ts';
@@ -147,6 +170,7 @@ import type { WsSyncResult } from './ipc/protocol.ts';
 // public surface, and a consumer (the IPC layer, an app) should not need to
 // reach into `./requests.ts` directly to name their types.
 export { REQUEST_EXPIRY_MS, MAX_PENDING } from './requests.ts';
+export { ENTRY_ID as FORM_ENTRY_ID, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormSenders, type FormToSend, type OpenedFormEntry, type PublishedForm } from './forms.ts';
 export type { AskStage, PendingRequest, RequestEnded } from './requests.ts';
 
 /** A factory that builds a platform runtime — inject from the platform package. */
@@ -3524,6 +3548,143 @@ export class Workspace {
   onRequestEnded(cb: (id: string, reason: RequestEnded) => void): () => void {
     this.requestEndedListeners.add(cb);
     return () => this.requestEndedListeners.delete(cb);
+  }
+
+  // -------------------------------------------------------------------------
+  // Forms (forms.ts; workspace-protocol#166)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Publish one of a table's form views, or publish it again with what has
+   * changed: its definition (the `.table` library's FormDefinition) and who
+   * may send. From someone who manages the table's path. A form already
+   * published keeps its sealing key while the key covering the table stays
+   * the same, and gets a new one after it moves on.
+   */
+  async publishForm(input: { path: string; form: string; definition: Record<string, unknown>; senders: FormSenders }): Promise<void> {
+    const actor = await this.actor();
+    const covering = await keyForWrite(actor, [input.path]);
+    this.ring = null;
+    if (covering === null) throw new Error(NO_CONTENT_KEY_YET);
+    const before = await this.formRecords();
+    const now = formsIn(before).get(formKey(input.path, input.form));
+    const same = now?.t === 'form' && now.sealer.under.id === covering.ref.id && now.sealer.under.epoch === covering.ref.epoch;
+    const sealer = same ? now.sealer : newSealer(randomBytesOf, covering);
+    const at = Date.now();
+    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, FORM_PUBLISH, { path: input.path, form: input.form, definition: input.definition, senders: input.senders, sealer, at });
+    await appendManaging(this.base, { t: 'form', ucan, ...(self ? { self } : {}) });
+    await this.base.update();
+    const after = formsIn(await this.formRecords()).get(formKey(input.path, input.form));
+    if (after?.t !== 'form' || after.at !== at) throw new Error('the workspace didn’t take that form: only someone who manages its table can publish it');
+  }
+
+  /** Take a form back: nobody sends to it from now on. Entries already sent stay. */
+  async unpublishForm(path: string, form: string): Promise<void> {
+    const actor = await this.actor();
+    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, FORM_PUBLISH, { path, form, unpublish: true, at: Date.now() });
+    await appendManaging(this.base, { t: 'form', ucan, ...(self ? { self } : {}) });
+    await this.base.update();
+    if (formsIn(await this.formRecords()).get(formKey(path, form))?.t === 'form') throw new Error('the workspace didn’t take that form back: only someone who manages its table can');
+  }
+
+  /** A form as published now, for whoever manages its table: null when it isn't. */
+  async publishedForm(path: string, form: string): Promise<PublishedForm | null> {
+    await this.base.update();
+    const now = formsIn(await this.formRecords()).get(formKey(path, form));
+    return now?.t === 'form' ? { path, form, definition: now.definition, senders: now.senders, by: now.by, at: now.at } : null;
+  }
+
+  /** The forms this device's member may send to, with how many it has sent to each. */
+  async formsFor(): Promise<FormToSend[]> {
+    await this.base.update();
+    const records = await this.formRecords();
+    const state = membership(records);
+    const me = state.via.get(this.did) ?? this.did;
+    const out: FormToSend[] = [];
+    for (const r of formsIn(records).values()) {
+      if (r.t !== 'form' || !maySend(state, r.senders, this.did)) continue;
+      const sent = (records as readonly FormsRecord[]).filter((e) => e.t === 'form-entry' && e.path === r.path && e.form === r.form && e.author === me).length;
+      const closes = closesOf(r.definition);
+      const one = onePerMember(r.definition);
+      out.push({ path: r.path, form: r.form, definition: r.definition, closes, onePerMember: one, sent, canSend: (closes === null || Date.now() <= closes) && !(one && sent > 0) });
+    }
+    return out;
+  }
+
+  /**
+   * Send an entry (the `.table` library's FormEntry: its `id` and `at` are the
+   * entry's) to a form this device's member may send to. Sealed so that only
+   * the table's readers open it; this device can't read it back.
+   */
+  async sendFormEntry(input: { path: string; form: string; entry: Record<string, unknown> }): Promise<{ entry: string }> {
+    const id = input.entry.id;
+    if (typeof id !== 'string' || !ENTRY_ID.test(id)) throw new Error('an entry needs an id of 16 to 64 letters, digits, - or _');
+    const at = typeof input.entry.at === 'string' ? Date.parse(input.entry.at) : NaN;
+    if (!Number.isFinite(at)) throw new Error('an entry needs the time it was made');
+    await this.base.update();
+    const records = await this.formRecords();
+    const now = formsIn(records).get(formKey(input.path, input.form));
+    if (now?.t !== 'form') throw new Error('that form isn’t open for entries');
+    if (!maySend(membership(records), now.senders, this.did)) throw new Error('this form doesn’t take entries from you');
+    const actor = await this.actor();
+    const sealed = sealEntry(b4a.from(JSON.stringify(input.entry)), now.sealer.did, randomBytesOf);
+    const args = { path: input.path, form: input.form, entry: id, digest: entryDigest(sealed.box, sealed.body), sealer: now.sealer.did, at };
+    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, FORM_SUBMIT, args);
+    await appendManaging(this.base, { t: 'form-entry', ucan, ...(self ? { self } : {}), ...sealed });
+    await this.base.update();
+    const kept = (await this.formRecords()).some((r) => r.t === 'form-entry' && r.path === input.path && r.form === input.form && r.entry === id);
+    if (!kept) throw new Error('the workspace didn’t take that entry: the form may be closed, or take one entry each');
+    return { entry: id };
+  }
+
+  /**
+   * The entries sent to the forms on `path` that no device has made a row of
+   * yet, opened: for a device that reads the table. Entries it can't open are
+   * left out.
+   */
+  async formEntries(path: string): Promise<OpenedFormEntry[]> {
+    await this.base.update();
+    const records = (await this.formRecords()) as readonly FormsRecord[];
+    const ring = await this.keyring();
+    const taken = new Set(records.filter((r) => r.t === 'form-taken' && r.path === path).map((r) => formKey(r.form, (r as { entry: string }).entry)));
+    const sealers = new Map<Did, Uint8Array | null>();
+    const secretOf = (r: FormEntryRecord): Uint8Array | null => {
+      if (!sealers.has(r.sealer)) {
+        const made = records.find((f): f is FormRecord => f.t === 'form' && f.path === r.path && f.form === r.form && f.sealer.did === r.sealer);
+        sealers.set(r.sealer, made ? openSealer(made.sealer, ring) : null);
+      }
+      return sealers.get(r.sealer) ?? null;
+    };
+    const current = formsIn(records as readonly SystemRecord[]);
+    const out: OpenedFormEntry[] = [];
+    for (const r of records) {
+      if (r.t !== 'form-entry' || r.path !== path || taken.has(formKey(r.form, r.entry))) continue;
+      const secret = secretOf(r);
+      const bytes = secret === null ? null : openEntry(r, secret);
+      if (bytes === null) continue;
+      let value: Record<string, unknown>;
+      try {
+        value = JSON.parse(b4a.toString(bytes)) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const form = current.get(formKey(path, r.form));
+      const closes = form?.t === 'form' ? closesOf(form.definition) : null;
+      out.push({ path, form: r.form, entry: r.entry, author: r.author, device: r.device, at: r.at, value, late: closes !== null && r.at > closes });
+    }
+    return out;
+  }
+
+  /** Say an entry became a row of its table, so no other device adds it again. From a device that edits the table. */
+  async entryTaken(path: string, form: string, entry: string): Promise<void> {
+    const actor = await this.actor();
+    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, FORM_TAKE, { path, form, entry });
+    await appendManaging(this.base, { t: 'form-taken', ucan, ...(self ? { self } : {}) });
+    await this.base.update();
+  }
+
+  private async formRecords(): Promise<SystemRecord[]> {
+    return systemRecords(this.base);
   }
 
   // -------------------------------------------------------------------------

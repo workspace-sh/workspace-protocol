@@ -55,6 +55,7 @@ import {
   type GroupRecord,
   type Groups,
 } from './groups.ts';
+import { checkEntry as checkFormEntry, checkPublish as checkFormPublish, checkTaken as checkFormTaken, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormsRecord } from './forms.ts';
 import { isWorkspacePath, MAX_BOXES, pathPolicy, pathUnder, readBlock, readBoxes, readKeyRef, scopeCovers, type BlockHeader, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
 
 import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
@@ -215,7 +216,9 @@ export type SystemRecord =
    * CID of the invite's delegation. Whoever answers a claim honours it when
    * `by` made the invite, or is the Owner or an Admin.
    */
-  | { t: 'uninvite'; invite: string; by: Did; cid: string; path?: string };
+  | { t: 'uninvite'; invite: string; by: Did; cid: string; path?: string }
+  /** Forms inside the workspace (forms.ts): published and taken back, entries sent, and entries that became rows. */
+  | FormsRecord;
 
 /** A record carrying the invocation that authorises it: a UCAN container, base64. */
 interface Authorised {
@@ -273,7 +276,7 @@ export interface Signer {
  * naming the workspace: the log takes that only where what a group gives the
  * device's member is the authority (groups.ts `selfInvoked`).
  */
-async function signedOrSelf(signer: Signer, rootDid: Did, cmd: string, args: Record<string, unknown>): Promise<{ ucan: string; self?: Did }> {
+export async function signedOrSelf(signer: Signer, rootDid: Did, cmd: string, args: Record<string, unknown>): Promise<{ ucan: string; self?: Did }> {
   try {
     return { ucan: await signed(signer, rootDid, cmd, args) };
   } catch (e) {
@@ -914,6 +917,24 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (!made || (made.t === 'share' && made.madeBy !== a.issuer && a.issuer !== rootDid)) continue;
         const revocations = Array.isArray(a.args.revoke) ? a.args.revoke.filter((r): r is string => typeof r === 'string') : [];
         await record({ t: 'unshare', id: a.args.share, updatedAt: a.args.updatedAt, madeBy: a.issuer, cid: a.cid, revocations });
+      } else if (v.t === 'form' || v.t === 'form-entry' || v.t === 'form-taken') {
+        // Forms (forms.ts): an invocation from a member's chain, or the device's own, since what decides
+        // is the log: who manages or edits the table's path, and who the form names as its senders.
+        const cmd = v.t === 'form' ? FORM_PUBLISH : v.t === 'form-entry' ? FORM_SUBMIT : FORM_TAKE;
+        const self = v.self === undefined ? null : await selfInvoked(v, cmd, rootDid);
+        const a = (await authorisedOnce(v, cmd)) ?? (self !== null && !applied.has(self.cid) ? self : null);
+        if (a === null) continue;
+        // The Owner's own device (the base's first writer) isn't a recorded member.
+        const rankOn = (path: unknown) => (node.from === baseKey() ? OWNER_RANK : typeof path === 'string' ? pathRank(state, rootDid, a.issuer, path) : -1);
+        const r =
+          v.t === 'form'
+            ? checkFormPublish(a, rankOn(a.args.path), records, RANK.manager)
+            : v.t === 'form-entry'
+              ? checkFormEntry(a, state, records, v)
+              : checkFormTaken(a, rankOn(a.args.path), records, RANK.editor);
+        if (r === null) continue;
+        if (node.optimistic) await host.ackWriter(node.from);
+        await record(r);
       } else if (v.t === 'name' && !node.optimistic) {
         // Never optimistic, so only a writer's block: a device names the log
         // it writes to, and no other. A name it has already given records
