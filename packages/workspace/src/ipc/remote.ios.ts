@@ -26,7 +26,7 @@
 
 import { deviceRelaysParam } from '../relays.ts';
 import { BareTransport, type BareWorklet } from '@workspace.sh/p2p-runtime/ipc/ios';
-import { RemoteWorkspace } from './remote-base.ts';
+import { RemoteOwnSharing, RemoteWorkspace } from './remote-base.ts';
 import type { AskStage, BootstrapNode, JoinStage, WireGrant } from './protocol.ts';
 
 /** Bytes of a `bare-pack` bundle, or a path/source string the host resolves. */
@@ -243,5 +243,20 @@ export async function askToJoinWorkspace(opts: RemoteWorkspaceMobileAskOptions):
   );
 }
 
-export { RemoteWorkspace } from './remote-base.ts';
+export interface RemoteOwnSharingMobileOptions extends WorkletSource {
+  /** This device's identity seed: the root of what it shares outside a workspace. */
+  identitySeed: Uint8Array;
+}
+
+/**
+ * Live share outside any workspace (#186 § 7), in the shared worklet: links
+ * served from this device as its own root while the worklet runs. Closing it
+ * leaves the worklet, and every open workspace, running.
+ */
+export async function startOwnSharing(opts: RemoteOwnSharingMobileOptions): Promise<RemoteOwnSharing> {
+  const transport = await sharedTransport(opts);
+  return new RemoteOwnSharing(transport, bytesToHex(opts.identitySeed), false);
+}
+
+export { RemoteOwnSharing, RemoteWorkspace };
 export type { BareWorklet } from '@workspace.sh/p2p-runtime/ipc/ios';
