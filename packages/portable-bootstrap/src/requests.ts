@@ -115,17 +115,37 @@ export interface RefuseMessage {
   reason: ClaimRefusal;
 }
 
+/**
+ * A joiner holding an invite's seed alone asks for the invite's chain, to
+ * claim with (workspace-protocol#197): the invite key's public half, and its
+ * signature over `chainAskMessage` naming the joining device, which the
+ * Noise connection has proved.
+ */
+export interface ChainAskMessage {
+  kind: 'chain-ask';
+  key: Uint8Array;
+  signature: Uint8Array;
+}
+
+/** The invite's chain, a UCAN container, for a joiner that proved it holds the invite's key. */
+export interface ChainMessage {
+  kind: 'chain';
+  chain: Uint8Array;
+}
+
 export type RequestMessage =
   | AskMessage
   | NonceMessage
   | RevealMessage
   | GrantMessage
   | ClaimMessage
-  | RefuseMessage;
+  | RefuseMessage
+  | ChainAskMessage
+  | ChainMessage;
 
 // Appended, never reordered: the index IS the wire tag, so moving one renames
 // every message a peer on an older build sends.
-const KINDS = ['ask', 'nonce', 'reveal', 'grant', 'claim', 'refuse'] as const;
+const KINDS = ['ask', 'nonce', 'reveal', 'grant', 'claim', 'refuse', 'chain-ask', 'chain'] as const;
 
 /** The bytes of one request message. */
 export function encodeRequestMessage(message: RequestMessage): Uint8Array {
@@ -189,6 +209,23 @@ export function encodeRequestMessage(message: RequestMessage): Uint8Array {
       writeBytes(out, at, name);
       return out;
     }
+    case 'chain-ask': {
+      if (message.key.length !== 32 || message.signature.length !== 64) throw new Error('a chain ask is a 32-byte key and a 64-byte signature');
+      const out = b4a.alloc(2 + 32 + 64);
+      out[0] = VERSION;
+      out[1] = KINDS.indexOf('chain-ask');
+      out.set(message.key, 2);
+      out.set(message.signature, 34);
+      return out;
+    }
+    case 'chain': {
+      if (message.chain.length === 0 || message.chain.length > 0xffff) throw new Error('a chain message carries one chain, under 64 KiB');
+      const out = b4a.alloc(2 + 2 + message.chain.length);
+      out[0] = VERSION;
+      out[1] = KINDS.indexOf('chain');
+      writeBytes(out, 2, message.chain);
+      return out;
+    }
   }
 }
 
@@ -236,6 +273,15 @@ export function decodeRequestMessage(bytes: Uint8Array): RequestMessage {
       const text = b4a.toString(name.value);
       if (text.length > MAX_REQUEST_NAME) throw new Error(`a request name is at most ${MAX_REQUEST_NAME} characters`);
       return { kind: 'claim', name: text, invitation: invitation.value };
+    }
+    case 'chain-ask': {
+      if (bytes.length !== 2 + 32 + 64) throw new Error('a chain ask is a 32-byte key and a 64-byte signature');
+      return { kind: 'chain-ask', key: bytes.slice(2, 34), signature: bytes.slice(34) };
+    }
+    case 'chain': {
+      const chain = readBytes(bytes, 2);
+      if (chain.value.length === 0 || chain.end !== bytes.length) throw new Error('a chain message carries one chain');
+      return { kind: 'chain', chain: chain.value };
     }
     default:
       throw new Error('not a request message this version reads');

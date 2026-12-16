@@ -41,6 +41,7 @@ import { admitMember, answeringDevices, membership, recordInvite, removeMember, 
 import { Workspace } from '../src/index.ts';
 import { fakeBases } from './fake-base.ts';
 import { ROOT, ROOT_DID, asRoot } from './signers.ts';
+import { tokenOf } from './invite-chains.ts';
 
 const seed = (n: number) => new Uint8Array(32).fill(n);
 const did = (s: Uint8Array): Did => didFromSeed(s);
@@ -142,7 +143,6 @@ type Answer = { verdict: string; inviteId: string };
 const answer = (ws: Workspace, invitation: Uint8Array, claimer: Uint8Array): Promise<Answer> =>
   (ws as unknown as { answerClaim(i: Uint8Array, c: Did): Promise<Answer> }).answerClaim(invitation, did(claimer));
 
-const tokenOf = (link: string) => decodeInvite(link.slice(link.indexOf('#invite=') + '#invite='.length));
 
 /** A claim of `chain`'s invite, signed with its key, by the device `who`, for the role it gives. */
 async function claimWith(keySeed: Uint8Array, chain: readonly Delegated[], rootDid: Did, who: Uint8Array): Promise<Uint8Array> {
@@ -341,7 +341,19 @@ test('an invite an Admin made is answered by a Manager that learnt of it from th
     const log = await stateOf(owner);
     assert.deepEqual(
       { ...log.invites.get(record.id), at: 0 },
-      { t: 'invite', id: record.id, maker: ada.did, role: 'editor', expiresAt: Math.floor(record.expiresAt / 1000), uses: 1, at: 0, cid: record.id },
+      {
+        t: 'invite',
+        id: record.id,
+        maker: ada.did,
+        role: 'editor',
+        expiresAt: Math.floor(record.expiresAt / 1000),
+        uses: 1,
+        at: 0,
+        cid: record.id,
+        // The invite's key and its chain, which a joiner holding the seed alone is given (workspace-protocol#197).
+        key: didFromSeed(tokenOf(link).seed),
+        chain: record.chain,
+      },
       'the log has what an answer needs, and no secret',
     );
 

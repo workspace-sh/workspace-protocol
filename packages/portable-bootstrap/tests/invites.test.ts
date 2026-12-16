@@ -56,19 +56,17 @@ test('characters outside the alphabet are refused, including the confusable ones
   assert.throws(() => decodeZBase32('YY'), /not a z-base-32 character/, 'upper case is a different string');
 });
 
-test('an invite carries its key and its chain, in both directions', () => {
+test('an invite link carries its key’s seed alone, 52 characters, in both directions', () => {
   const seed = randomBytes(INVITE_SEED_BYTES);
-  const chain = containerEncode([randomBytes(300)], 'bytes');
-  const text = encodeInvite({ seed, chain });
+  const text = encodeInvite({ seed });
+  assert.equal(text.length, 52);
   const back = decodeInvite(text);
   assert.deepEqual([...back.seed], [...seed]);
-  assert.deepEqual([...back.chain], [...chain]);
-  // A chain that is not a UCAN container was never an invite.
-  assert.throws(() => decodeInvite(encodeInvite({ seed, chain: randomBytes(300) })));
+  assert.equal(back.chain, undefined, 'the chain is found later, never in the link');
 
-  assert.throws(() => encodeInvite({ seed: randomBytes(31), chain }), /32 bytes/);
-  assert.throws(() => encodeInvite({ seed, chain: new Uint8Array(0) }), /chain/);
-  // A key with no chain is not an invite, nor is less than a key.
-  assert.throws(() => decodeInvite(encodeZBase32(randomBytes(INVITE_SEED_BYTES))), /key and the chain/);
-  assert.throws(() => decodeInvite(''), /key and the chain/);
+  assert.throws(() => encodeInvite({ seed: randomBytes(31) }), /32 bytes/);
+  // Less than a seed, or more, is not an invite: an old link that carried its chain stops working.
+  assert.throws(() => decodeInvite(encodeZBase32(randomBytes(31))), /seed/);
+  assert.throws(() => decodeInvite(encodeZBase32(randomBytes(INVITE_SEED_BYTES + 300))), /seed/);
+  assert.throws(() => decodeInvite(''), /seed/);
 });

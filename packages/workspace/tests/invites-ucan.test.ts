@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 import type { CreateRuntimeOptions } from '@workspace.sh/p2p-runtime';
 import { Workspace } from '../src/index.ts';
+import { tokenOf } from './invite-chains.ts';
 
 const require = createRequire(import.meta.url);
 const ROOT_SEED = new Uint8Array(32).fill(41);
@@ -37,7 +38,6 @@ test('an invite is claimed by an invocation, and only within its delegation', { 
   const { decodeInvite, INVITE_COMMAND } = await import('@workspace.sh/portable-bootstrap');
   const { didFromSeed } = await import('@workspace.sh/p2p-runtime');
   const { invocationContainer, invoke, principalFromSeed, readChain } = await import('@workspace.sh/ucan-boundary');
-  const tokenOf = (link: string) => decodeInvite(link.slice(link.indexOf('#invite=') + '#invite='.length));
   const bob = didFromSeed(BOB_SEED);
   const eve = didFromSeed(EVE_SEED);
 

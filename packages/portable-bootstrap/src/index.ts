@@ -646,6 +646,8 @@ export {
 export type {
   AskMessage,
   ClaimMessage,
+  ChainAskMessage,
+  ChainMessage,
   ClaimRefusal,
   RefuseMessage,
   GrantMessage,
@@ -659,10 +661,12 @@ export type {
 export {
   INVITE_COMMAND,
   INVITE_SEED_BYTES,
+  chainAskMessage,
   decodeInvite,
   decodeZBase32,
   encodeInvite,
   encodeZBase32,
+  inviteChainKey,
 } from './invites.ts';
 export type { InviteToken } from './invites.ts';
 export { MAX_WELCOME_BYTES, decodeWelcome, encodeWelcome } from './welcome.ts';
