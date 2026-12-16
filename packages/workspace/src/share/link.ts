@@ -131,7 +131,10 @@ function valueOf(text: string): string {
 }
 
 function decode(text: string): { kind: number; relay: string; key: Uint8Array; guestSeed: Uint8Array; id: string } {
-  const bytes = fromZbase32(valueOf(text));
+  const value = valueOf(text);
+  const bytes = fromZbase32(value);
+  // One spelling: a character added, dropped or changed is not the same link.
+  if (zbase32(bytes) !== value) throw new ShareLinkError('this is not a share link');
   if (bytes.length < 3 || bytes[0] !== VERSION || (bytes[1] !== FILES && bytes[1] !== FORM)) throw new ShareLinkError('this is not a share link');
   const kind = bytes[1]!;
   let at = 2;
