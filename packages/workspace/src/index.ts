@@ -3597,6 +3597,16 @@ export class Workspace {
     return now?.t === 'form' ? { path, form, definition: now.definition, senders: now.senders, by: now.by, at: now.at } : null;
   }
 
+  /** Every form published in the workspace now, for the devices that read their tables and turn entries into rows. */
+  async publishedForms(): Promise<PublishedForm[]> {
+    await this.base.update();
+    const out: PublishedForm[] = [];
+    for (const r of formsIn(await this.formRecords()).values()) {
+      if (r.t === 'form') out.push({ path: r.path, form: r.form, definition: r.definition, senders: r.senders, by: r.by, at: r.at });
+    }
+    return out;
+  }
+
   /** The forms this device's member may send to, with how many it has sent to each. */
   async formsFor(): Promise<FormToSend[]> {
     await this.base.update();

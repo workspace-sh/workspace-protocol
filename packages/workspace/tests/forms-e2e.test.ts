@@ -75,6 +75,8 @@ test('members who can’t read a table send to its form, each entry opened by th
     senders: { all: true },
   });
   assert.equal((await owner.publishedForm(TABLE, 'signup'))?.form, 'signup');
+  // Every form published, for the devices that turn entries into rows.
+  assert.deepEqual((await owner.publishedForms()).map((f) => [f.path, f.form]), [[TABLE, 'signup']]);
 
   for (const ws of [bob, cleo]) await until('the form to reach a member', async () => (await ws.formsFor()).some((f) => f.form === 'signup' && f.canSend));
   await bob.sendFormEntry({ path: TABLE, form: 'signup', entry: entryFrom('bob-entry-000000001', 'Bob') });
