@@ -57,6 +57,8 @@ import type {
   WsSetMemberRoleResult,
   WsHoldersOfResult,
   WsSetRelaysAllowedResult,
+  WsGroupResult,
+  WsListGroupsResult,
   WsRevokedMembersResult,
   WsListMembersResult,
   WsAuthoredEntriesResult,
@@ -741,6 +743,7 @@ export class WorkspaceChild {
           ...(params.expiresInMs === undefined ? {} : { expiresInMs: params.expiresInMs }),
           ...(params.label === undefined ? {} : { label: params.label }),
           ...(params.role === undefined ? {} : { role: params.role }),
+          ...(params.path === undefined ? {} : { path: params.path }),
         });
         return { link, invite: record } satisfies WsCreateInviteResult;
       }
@@ -766,6 +769,16 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         await ws.unshareWithMember(params.path, params.memberDid as Did);
         return { ok: true } satisfies WsSetMemberRoleResult;
+      }
+      case 'wsUnshareWithGroup': {
+        const ws = this.require(params.handle);
+        await ws.unshareWithGroup(params.path, params.group);
+        return { ok: true } satisfies WsGroupResult;
+      }
+      case 'wsShareWithGroup': {
+        const ws = this.require(params.handle);
+        await ws.shareWithGroup(params.path, params.group, params.role);
+        return { ok: true } satisfies WsGroupResult;
       }
       case 'wsHoldersOf': {
         const ws = this.require(params.handle);
@@ -793,11 +806,31 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         return { members: await ws.listMembers() } satisfies WsListMembersResult;
       }
+      case 'wsGroup': {
+        const ws = this.require(params.handle);
+        const need = <T>(v: T | undefined, what: string): T => {
+          if (v === undefined) throw new Error(`a group ${params.op} needs ${what}`);
+          return v;
+        };
+        if (params.op === 'create') return { ok: true, id: await ws.createGroup(need(params.name, 'a name')) } satisfies WsGroupResult;
+        const id = need(params.id, 'an id');
+        if (params.op === 'rename') await ws.renameGroup(id, need(params.name, 'a name'));
+        else if (params.op === 'add') await ws.addToGroup(id, need(params.did, 'a member') as Did);
+        else if (params.op === 'remove') await ws.removeFromGroup(id, need(params.did, 'a member') as Did);
+        else if (params.op === 'delete') await ws.deleteGroup(id);
+        else await ws.setGroupRole(id, need(params.role, 'a role'));
+        return { ok: true } satisfies WsGroupResult;
+      }
+      case 'wsListGroups': {
+        const ws = this.require(params.handle);
+        return { groups: await ws.listGroups() } satisfies WsListGroupsResult;
+      }
       case 'wsWrite': {
         const ws = this.require(params.handle);
         await ws.write(hexToBytes(params.entryHex), {
           ...(params.paths ? { paths: params.paths } : {}),
           ...(params.readers ? { readers: params.readers as Did[] } : {}),
+          ...(params.group !== undefined ? { group: params.group } : {}),
         });
         return { ok: true } satisfies WsWriteResult;
       }

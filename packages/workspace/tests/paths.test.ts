@@ -1,8 +1,8 @@
 // A document block's open header (src/keys.ts) and the path check in apply
 // (src/base.ts; workspace-protocol#186 step 2): a writer's block is kept only
 // when its grants give edit on every path it names, and its key covers them.
-// Every grant the apps make today is for the whole workspace, so the path
-// grants here are made by hand.
+// A grant limited to a folder is #190's `grant` record, for a member
+// admitted to paths alone; one delivered for the whole workspace has no policy.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,7 +13,8 @@ import { containerEncode, delegate, principalFromSeed } from '@workspace.sh/ucan
 
 import { ROOT, ROOT_DID, asRoot, member } from './signers.ts';
 
-import { admitMember, askToWrite, baseDataLog, deliverGrant, unwrapData, workspaceApply } from '../src/base.ts';
+import { admitMember, askToWrite, baseDataLog, deliverGrant, recordGrant, unwrapData, workspaceApply } from '../src/base.ts';
+import { pathGrantEnvelope } from '../src/access.ts';
 import { contentLog, keyId, Keyring, openBlock, readBlock, ROOT_SCOPE, sealBlock, sealBlockTo, type KeyRef } from '../src/keys.ts';
 import { fakeBases } from './fake-base.ts';
 
@@ -38,14 +39,25 @@ async function grantFor(did: Did, cmd: string, like?: string) {
   return { recipient: did, resource: 'workspace://v1/test', ucan: containerEncode([d.bytes], 'bytes'), wrappedKey: wrap(K, publicKeyFromDid(did)) };
 }
 
-/** A workspace where Bob writes, with the grant `like` (whole workspace when absent) delivered in the log. */
-async function bobWrites(like?: string) {
+/**
+ * A workspace where Bob writes: given the whole workspace, its grant
+ * delivered in the log; or, with `folder`, admitted to that folder alone and
+ * given it as a Collaborator.
+ */
+async function bobWrites(folder?: string) {
   let key = '';
   const admin = await fakeBases('admin').createBase({ encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
   key = admin.key;
   const device = await fakeBases('bob').openBase(key, { encryptionKey: K, apply: workspaceApply(() => key, ROOT_DID) });
-  await admitMember(admin, await asRoot(), ROOT_DID, bob);
-  await deliverGrant(admin, await grantFor(bob, '/workspace/files', like));
+  if (folder === undefined) {
+    await admitMember(admin, await asRoot(), ROOT_DID, bob);
+    await deliverGrant(admin, await grantFor(bob, '/workspace/files'));
+  } else {
+    await admitMember(admin, await asRoot(), ROOT_DID, bob, 'editor', undefined, { scoped: true });
+    const grant = { path: folder, did: bob, role: 'editor' as const };
+    const envelope = await pathGrantEnvelope({ issuer: await principalFromSeed(ROOT), membership: null, rootDid: ROOT_DID, to: bob, path: folder, role: 'editor', k0: K, resource: 'workspace://v1/test' });
+    await recordGrant(admin, await asRoot(), ROOT_DID, grant, envelope);
+  }
   await device.update();
   assert.equal(await askToWrite(device, await member(BOB), ROOT_DID, undefined), true);
   await admin.update();
@@ -89,7 +101,7 @@ test('a header keeps what it doesn’t know, and an unsealed or damaged block is
 });
 
 test('a member given a folder writes only in it, and a move needs both ends; every device agrees', async () => {
-  const { admin, device } = await bobWrites('Projects/*');
+  const { admin, device } = await bobWrites('Projects/');
   const log = baseDataLog(device);
   await log.append(sealBlock(entry('in'), rootRef, contentKey, ['Projects/a.md']));
   await log.append(sealBlock(entry('out'), rootRef, contentKey, ['Notes/b.md']));
@@ -114,7 +126,7 @@ test('a member given the whole workspace writes anywhere, and nothing is sealed 
 });
 
 test('an entry sealed to its readers is opened by them alone, and its writer needs only to add on its paths', async () => {
-  const { admin, device } = await bobWrites('Forms/*');
+  const { admin, device } = await bobWrites('Forms/');
   const answer = entry('an answer');
   const block = sealBlockTo(answer, [ROOT_DID, carol], ['Forms/signups.table'], random);
   const selves = (seed: Uint8Array) => [{ did: didFromSeed(seed), secretKey: keyPairFromSeed(seed).secretKey }];

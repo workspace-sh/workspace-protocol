@@ -214,9 +214,13 @@ export type Method =
   | 'wsShareWithMember'
   | 'wsHoldersOf'
   | 'wsUnshareWithMember'
+  | 'wsShareWithGroup'
+  | 'wsUnshareWithGroup'
   | 'wsSetRelaysAllowed'
   | 'wsRevokedMembers'
   | 'wsListMembers'
+  | 'wsGroup'
+  | 'wsListGroups'
   | 'wsWrite'
   | 'wsEntries'
   | 'wsAuthoredEntries'
@@ -373,6 +377,8 @@ export type Params =
       label?: string;
       /** What whoever claims it may do. Default editor. */
       role?: Role;
+      /** A folder (ending `/`) or file: whoever claims it is a member of that path alone. Never with Admin. */
+      path?: string;
     }
   /** Invites still worth showing, newest first: every one in the workspace's log and this device's own. Never their secrets. */
   | { method: 'wsListInvites'; handle: string }
@@ -385,13 +391,26 @@ export type Params =
   | { method: 'wsShareWithMember'; handle: string; path: string; memberDid: string; role: Exclude<Role, 'admin'> }
   | { method: 'wsHoldersOf'; handle: string; path: string }
   | { method: 'wsUnshareWithMember'; handle: string; path: string; memberDid: string }
+  /** Give a folder (ending `/`) or a file to a group, at a role: its members hold it, and its key is sealed under the group's. */
+  | { method: 'wsShareWithGroup'; handle: string; path: string; group: string; role: Exclude<Role, 'admin'> }
+  /** Take a folder or file back from a group. */
+  | { method: 'wsUnshareWithGroup'; handle: string; path: string; group: string }
   /** Allow or refuse relays for the workspace. Admin-only. See `Workspace.setRelaysAllowed`. */
   | { method: 'wsSetRelaysAllowed'; handle: string; allow: boolean; only?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }> }
   /** Everyone this workspace has been told is no longer a member, oldest first. */
   | { method: 'wsRevokedMembers'; handle: string }
   /** Everyone in the workspace and how each got in, newest first. The Owner's, an Admin's or a Manager's device. */
   | { method: 'wsListMembers'; handle: string }
-  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[] }
+  /**
+   * Change a group (see `Workspace.createGroup` and the rest): make one (`create`, with `name`), rename it, add or
+   * take out a member (`did`), give it a role on the workspace or none (`role`, null for none), or delete it. The
+   * Owner's, an Admin's or a Manager's device; changing who is in it or what it gives needs reach over its role.
+   */
+  | { method: 'wsGroup'; handle: string; op: 'create' | 'rename' | 'add' | 'remove' | 'delete' | 'role'; id?: string; name?: string; did?: string; role?: Role | null }
+  /** The workspace's groups, from its log. */
+  | { method: 'wsListGroups'; handle: string }
+  /** `group`: sealed under that group's key, which only its members hold; the writer must be one. */
+  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string }
   | { method: 'wsEntries'; handle: string }
   /** Every entry with the writer key it came from, and this device's own writer key. */
   | { method: 'wsAuthoredEntries'; handle: string }
@@ -562,6 +581,8 @@ export interface WireInvite {
   label?: string;
   /** Absent is an editor. */
   role?: Role;
+  /** The folder or file it admits to alone; absent for the whole workspace. */
+  path?: string;
   /** The device that made it, for an invite read from the workspace's log (made on any device). */
   maker?: string;
   /** True for an invite listed after it lapsed (kept in the list a week). */
@@ -586,7 +607,8 @@ export interface WsRevokeInviteResult {
 }
 /** Who holds a path (#186 step 3), as `Workspace.holdersOf` says. */
 export interface WsHoldersOfResult {
-  holders: Array<{ did: string; role: Role; via: string }>;
+  /** `group`: the group that gave it, when a group did. */
+  holders: Array<{ did: string; role: Role; via: string; group?: string }>;
 }
 
 export interface WsSetMemberRoleResult {
@@ -618,9 +640,35 @@ export interface WireMember {
   writes?: boolean;
   /** What it may do. Additive: absent from an older child, which had only editors. */
   role?: Role;
+  /** The ids of the groups it's in. */
+  groups?: string[];
+  /** When it joined, and when it left or was removed, epoch ms. */
+  joined?: number;
+  left?: number;
 }
 export interface WsListMembersResult {
   members: WireMember[];
+}
+export interface WsGroupResult {
+  ok: true;
+  /** The new group's id, for `create`. */
+  id?: string;
+}
+/** One group over the wire. */
+export interface WireGroup {
+  id: string;
+  name: string;
+  /** What it is given on the workspace, or null. */
+  role: Role | null;
+  /** What it is given on folders and files. */
+  paths: Array<{ path: string; role: Role }>;
+  members: string[];
+  /** The epoch of its key new writes use (-1 before one is minted), and whether someone left since. */
+  epoch: number;
+  needsEpoch: boolean;
+}
+export interface WsListGroupsResult {
+  groups: WireGroup[];
 }
 export interface WsWriteResult {
   ok: true;

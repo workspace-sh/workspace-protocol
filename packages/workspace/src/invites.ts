@@ -34,6 +34,8 @@ export interface InviteRecord {
   readonly label?: string;
   /** What whoever claims it may do. Absent is an editor, as every invite was before roles. */
   readonly role?: Role;
+  /** A folder (ending `/`) or file: whoever claims it is a member of that path alone. Absent: the whole workspace. */
+  readonly path?: string;
   /**
    * The invite's chain, a UCAN container in base64, on the admin that minted
    * it: what taking it back revokes. Absent on an admin that learned of it
@@ -91,6 +93,7 @@ export class InviteStore {
     uses?: number;
     label?: string;
     role?: Role;
+    path?: string;
     chain?: string;
     now?: number;
   }): InviteRecord {
@@ -105,6 +108,7 @@ export class InviteStore {
       revoked: false,
       ...(args.label === undefined ? {} : { label: args.label }),
       ...(args.role && args.role !== 'editor' ? { role: args.role } : {}),
+      ...(args.path === undefined ? {} : { path: args.path }),
       ...(args.chain === undefined ? {} : { chain: args.chain }),
     };
     this.records.set(record.id, record);
@@ -117,7 +121,7 @@ export class InviteStore {
    * its delegation has already been checked, so its expiry, uses and role
    * are the delegation's. An invite this device knows already is left as it is.
    */
-  adopt(args: { id: string; expiresAt: number; uses: number; role?: Role; now?: number }): void {
+  adopt(args: { id: string; expiresAt: number; uses: number; role?: Role; path?: string; now?: number }): void {
     if (this.records.has(args.id)) return;
     this.create(args);
   }

@@ -139,3 +139,17 @@ test('malformed records are refused rather than misread', async () => {
   assert.throws(() => decodeGrantIndex(new Uint8Array([1, 2, 0])), /does not match its count/);
   assert.throws(() => decodeGrantIndex(new Uint8Array([9, 0])), /not a grant index/);
 });
+
+test('a command limited to a folder is not one the grant gives on the whole workspace', async () => {
+  const { root, resource } = await workspace();
+  const device = seed(2);
+  const { containerEncode, delegate } = await import('@workspace.sh/ucan-boundary');
+  const leaves = [
+    await delegate({ issuer: root, audience: didFromSeed(device), subject: root.did(), cmd: '/workspace/manage', policy: [['like', '.path', 'Projects/*']] }),
+    await delegate({ issuer: root, audience: didFromSeed(device), subject: root.did(), cmd: '/workspace/files/read/connect' }),
+  ];
+  const envelope = { recipient: didFromSeed(device), resource, ucan: containerEncode(leaves.map((d) => d.bytes), 'bytes'), wrappedKey: (await createEnvelope({ did: didFromSeed(device), resource, key: new Uint8Array(32) }, root)).wrappedKey };
+  const opened = await consumeEnvelope(envelope, didFromSeed(device), keyPairFromSeed(device).secretKey, root.did());
+  assert.deepEqual(opened.commands, ['/workspace/files/read/connect']);
+  assert.equal(opened.chains.length, 2, 'both chains are still held, for what each invocation names');
+});
