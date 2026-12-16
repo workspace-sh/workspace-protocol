@@ -20,7 +20,7 @@
 
 import { deviceRelaysParam } from '../relays.ts';
 import { MacOSTransport } from '@workspace.sh/p2p-runtime/ipc/macos';
-import { RemoteWorkspace } from './remote-base.ts';
+import { RemoteOwnSharing, RemoteWorkspace } from './remote-base.ts';
 import type { AskStage, BootstrapNode, JoinStage, WireGrant } from './protocol.ts';
 
 export interface RemoteWorkspaceCreateOptions {
@@ -273,4 +273,21 @@ function bytesToHex(b: Uint8Array): string {
   return s;
 }
 
-export { RemoteWorkspace };
+export interface RemoteOwnSharingOptions {
+  /** This device's identity seed: the root of what it shares outside a workspace. */
+  identitySeed: Uint8Array;
+  nodeBin?: string;
+  childScriptPath: string;
+}
+
+/**
+ * Live share outside any workspace (#186 § 7), in the shared child: links
+ * served from this device as its own root while the child runs. Closing it
+ * leaves the child, and every open workspace, running.
+ */
+export async function startOwnSharing(opts: RemoteOwnSharingOptions): Promise<RemoteOwnSharing> {
+  const transport = await sharedTransport(opts.nodeBin ?? 'node', opts.childScriptPath);
+  return new RemoteOwnSharing(transport, bytesToHex(opts.identitySeed), false);
+}
+
+export { RemoteOwnSharing, RemoteWorkspace };
