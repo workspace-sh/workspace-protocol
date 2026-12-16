@@ -341,7 +341,19 @@ test('an invite an Admin made is answered by a Manager that learnt of it from th
     const log = await stateOf(owner);
     assert.deepEqual(
       { ...log.invites.get(record.id), at: 0 },
-      { t: 'invite', id: record.id, maker: ada.did, role: 'editor', expiresAt: Math.floor(record.expiresAt / 1000), uses: 1, at: 0, cid: record.id },
+      {
+        t: 'invite',
+        id: record.id,
+        maker: ada.did,
+        role: 'editor',
+        expiresAt: Math.floor(record.expiresAt / 1000),
+        uses: 1,
+        at: 0,
+        cid: record.id,
+        // The invite's key and its chain, which a joiner holding the seed alone is given (workspace-protocol#197).
+        key: didFromSeed(tokenOf(link).seed),
+        chain: record.chain,
+      },
       'the log has what an answer needs, and no secret',
     );
 
