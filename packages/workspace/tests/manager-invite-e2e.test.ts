@@ -15,6 +15,7 @@ import { didFromSeed, type CreateRuntimeOptions } from '@workspace.sh/p2p-runtim
 import { decodeInvite, readBundleFolder, serialiseEnvelope } from '@workspace.sh/portable-bootstrap';
 import { readChain } from '@workspace.sh/ucan-boundary';
 import { Workspace } from '../src/index.ts';
+import { tokenOf } from './invite-chains.ts';
 
 const require = createRequire(import.meta.url);
 const ROOT_SEED = new Uint8Array(32).fill(91);
@@ -65,7 +66,7 @@ test('an Admin’s invite is claimed while the Owner’s device is closed: the A
   await until('the Admin to read and write', () => admin.length >= 1 && admin.writable, 60_000);
 
   const { link, record } = await admin.createInvite({ role: 'manager' });
-  assert.deepEqual((await readChain(secretOf(link).chain)).map((d) => d.issuer), [owner.rootDid, ada]);
+  assert.deepEqual((await readChain(tokenOf(link).chain)).map((d) => d.issuer), [owner.rootDid, ada]);
   await owner.close();
 
   const claimedAt = Date.now();

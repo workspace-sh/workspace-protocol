@@ -94,6 +94,8 @@ export interface InboxWorkspace {
    * this device answers no invites, and every claim is answered `unknown`.
    */
   claimInvite?(invitation: Uint8Array, claimer: Did): Promise<{ verdict: ClaimVerdict; inviteId: string }>;
+  /** An invite's chain, for a joiner that proved it holds the invite's key (workspace-protocol#197); null when this device knows no such invite. */
+  inviteChain?(key: Uint8Array, signature: Uint8Array, claimer: Did): Promise<Uint8Array | null>;
 }
 
 interface Live {
@@ -146,6 +148,22 @@ export class RequestInbox {
         // Not something this version reads. The sender has passed no gate, so
         // this is the ordinary case rather than an error to report.
         channel.close();
+        return;
+      }
+
+      if (message.kind === 'chain-ask') {
+        // A joiner holding the invite's seed alone: the chain, so it can claim. An invite this device doesn't
+        // know gets nothing, as an unknown claim does, and another device may answer.
+        const inviteChain = this.workspace.inviteChain;
+        void (inviteChain ? inviteChain(message.key, message.signature, did) : Promise.resolve(null))
+          .catch(() => null)
+          .then((chain) => {
+            if (chain !== null) channel.send(encodeRequestMessage({ kind: 'chain', chain }));
+            else {
+              channel.send(encodeRequestMessage({ kind: 'refuse', reason: 'unknown' }));
+              setTimeout(() => channel.close(), FLUSH_BEFORE_CLOSE_MS);
+            }
+          });
         return;
       }
 
@@ -378,6 +396,14 @@ export class Claim {
     name: string;
     /** Makes the claim: a fresh invocation for each channel, so no admin sees one twice. */
     invitation: () => Promise<Uint8Array>;
+    /**
+     * When the joiner holds the invite's seed but not yet its chain (workspace-protocol#197): the proof
+     * that it holds the key, to be given the chain first. Null once it has the chain, from the DHT or
+     * another device, and then it claims at once.
+     */
+    chainAsk?: () => { key: Uint8Array; signature: Uint8Array } | null;
+    /** The chain, as the answering device gave it: kept before the claim is made. */
+    onChain?: (chain: Uint8Array) => void;
     callbacks: {
       onGrant(grant: { ucan: Uint8Array; wrappedKey: Uint8Array }): void;
       /** The invite was not honoured, and why. */
@@ -392,6 +418,11 @@ export class Claim {
       try {
         message = decodeRequestMessage(bytes);
       } catch {
+        return;
+      }
+      if (message.kind === 'chain' && args.onChain) {
+        args.onChain(message.chain);
+        claim();
         return;
       }
       if (message.kind === 'grant') {
@@ -409,18 +440,23 @@ export class Claim {
       if (!this.done) args.callbacks.onClosed?.();
     });
 
-    void args
-      .invitation()
-      .then((invitation) =>
-        args.channel.send(
-          encodeRequestMessage({
-            kind: 'claim',
-            name: args.name.slice(0, MAX_REQUEST_NAME),
-            invitation,
-          }),
-        ),
-      )
-      .catch(() => args.channel.close());
+    const claim = () =>
+      void args
+        .invitation()
+        .then((invitation) =>
+          args.channel.send(
+            encodeRequestMessage({
+              kind: 'claim',
+              name: args.name.slice(0, MAX_REQUEST_NAME),
+              invitation,
+            }),
+          ),
+        )
+        .catch(() => args.channel.close());
+    // Without the chain yet, ask the answering device for it: one more message on a channel that is already up.
+    const ask = args.chainAsk?.() ?? null;
+    if (ask !== null) args.channel.send(encodeRequestMessage({ kind: 'chain-ask', ...ask }));
+    else claim();
   }
 }
 

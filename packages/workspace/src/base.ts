@@ -137,7 +137,8 @@ export type SystemRecord =
    * it was made, as its maker says (epoch ms).
    */
   /** `path`: an invite to a folder or file alone, which admits whoever claims it as a member of that path only. */
-  | { t: 'invite'; id: string; maker: Did; role: Role; path?: string; expiresAt: number; uses: number; at: number; cid: string }
+  /** `key`: the invite key's DID; `chain`: its chain (base64), which a joiner holding only the seed is given when it proves the key (workspace-protocol#197). */
+  | { t: 'invite'; id: string; maker: Did; role: Role; path?: string; expiresAt: number; uses: number; at: number; cid: string; key: Did; chain: string }
   /**
    * `ucan` is the invocation that removed it (a container, base64): what a
    * refusing gate sends the removed device as its reason. `at` is when, whole
@@ -1187,7 +1188,7 @@ async function invited(text: unknown, rootDid: Did, state: Membership): Promise<
     const reach =
       maker === rootDid ? OWNER_RANK : path === undefined ? reachOf({ issuer: maker, held: chain.at(-2)?.cmd ?? null, limited }, rootDid, state) : pathRank(state, rootDid, maker, path);
     if (reach < Math.max(RANK.manager, RANK[role])) return null;
-    return { id: leaf.cid, maker, role, ...(path === undefined ? {} : { path }), expiresAt: leaf.expiration, uses };
+    return { id: leaf.cid, maker, role, ...(path === undefined ? {} : { path }), expiresAt: leaf.expiration, uses, key: leaf.audience, chain: text };
   } catch {
     return null;
   }

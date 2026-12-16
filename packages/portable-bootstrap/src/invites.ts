@@ -25,7 +25,7 @@
 // Android (#243).
 
 import b4a from 'b4a';
-import { containerDecode } from '@workspace.sh/ucan-boundary';
+import { sha256 } from '@workspace.sh/p2p-runtime';
 
 /** How many bytes an invite key's seed is. */
 export const INVITE_SEED_BYTES = 32;
@@ -33,10 +33,15 @@ export const INVITE_SEED_BYTES = 32;
 /** The command an invite delegates, and its claim invokes. Covered by `/workspace/manage` and `/workspace`. */
 export const INVITE_COMMAND = '/workspace/manage/members/invite';
 
-/** What a link's `#invite=` fragment holds: the invite key's seed, and the chain delegating to it (a UCAN container). */
+/**
+ * An invite as a joining device holds it: the invite key's seed, which is all
+ * a link carries (workspace-protocol#197), and the chain delegating to that
+ * key (a UCAN container) once the device has it, from the DHT or from the
+ * device that answers its claim.
+ */
 export interface InviteToken {
   seed: Uint8Array;
-  chain: Uint8Array;
+  chain?: Uint8Array;
 }
 
 /** z-base-32, Zooko's alphabet: no 0, no l, no v, no 2. */
@@ -94,26 +99,35 @@ export function decodeZBase32(text: string): Uint8Array {
   return out;
 }
 
-/** An invite as it is written in a link's `#invite=` fragment: the seed, then the chain. */
-export function encodeInvite(token: InviteToken): string {
+/** An invite as it is written in a link's `#invite=` fragment: its key's seed alone, 52 characters. */
+export function encodeInvite(token: Pick<InviteToken, 'seed'>): string {
   if (token.seed.length !== INVITE_SEED_BYTES) throw new Error(`an invite key's seed is ${INVITE_SEED_BYTES} bytes`);
-  if (token.chain.length === 0) throw new Error('an invite carries the chain delegating to its key');
-  return encodeZBase32(b4a.concat([token.seed, token.chain]));
+  return encodeZBase32(token.seed);
 }
 
 /**
- * The seed and chain a link's `#invite=` fragment carries. Decoding checks
- * shape only; the chain is checked when the invite is claimed.
+ * The seed a link's `#invite=` fragment carries. The chain is found later:
+ * on the DHT, or from the device that answers the claim.
  *
- * @throws if the text is not z-base-32, or too short to hold a seed and a chain.
+ * @throws if the text is not z-base-32, or isn't exactly a seed.
  */
 export function decodeInvite(text: string): InviteToken {
   const bytes = decodeZBase32(text);
   // Exactly as it was written: a character added, dropped or changed is not the same invite.
   if (encodeZBase32(bytes) !== text) throw new Error('not an invite: it does not spell its bytes exactly');
-  if (bytes.length <= INVITE_SEED_BYTES) throw new Error('an invite holds a key and the chain delegating to it');
-  const chain = bytes.slice(INVITE_SEED_BYTES);
-  // The chain is a UCAN container; anything else was never an invite.
-  containerDecode(chain);
-  return { seed: bytes.slice(0, INVITE_SEED_BYTES), chain };
+  if (bytes.length !== INVITE_SEED_BYTES) throw new Error(`an invite is its key's ${INVITE_SEED_BYTES}-byte seed`);
+  return { seed: bytes };
+}
+
+const CHAIN_KEY_CONTEXT = b4a.from('workspace invite chain\0');
+const CHAIN_ASK_CONTEXT = b4a.from('workspace invite chain ask\0');
+
+/** The key an invite's chain is sealed under on the DHT: only a holder of the link opens it. */
+export function inviteChainKey(seed: Uint8Array): Uint8Array {
+  return sha256(b4a.concat([CHAIN_KEY_CONTEXT, seed]));
+}
+
+/** What a joiner signs with the invite's key to be given its chain: bound to the joining device. */
+export function chainAskMessage(claimer: string): Uint8Array {
+  return b4a.concat([CHAIN_ASK_CONTEXT, b4a.from(claimer)]);
 }

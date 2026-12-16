@@ -79,10 +79,22 @@ test('a message that claims more than it holds is refused', () => {
   assert.throws(() => decodeRequestMessage(new Uint8Array([1, 0])), /truncated/);
   // A version this build does not read, and a kind that does not exist.
   assert.throws(() => decodeRequestMessage(new Uint8Array([9, 0, 0])), /not a request message/);
-  assert.throws(() => decodeRequestMessage(new Uint8Array([1, 7, 0])), /not a request message/);
+  assert.throws(() => decodeRequestMessage(new Uint8Array([1, 99, 0])), /not a request message/);
   // Trailing bytes are a different message pretending to be this one.
   const grant = encodeRequestMessage({ kind: 'grant', ucan: new Uint8Array([1]), wrappedKey: new Uint8Array([2]) });
   assert.throws(() => decodeRequestMessage(new Uint8Array([...grant, 0])), /trailing bytes/);
+});
+
+test('a joiner with an invite’s seed alone asks for its chain, and is sent it', () => {
+  const ask = { kind: 'chain-ask' as const, key: new Uint8Array(32).fill(3), signature: new Uint8Array(64).fill(4) };
+  const askBack = decodeRequestMessage(encodeRequestMessage(ask)) as typeof ask;
+  assert.deepEqual([askBack.kind, plain(askBack.key), plain(askBack.signature)], ['chain-ask', plain(ask.key), plain(ask.signature)]);
+  const chain = { kind: 'chain' as const, chain: new Uint8Array([5, 6, 7]) };
+  const chainBack = decodeRequestMessage(encodeRequestMessage(chain)) as typeof chain;
+  assert.deepEqual([chainBack.kind, plain(chainBack.chain)], ['chain', [5, 6, 7]]);
+  assert.throws(() => encodeRequestMessage({ ...ask, key: new Uint8Array(31) }), /32-byte key/);
+  assert.throws(() => decodeRequestMessage(new Uint8Array([...encodeRequestMessage(ask), 0])), /32-byte key/);
+  assert.throws(() => encodeRequestMessage({ kind: 'chain', chain: new Uint8Array(0) }), /one chain/);
 });
 
 test('a nonce is 32 bytes on the way in and on the way out', () => {

@@ -77,6 +77,10 @@ import {
   didFromSeed,
   didFromPublicKey,
   keyPairFromSeed,
+  open as openWith,
+  seal as sealWith,
+  sign,
+  verify,
   publicKeyFromDid,
   wrap,
   type RecordKeyPair,
@@ -139,7 +143,9 @@ import {
   requestTopicForRoot,
   createRevocations,
   publishRevocation,
+  chainAskMessage,
   encodeInvite,
+  inviteChainKey,
   INVITE_COMMAND,
   INVITE_SEED_BYTES,
   type InviteToken,
@@ -563,7 +569,20 @@ const CLAIM_TTL_S = 120;
  * invite gives, with the link's chain as its proofs. Made fresh for each admin
  * asked, so none sees it twice.
  */
+/** An invite's chain from the DHT, kept on the invite when found: sealed under a key from the seed, under the invite key. */
+async function lookUpInviteChain(runtime: P2PRuntime, invite: InviteToken): Promise<void> {
+  if (runtime.getSignedRecord === undefined) return;
+  try {
+    const found = await runtime.getSignedRecord(keyPairFromSeed(invite.seed).publicKey);
+    if (found === null || invite.chain !== undefined) return;
+    invite.chain = openWith(found.value, inviteChainKey(invite.seed));
+  } catch {
+    // Not there, or not readable: the device that answers gives the chain instead.
+  }
+}
+
 async function claimInvitation(invite: InviteToken, selfDid: Did, rootDid: Did): Promise<Uint8Array> {
+  if (invite.chain === undefined) throw new Error('an invite is claimed with its chain');
   const key = await principalFromSeed(invite.seed);
   const chain = await readChain(invite.chain);
   const leaf = chain.at(-1)!;
@@ -911,6 +930,7 @@ export class Workspace {
   /** Stops reading which devices answer for the workspace (followAnswering). */
   private stopAnswering: (() => void) | null = null;
   private grantRefresh: ReturnType<typeof setInterval> | null = null;
+  private inviteRefresh: ReturnType<typeof setInterval> | null = null;
   /** The sequence number of the last grant index published. */
   private grantSeq = 0;
   private readonly listeners = new Set<ChangeListener>();
@@ -1042,6 +1062,7 @@ export class Workspace {
             return nonce;
           },
           claimInvite: (invitation, claimer) => this.answerClaim(invitation, claimer),
+          inviteChain: (key, signature, claimer) => this.inviteChainFor(key, signature, claimer),
         grantFor: async (recipientDid, admission) => {
             const envelope = await this.sealAndPersist(recipientDid, admission);
             return { ucan: envelope.ucan, wrappedKey: envelope.wrappedKey };
@@ -1112,6 +1133,9 @@ export class Workspace {
       // A timer must not keep a process alive that is otherwise done.
       (this.grantRefresh as { unref?: () => void }).unref?.();
     }
+    // The chains of invites made here, on the DHT, as the grant records are kept (workspace-protocol#197).
+    this.inviteRefresh = setInterval(() => void this.republishInviteChains().catch(() => {}), GRANT_REFRESH_MS);
+    (this.inviteRefresh as { unref?: () => void }).unref?.();
   }
 
   /**
@@ -1999,6 +2023,16 @@ export class Workspace {
                   channel,
                   name: opts.name,
                   invitation: () => claimInvitation(invite, selfDid, rootDid),
+                  // A link holds the seed alone (workspace-protocol#197): until the DHT or a device gives the chain,
+                  // prove the key to the device answering, and it sends the chain back.
+                  chainAsk: () => {
+                    if (invite.chain !== undefined) return null;
+                    const pair = keyPairFromSeed(invite.seed);
+                    return { key: pair.publicKey, signature: sign(chainAskMessage(selfDid), pair.secretKey) };
+                  },
+                  onChain: (chain) => {
+                    invite.chain ??= chain;
+                  },
                   callbacks: {
                     onGrant: (grant) => {
                       if (grantEnvelope !== null) return;
@@ -2052,6 +2086,9 @@ export class Workspace {
     });
 
     const stopAnswering = followAnswering(runtime, rootDid);
+    // An invite link holds its seed alone (workspace-protocol#197): its chain is looked up on the DHT while
+    // a device to answer is found, and whichever comes first gives it. Nothing waits on the lookup.
+    if (opts.invite !== undefined && opts.invite.chain === undefined) void lookUpInviteChain(runtime, opts.invite);
     try {
       stage('finding-admin');
       const requestTopic = requestTopicForRoot(rootDid);
@@ -3133,7 +3170,48 @@ export class Workspace {
       chain: b4a.toString(chain, 'base64'),
     });
     await this.syncRequestTopic();
-    return { link: `workspace://v1/${this.id}#invite=${encodeInvite({ seed, chain })}`, record };
+    // The link holds the seed alone (workspace-protocol#197). The chain goes on the DHT under the invite key,
+    // sealed with a key from the seed, so a joiner can read its role before any device answers. Not awaited:
+    // a claim is answered from the log whether or not the record is there.
+    this.inviteSeeds.set(delegation.cid, { seed, expiresAt });
+    void this.publishInviteChain(seed, chain).catch(() => {});
+    return { link: `workspace://v1/${this.id}#invite=${encodeInvite({ seed })}`, record };
+  }
+
+  /** The seeds of invites this device made and still publishes, by invite id, until they expire. Kept in memory only. */
+  private readonly inviteSeeds = new Map<string, { seed: Uint8Array; expiresAt: number }>();
+
+  /** Put an invite's chain on the DHT under its key, sealed with a key from its seed. */
+  private async publishInviteChain(seed: Uint8Array, chain: Uint8Array): Promise<void> {
+    if (this.runtime.putSignedRecord === undefined || this.runtime.replicates === false) return;
+    await this.runtime.putSignedRecord(keyPairFromSeed(seed), sealWith(chain, inviteChainKey(seed)), Date.now());
+  }
+
+  /** Publish again the chain of each live invite this device made, as grant records are refreshed. */
+  private async republishInviteChains(): Promise<void> {
+    const state = membership(await systemRecords(this.base));
+    for (const [id, { seed, expiresAt }] of this.inviteSeeds) {
+      const record = state.invites.get(id);
+      if (expiresAt <= Date.now() || record === undefined || state.uninvited.has(id)) {
+        this.inviteSeeds.delete(id);
+        continue;
+      }
+      await this.publishInviteChain(seed, b4a.from(record.chain, 'base64')).catch(() => {});
+    }
+  }
+
+  /**
+   * An invite's chain, for a joiner that proved it holds the invite's key
+   * (a signature over `chainAskMessage` naming the device the connection
+   * proved): from the workspace's record of the invite, so any device that
+   * answers claims gives it, not only the one that made it.
+   */
+  private async inviteChainFor(key: Uint8Array, signature: Uint8Array, claimer: Did): Promise<Uint8Array | null> {
+    if (key.length !== 32 || signature.length !== 64 || !verify(chainAskMessage(claimer), signature, key)) return null;
+    const did = didFromPublicKey(key);
+    await this.base.update();
+    for (const r of membership(await systemRecords(this.base)).invites.values()) if (r.key === did) return b4a.from(r.chain, 'base64');
+    return null;
   }
 
   /**
@@ -4226,6 +4304,10 @@ export class Workspace {
     if (this.grantRefresh !== null) {
       clearInterval(this.grantRefresh);
       this.grantRefresh = null;
+    }
+    if (this.inviteRefresh !== null) {
+      clearInterval(this.inviteRefresh);
+      this.inviteRefresh = null;
     }
     if (this.regrantTimer !== null) {
       clearTimeout(this.regrantTimer);
