@@ -11,6 +11,7 @@
 // identified by an opaque `handle` returned from wsCreate/wsOpen.
 
 import type { Role } from '../base.ts';
+import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 
 export type Hex = string;
 
@@ -221,6 +222,7 @@ export type Method =
   | 'wsListMembers'
   | 'wsGroup'
   | 'wsListGroups'
+  | 'wsForm'
   | 'wsWrite'
   | 'wsEntries'
   | 'wsAuthoredEntries'
@@ -409,6 +411,23 @@ export type Params =
   | { method: 'wsGroup'; handle: string; op: 'create' | 'rename' | 'add' | 'remove' | 'delete' | 'role'; id?: string; name?: string; did?: string; role?: Role | null }
   /** The workspace's groups, from its log. */
   | { method: 'wsListGroups'; handle: string }
+  /**
+   * Forms inside the workspace (see `Workspace.publishForm` and the rest): publish one (`publish`, with `definition`
+   * and `senders`) or take it back (`unpublish`), read it as published (`published`), list what this device may send
+   * to (`forSending`), send an entry (`send`, with `entry`), read the entries on a table (`entries`, with `path`), and
+   * say one became a row (`taken`).
+   */
+  | {
+      method: 'wsForm';
+      handle: string;
+      op: 'publish' | 'unpublish' | 'published' | 'forSending' | 'send' | 'entries' | 'taken';
+      path?: string;
+      form?: string;
+      definition?: Record<string, unknown>;
+      senders?: FormSenders;
+      entry?: Record<string, unknown>;
+      entryId?: string;
+    }
   /** `group`: sealed under that group's key, which only its members hold; the writer must be one. */
   | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string }
   | { method: 'wsEntries'; handle: string }
@@ -667,6 +686,15 @@ export interface WireGroup {
   epoch: number;
   needsEpoch: boolean;
 }
+/** What `wsForm` answers: `published`, `forms`, `entries` or `entry`, by its op. */
+export interface WsFormResult {
+  ok: true;
+  published?: PublishedForm | null;
+  forms?: FormToSend[];
+  entries?: OpenedFormEntry[];
+  entry?: string;
+}
+
 export interface WsListGroupsResult {
   groups: WireGroup[];
 }
