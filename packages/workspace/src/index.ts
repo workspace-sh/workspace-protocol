@@ -569,6 +569,9 @@ const CLAIM_TTL_S = 120;
  * invite gives, with the link's chain as its proofs. Made fresh for each admin
  * asked, so none sees it twice.
  */
+/** How long a joiner holding an invite's seed alone waits for a device to answer before looking the chain up on the DHT. */
+const INVITE_CHAIN_LOOKUP_AFTER_MS = 3_000;
+
 /** An invite's chain from the DHT, kept on the invite when found: sealed under a key from the seed, under the invite key. */
 async function lookUpInviteChain(runtime: P2PRuntime, invite: InviteToken): Promise<void> {
   if (runtime.getSignedRecord === undefined) return;
@@ -2086,9 +2089,18 @@ export class Workspace {
     });
 
     const stopAnswering = followAnswering(runtime, rootDid);
-    // An invite link holds its seed alone (workspace-protocol#197): its chain is looked up on the DHT while
-    // a device to answer is found, and whichever comes first gives it. Nothing waits on the lookup.
-    if (opts.invite !== undefined && opts.invite.chain === undefined) void lookUpInviteChain(runtime, opts.invite);
+    // An invite link holds its seed alone (workspace-protocol#197). A device that answers gives the chain;
+    // when none has within a few seconds, it is looked up on the DHT too, so the invite can be read while
+    // waiting. Not at once: a lookup beside finding a device to answer slowed joining (about 0.4 s on a
+    // local testnet), and nothing waits on it.
+    const invite = opts.invite;
+    const lookUpLater =
+      invite !== undefined && invite.chain === undefined
+        ? setTimeout(() => {
+            if (invite.chain === undefined && grantEnvelope === null) void lookUpInviteChain(runtime, invite);
+          }, INVITE_CHAIN_LOOKUP_AFTER_MS)
+        : null;
+    (lookUpLater as { unref?: () => void } | null)?.unref?.();
     try {
       stage('finding-admin');
       const requestTopic = requestTopicForRoot(rootDid);
@@ -2167,6 +2179,7 @@ export class Workspace {
       const opened = await openWorkspaceLogs(runtime, manifest, consumed.key, false, opts.identitySeed);
       await revoked.follow(opened.keyDeliveryLog, rootDid);
 
+      if (lookUpLater !== null) clearTimeout(lookUpLater);
       stopAnswering();
       const ws = new Workspace({
         runtime,
@@ -2194,6 +2207,7 @@ export class Workspace {
       await ws.learnRole();
       return ws;
     } catch (e) {
+      if (lookUpLater !== null) clearTimeout(lookUpLater);
       stopAnswering();
       await runtime.close().catch(() => {});
       throw e;
