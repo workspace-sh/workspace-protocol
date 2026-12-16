@@ -122,7 +122,9 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     throw new ShareUnavailable('unreadable', (error as Error).message);
   }
   const now = opts.now ?? Date.now;
-  if (link.expiresAt !== null && now() >= link.expiresAt) throw new ShareUnavailable('expired', WORDS.expired);
+  const ends = () => link.expiresAt ?? null;
+  const endsBy = ends();
+  if (endsBy !== null && now() >= endsBy) throw new ShareUnavailable('expired', WORDS.expired);
   const keyPair = keyPairFromSeed(link.guestSeed);
 
   const changedListeners = new Set<(path: string) => void>();
@@ -134,7 +136,8 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   let closedWith: ClosedReason | null = null;
   let leaving = false;
   let counter = 0;
-  let access: Access = link.access;
+  // Until the sharing device says, from a short link (workspace-protocol#197): the least a link gives.
+  let access: Access = link.access ?? 'view';
   // What this page last read or wrote of each file, whole: a write says it
   // was made to that, so the sharing device saves it as an edit made to that
   // version, and keeps both when another was saved in between.
@@ -143,6 +146,7 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   /** Whether the device on the other end proved it is a member that may do what this link gives. */
   async function isMember(key: Uint8Array, proof: Uint8Array): Promise<boolean> {
     try {
+      if (link.grant === undefined) return false;
       const { rootDid, access: given } = await readGuestGrant(link.grant, link.guestSeed);
       const cmd = given === 'edit' ? SHARE_EDIT : SHARE_READ;
       return (await checkMember(proof, { peer: didFromPublicKey(key) as Did, rootDid, cmd, now: now() })).ok;
@@ -199,6 +203,22 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
         } catch {
           return conn.destroy();
         }
+        // What a short link leaves out, sent by the device serving it to this guest's key: the grant must be this link's.
+        if (header.t === 'link' && !ready && link.grant === undefined) {
+          const grant = new Uint8Array(data);
+          void readGuestGrant(grant, link.guestSeed).then(
+            ({ access: given }) => {
+              link.grant = grant;
+              if (Array.isArray(header.paths) && header.paths.every((p) => typeof p === 'string')) link.paths = header.paths as string[];
+              link.access = given;
+              access = given;
+              link.expiresAt = typeof header.expiresAt === 'number' ? header.expiresAt : null;
+              hello();
+            },
+            () => conn.destroy(),
+          );
+          return;
+        }
         if (header.t === 'ready' && !ready) {
           const begin = () => {
             ready = true;
@@ -253,12 +273,17 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
       conn.on('error', () => {});
       channel.open();
       // Hello is the grant used once: an invocation to list the share.
-      void guestRequest({ grant: link.grant, guestSeed: link.guestSeed, share: link.id, op: 'list', path: '' }).then(
-        (invocation) => message.send(frame({ t: 'hello', id: link.id }, invocation)),
-        // A grant that isn't this link's own still says hello, with nothing, so
-        // the sharing device answers it as it answers any grant it refuses.
-        () => message.send(frame({ t: 'hello', id: link.id }, new Uint8Array(0))),
-      );
+      function hello(): void {
+        void guestRequest({ grant: link.grant!, guestSeed: link.guestSeed, share: link.id, op: 'list', path: '' }).then(
+          (invocation) => message.send(frame({ t: 'hello', id: link.id }, invocation)),
+          // A grant that isn't this link's own still says hello, with nothing, so
+          // the sharing device answers it as it answers any grant it refuses.
+          () => message.send(frame({ t: 'hello', id: link.id }, new Uint8Array(0))),
+        );
+      }
+      // A short link holds no grant: ask the device it met for it first.
+      if (link.grant === undefined) message.send(frame({ t: 'link?', id: link.id }));
+      else hello();
     });
   }
 
@@ -308,7 +333,8 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     let delay = 1_000;
     for (;;) {
       if (closedWith || leaving) return;
-      if (link.expiresAt !== null && now() >= link.expiresAt) return finish('expired');
+      const until = ends();
+      if (until !== null && now() >= until) return finish('expired');
       try {
         const session = await open(opts.reconnectMs ?? 20_000);
         if (closedWith || leaving) return void session.conn.destroy();
@@ -327,7 +353,7 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     }
   }
 
-  const untilExpiry = link.expiresAt === null ? null : link.expiresAt - now();
+  const untilExpiry = ends() === null ? null : ends()! - now();
   const expiryTimer = setTimeout(
     () => {
       finish('expired');
@@ -343,7 +369,7 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
     const n = ++counter;
     // Each request is an invocation of its command for the path it names, signed by this guest's key.
     const named = String(op === 'rename' ? args.from : args.path);
-    const invocation = await guestRequest({ grant: link.grant, guestSeed: link.guestSeed, share: link.id, op, path: named });
+    const invocation = await guestRequest({ grant: link.grant!, guestSeed: link.guestSeed, share: link.id, op, path: named });
     const inv = b4a.toString(invocation, 'base64');
     return new Promise((resolve, reject) => {
       session.pending.set(n, { resolve, reject });

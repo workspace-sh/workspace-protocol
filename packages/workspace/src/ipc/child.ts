@@ -322,7 +322,7 @@ export class WorkspaceChild {
         if (sharing?.serve === undefined) continue;
         served.set(
           link.id,
-          sharing.serve({ id: link.id, guest: link.guest as Did, paths: [link.path, ...(link.also ?? [])], access: link.access, expiresAt: link.expiresAt, meet: link.meet }),
+          sharing.serve({ id: link.id, guest: link.guest as Did, paths: [link.path, ...(link.also ?? [])], access: link.access, expiresAt: link.expiresAt, meet: link.meet, ...(link.grant ? { grant: b4a.from(link.grant, 'base64') } : {}) }),
         );
       }
       for (const [id, stop] of served) {

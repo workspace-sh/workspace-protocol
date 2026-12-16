@@ -27,6 +27,7 @@ import {
   SHARE_READ,
   encodeFormLink,
   encodeShareLink,
+  meetOf,
   formChecker,
   guestSeedFor,
   issueFormGrant,
@@ -151,6 +152,8 @@ export interface RecordedShare {
   expiresAt: number | null;
   /** Where its guest looks for a member at the relay: 64 hex characters. */
   meet: string;
+  /** The guest's grant, from the record: sent to a guest whose short link carries none (workspace-protocol#197). */
+  grant?: Uint8Array;
 }
 
 export interface Share {
@@ -283,8 +286,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     const guestSeed = guestSeedFor(opts.seed, id);
     const guestKey = keyPairFromSeed(guestSeed).publicKey;
     const guest = didFromPublicKey(guestKey) as Did;
-    // Where any member waits for this guest at the relay (workspace#1088).
-    const meet = random(32);
+    // Where any member waits for this guest at the relay (workspace#1088): from the guest's seed, so the link needn't carry it.
+    const meet = meetOf(guestSeed);
     const meetKey = b4a.toString(meet, 'hex');
     const grant = await issueGuestGrant({
       member: principal,
@@ -380,6 +383,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           access: spec.access,
           rootDid,
           guest,
+          // What a short link leaves out, sent to its guest once met (workspace-protocol#197).
+          grant,
+          expiresAt: spec.expiresAt,
           ...(opts.isRevoked ? { isRevoked: opts.isRevoked } : {}),
           isOn: () => on && !closed,
           ...(opts.save ? { save: opts.save } : {}),
@@ -485,6 +491,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           access: recorded.access,
           rootDid,
           guest: recorded.guest,
+          ...(recorded.grant ? { grant: recorded.grant } : {}),
+          expiresAt: recorded.expiresAt,
           ...(opts.isRevoked ? { isRevoked: opts.isRevoked } : {}),
           isOn: () => on && !closed,
           ...(opts.save ? { save: opts.save } : {}),
@@ -503,22 +511,13 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   function linkAgain(recorded: RecordedShare & { grant: Uint8Array }): string | null {
     const guestSeed = guestSeedFor(opts.seed, recorded.id);
     if (didFromPublicKey(keyPairFromSeed(guestSeed).publicKey) !== recorded.guest) return null;
-    return encodeShareLink({
-      relay: opts.relay,
-      sharer: keyPair.publicKey,
-      guestSeed,
-      grant: recorded.grant,
-      id: recorded.id,
-      paths: [...new ShareScope(recorded.paths).paths],
-      access: recorded.access,
-      expiresAt: recorded.expiresAt,
-      meet: b4a.from(recorded.meet, 'hex') as Uint8Array,
-    });
+    return encodeShareLink({ relay: opts.relay, sharer: keyPair.publicKey, guestSeed, id: recorded.id });
   }
 
   const formFragment = (recorded: RecordedForm, guestSeed: Uint8Array): { link: FormLink; fragment: string } => {
     const link: FormLink = {
       relay: opts.relay,
+      root: publicKeyOf(rootDid),
       guestSeed,
       grant: recorded.grant,
       id: recorded.id,
@@ -547,7 +546,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       path: new ShareScope([spec.path]).paths[0]!,
       view: spec.view,
       expiresAt: spec.expiresAt,
-      meet: b4a.toString(random(32), 'hex'),
+      // Where members serving it wait for visitors: from the link's seed, so the link needn't carry it.
+      meet: b4a.toString(meetOf(guestSeed), 'hex'),
       grant,
     };
     return { ...recorded, ...formFragment(recorded, guestSeed) };
@@ -624,6 +624,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
               proof: shown,
               host,
               isOn: () => on,
+              grant: recorded.grant,
+              expiresAt: recorded.expiresAt,
               ...(opts.formTimings ? { timings: opts.formTimings } : {}),
               now,
             });
