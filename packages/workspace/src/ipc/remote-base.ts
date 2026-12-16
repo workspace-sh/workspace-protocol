@@ -553,6 +553,11 @@ export class RemoteWorkspace {
     return ((await this.rpc({ method: 'wsForm', handle: this.handle, op: 'published', path, form })) as WsFormResult).published ?? null;
   }
 
+  /** Every form published in the workspace now. */
+  async publishedForms(): Promise<PublishedForm[]> {
+    return ((await this.rpc({ method: 'wsForm', handle: this.handle, op: 'all' })) as WsFormResult).all ?? [];
+  }
+
   /** The forms this device's member may send to. */
   async formsFor(): Promise<FormToSend[]> {
     return ((await this.rpc({ method: 'wsForm', handle: this.handle, op: 'forSending' })) as WsFormResult).forms ?? [];

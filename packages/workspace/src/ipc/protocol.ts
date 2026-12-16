@@ -420,7 +420,7 @@ export type Params =
   | {
       method: 'wsForm';
       handle: string;
-      op: 'publish' | 'unpublish' | 'published' | 'forSending' | 'send' | 'entries' | 'taken';
+      op: 'publish' | 'unpublish' | 'published' | 'all' | 'forSending' | 'send' | 'entries' | 'taken';
       path?: string;
       form?: string;
       definition?: Record<string, unknown>;
@@ -690,6 +690,8 @@ export interface WireGroup {
 export interface WsFormResult {
   ok: true;
   published?: PublishedForm | null;
+  /** `all`: every form published now. */
+  all?: PublishedForm[];
   forms?: FormToSend[];
   entries?: OpenedFormEntry[];
   entry?: string;

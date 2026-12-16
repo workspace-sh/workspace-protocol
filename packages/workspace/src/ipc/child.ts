@@ -829,6 +829,7 @@ export class WorkspaceChild {
           return v;
         };
         if (params.op === 'forSending') return { ok: true, forms: await ws.formsFor() } satisfies WsFormResult;
+        if (params.op === 'all') return { ok: true, all: await ws.publishedForms() } satisfies WsFormResult;
         const path = need(params.path, 'a path');
         if (params.op === 'entries') return { ok: true, entries: await ws.formEntries(path) } satisfies WsFormResult;
         const form = need(params.form, 'a form');
