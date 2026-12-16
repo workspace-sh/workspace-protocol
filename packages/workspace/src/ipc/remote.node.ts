@@ -6,7 +6,7 @@
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { NodeTransport } from '@workspace.sh/p2p-runtime/ipc';
-import { RemoteWorkspace } from './remote-base.ts';
+import { RemoteOwnSharing, RemoteWorkspace } from './remote-base.ts';
 import type { BootstrapNode, WireGrant } from './protocol.ts';
 import type { AskStage, JoinStage } from '../types.ts';
 
@@ -199,4 +199,23 @@ function bytesToHex(b: Uint8Array): string {
   return s;
 }
 
-export { RemoteWorkspace };
+export interface RemoteOwnSharingOptions {
+  /** This device's identity seed: the root of what it shares outside a workspace. */
+  identitySeed: Uint8Array;
+  nodeBin?: string;
+  childScriptPath?: string;
+}
+
+/**
+ * A child for live share outside any workspace (#186 § 7): it holds links
+ * only, served from this device as its own root while it runs.
+ */
+export function startOwnSharing(opts: RemoteOwnSharingOptions): RemoteOwnSharing {
+  const transport = new NodeTransport({
+    nodeBin: opts.nodeBin,
+    scriptPath: opts.childScriptPath ?? DEFAULT_CHILD_SCRIPT,
+  });
+  return new RemoteOwnSharing(transport, bytesToHex(opts.identitySeed));
+}
+
+export { RemoteOwnSharing, RemoteWorkspace };

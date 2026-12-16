@@ -243,6 +243,7 @@ export type Method =
   | 'wsStatus'
   | 'wsClose'
   | 'wsShare'
+  | 'ownShare'
   | 'wsShareRevoke'
   | 'wsShareSaved'
   | 'wsShareChanged'
@@ -459,6 +460,24 @@ export type Params =
       with?: string[];
       access: 'view' | 'edit';
       /** Milliseconds since epoch, or null for no end. */
+      expiresAt: number | null;
+      relay?: string;
+    }
+  /**
+   * Share a file or folder that is in no workspace, live, from this device as
+   * its own root (#186 § 7): no log, no membership, the guest's grant
+   * delegated by this device directly. Served only while this child runs;
+   * nothing records the link but the app. `folder` is the folder the link is
+   * made from (a file's own folder), `path` absolute and inside it. A guest's
+   * save is written to the file as it is. Turned off with `wsShareRevoke`.
+   */
+  | {
+      method: 'ownShare';
+      folder: string;
+      identitySeedHex: Hex;
+      path: string;
+      with?: string[];
+      access: 'view' | 'edit';
       expiresAt: number | null;
       relay?: string;
     }

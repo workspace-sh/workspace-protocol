@@ -86,14 +86,18 @@ import type {
  */
 export type StartSharing = (opts: {
   seed: Uint8Array;
-  /** The workspace's root DID, and this device's membership from it: a guest's grant extends it. */
-  rootDid: Did;
-  membership(): Uint8Array | Promise<Uint8Array>;
+  /**
+   * The workspace's root DID, and this device's membership from it: a guest's
+   * grant extends it. Both absent for a share outside a workspace: this
+   * device is then the root of what it shares (#186 § 7).
+   */
+  rootDid?: Did;
+  membership?(): Uint8Array | Promise<Uint8Array>;
   isRevoked?(cid: string): boolean;
   relay: string;
   folder: string;
-  /** Save a guest's write as this device's edit: `path` relative to `folder`. */
-  save(path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void>;
+  /** Save a guest's write as this device's edit: `path` relative to `folder`. Absent, it is written to the file as it is. */
+  save?(path: string, bytes: Uint8Array, basedOn: Uint8Array | null): Promise<void>;
   /** How many of the workspace's devices are online now, this one included. */
   online?(): number;
   /** What answers for forms: paths relative to `folder`. */
@@ -221,6 +225,8 @@ export class WorkspaceChild {
    * its links.
    */
   private sharings = new Map<string, HeldSharing>();
+  /** Sharing outside any workspace, from this device as its own root, by folder and identity (#186 § 7). */
+  private ownSharings = new Map<string, { folder: string; sharing: Promise<ChildSharing> }>();
   /** Live shares, by id. */
   private shares = new Map<string, { revoke(): void; revocations(): Promise<Uint8Array[]>; handle: string }>();
   /** Guests' saves waiting for the app's answer, by `saveId`. */
@@ -492,8 +498,9 @@ export class WorkspaceChild {
     for (const handle of [...this.memberServing.keys()]) this.stopMembersLinks(handle);
     for (const handle of [...this.formServing.keys()]) this.stopForms(handle);
     // Guests see the sharer go offline.
-    const sharings = [...this.sharings.values()];
+    const sharings = [...this.sharings.values(), ...this.ownSharings.values()];
     this.sharings.clear();
+    this.ownSharings.clear();
     this.shares.clear();
     await Promise.all(sharings.map((s) => s.sharing.then((x) => x.close()).catch(() => {})));
     for (const stop of this.watchers.values()) stop();
@@ -999,6 +1006,31 @@ export class WorkspaceChild {
           });
         return { id: share.id, fragment: share.fragment } satisfies WsShareResult;
       }
+      case 'ownShare': {
+        const startSharing = this.startSharing;
+        if (!startSharing) throw new Error('live share is not available here');
+        const relay = params.relay ?? this.relays[0];
+        if (!relay) throw new Error('live share needs a relay, and none is set');
+        const folder = params.folder.replace(/\/+$/, '');
+        const inFolder = (path: string) => {
+          if (!path.startsWith(folder + '/')) throw new Error(`${path} is not in ${folder}`);
+          return path.slice(folder.length + 1);
+        };
+        const paths = [inFolder(params.path), ...(params.with ?? []).map(inFolder)];
+        if (paths.some((p) => p.replace(/\/+$/, '') === '')) throw new Error('a link is for a file or a folder in the folder, not the folder it is made from');
+        const key = heldKey(folder, params.identitySeedHex, relay);
+        let own = this.ownSharings.get(key);
+        if (!own) {
+          // No rootDid, no membership: this device is the root of what it shares, and no log records it.
+          const sharing = startSharing({ seed: hexToBytes(params.identitySeedHex), relay, folder });
+          own = { folder, sharing };
+          sharing.catch(() => this.ownSharings.delete(key));
+          this.ownSharings.set(key, own);
+        }
+        const share = await (await own.sharing).share({ paths, access: params.access, expiresAt: params.expiresAt });
+        this.shares.set(share.id, { revoke: () => share.revoke(), revocations: () => share.revocations(), handle: '' });
+        return { id: share.id, fragment: share.fragment } satisfies WsShareResult;
+      }
       case 'wsShareForm': {
         const ws = this.require(params.handle);
         const startSharing = this.startSharing;
@@ -1077,7 +1109,7 @@ export class WorkspaceChild {
         return {};
       }
       case 'wsShareChanged': {
-        for (const held of this.sharings.values()) {
+        for (const held of [...this.sharings.values(), ...this.ownSharings.values()]) {
           if (!params.path.startsWith(held.folder + '/')) continue;
           const path = params.path.slice(held.folder.length + 1);
           held.sharing.then((s) => s.changed(path)).catch(() => {});
@@ -1085,7 +1117,7 @@ export class WorkspaceChild {
         return {};
       }
       case 'wsShareMoved': {
-        for (const held of this.sharings.values()) {
+        for (const held of [...this.sharings.values(), ...this.ownSharings.values()]) {
           if (!params.from.startsWith(held.folder + '/') || !params.to.startsWith(held.folder + '/')) continue;
           const from = params.from.slice(held.folder.length + 1);
           const to = params.to.slice(held.folder.length + 1);
