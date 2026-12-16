@@ -180,6 +180,9 @@ grant covers, signed by the device using it, carrying the chain as proofs:
 | `/workspace/files/edit/join` | `{base, writerKey, blobs?}` | Collaborator, Manager, Admin |
 | `/workspace/files/read/form` | `{share}` | a form link |
 | `/workspace/files/edit/add` | `{share, entry, digest}` | a form link, through the visitor's own key |
+| `/workspace/files/share/form` | `{path, form, definition, senders, sealer, at}` to publish a form; `{path, form, unpublish, at}` to take it back | whoever manages the table's path, as the log says ([Forms](#forms)) |
+| `/workspace/files/submit` | `{path, form, entry, digest, sealer, at}` | a form's senders, as its record names them |
+| `/workspace/files/edit/take` | `{path, form, entry}` | whoever edits the table's path |
 | `/workspace/files/share` | `{share, scope, access, guest, expiresAt, updatedAt, meet?, grant?}` to record a link; `{share, updatedAt, revoke}` to turn it off | Collaborator, Manager, Admin |
 | `/workspace/manage/members/add`, `/role`, `/invite` | `{did, role?}`; an admission on an invite names it too (`invite`), so every device counts its uses. An `invite` record carries the invite's chain, its own authority | Manager, Admin, up to its own role |
 | `/workspace/manage/members/remove` | `{did, at}`: the `remove` record every member's gate refuses the device on | Manager, Admin, up to its own role |
@@ -352,6 +355,55 @@ a person can see a cell is whether they can see its row and its column.
 - **A form's answers** are rows of its table, read by the Owner, the Admins,
   and any group given the table. The member who made the form reads them only
   through such a role, not because they made it.
+
+### Forms
+
+A table's form view can be published to the workspace's members, so that
+members who can't read the table send it entries (workspace-protocol#166).
+Decided 16 Dec 2026 (maintainer decision).
+
+- **Publishing.** A `form` record, an invocation of
+  `/workspace/files/share/form`, from someone who manages the table's path
+  (the Owner, an Admin, a Manager, or a Manager given the path). It carries
+  the form's definition (the `.table` library's FormDefinition, which a
+  sender draws and checks without the table), who may send (all members,
+  groups, or members by DID), and the form's sealing key. The record is
+  plain inside the log, which `K0` encrypts as a whole: every member reads
+  the form, members admitted to a path alone included, and nobody else.
+  Published again, it replaces what it said; `unpublish` takes it back.
+- **Who may send** is decided from the record, as the log stands when an
+  entry is applied, the way what a group gives is: no delegation is issued
+  to each sender, so a form for all members or a group follows who is in
+  them.
+- **The sealing key** is an Ed25519 key pair made for the form, at one epoch
+  of the key that covers the table's path. Entries are wrapped to its public
+  half; its seed is sealed under that covering key, so exactly the table's
+  readers open entries. Published after the covering key has moved on
+  (someone left), the form gets a new pair; readers keep the old ones.
+- **An entry** is a `form-entry` record: the sender's own invocation of
+  `/workspace/files/submit`, naming the form, the entry's id, the time it
+  says it was made, the sealer, and the digest of what is sealed, which
+  travels beside it (the entry's key wrapped to the sealer, and the entry
+  sealed under it). A sender needn't write to the workspace: a Viewer's
+  device appends it optimistically, and `apply` acknowledges it. `apply`
+  keeps it only when the form is published, the sender is one of its
+  senders, the sealer is one the form has had, the digest matches, the time
+  is before the form closes, the id is new, and, for a form that takes one
+  entry per member, the member has sent none. The sender can't read it back.
+- **Closing.** `apply` reads no clock, so `closes` is checked against the
+  time the entry says it was made, which its sender signs and could set
+  early. A form taken back is closed for good, in the log's order. A device
+  that takes entries notes when it first saw each, and holds one first seen
+  after the form closed rather than adding it.
+- **Becoming a row.** A device that reads and edits the table opens each
+  entry, checks it against the form with the `.table` library (no fields the
+  form doesn't ask, the right types and limits), and adds it as a row whose
+  id is the entry's. A `form-taken` record, an invocation of
+  `/workspace/files/edit/take` from someone who edits the table's path, says
+  so, and other devices don't add it again. An entry that fails the check is
+  held, as entries from outside are.
+- **Not yet:** a sender changing or taking back an entry, and members'
+  views limited to some columns.
 
 ### Members
 
@@ -619,6 +671,11 @@ As of 7 Dec 2026 (workspace-protocol#141), in `packages/workspace` and
   refuses the device, and those it vouched for, and ends their open
   connections as the record reaches it, and their writes stop counting. The
   Owner's device also revokes the person's delegations (`/ucan/revoke`).
+- Forms inside the workspace ([Forms](#forms), 16 Dec 2026): `publishForm`,
+  `unpublishForm`, `publishedForm`, `formsFor`, `sendFormEntry`,
+  `formEntries` and `entryTaken` in the SDK and over IPC (`wsForm`), with
+  `apply`'s checks on publishing, sending and taking an entry.
+
 
 ## Order of work
 
