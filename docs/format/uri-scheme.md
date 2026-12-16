@@ -78,9 +78,17 @@ The version is in the path (not the scheme, not a query string) so it survives U
 
 ---
 
-## The workspace identifier — multibase pubkey
+## The workspace identifier — the root key
 
-The workspace's root DID, encoded in multibase form (the `z6Mk…` shape used by `did:key`):
+**In a link** (decided 16 Dec 2026, workspace-protocol#59): the root's 32-byte ed25519 public key in z-base-32, 52 characters, one lowercase alphabet a person can read aloud and retype, as an invite's seed is written:
+
+```
+workspace://v1/tkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy
+```
+
+A link written before, with the `z6Mk…` id below, still reads; it is written anew in z-base-32. The codec is `@workspace.sh/workspace/link-id`, with no crypto, so a link parser can import it anywhere.
+
+**Everywhere else** (logs, manifests, stores, UCAN resources) the identifier is the root DID in multibase form, the `z6Mk…` shape used by `did:key`:
 
 ```
 z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc

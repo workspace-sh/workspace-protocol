@@ -193,7 +193,7 @@ test('a link turned off says so when opened again; one nobody serves is offline'
   // A grant from one share presented on another is refused.
   const a = await s.share({ paths: ['notes'], access: 'edit', expiresAt: null });
   const b = await s.share({ paths: ['notes'], access: 'view', expiresAt: null });
-  const forged = { ...decodeShareLink(b.fragment), grant: decodeShareLink(a.fragment).grant };
+  const forged = { ...decodeShareLink(b.fragment), grant: a.grant };
   await assert.rejects(connect(forged, opts), (e: unknown) => e instanceof ShareUnavailable && e.reason === 'revoked');
   a.revoke();
   b.revoke();
