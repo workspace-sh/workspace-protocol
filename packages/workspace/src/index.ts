@@ -3571,7 +3571,10 @@ export class Workspace {
     const same = now?.t === 'form' && now.sealer.under.id === covering.ref.id && now.sealer.under.epoch === covering.ref.epoch;
     const sealer = same ? now.sealer : newSealer(randomBytesOf, covering);
     const at = Date.now();
-    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, FORM_PUBLISH, { path: input.path, form: input.form, definition: input.definition, senders: input.senders, sealer, at });
+    // As JSON carries it: an invocation's arguments hold no `undefined`.
+    const definition = JSON.parse(JSON.stringify(input.definition)) as Record<string, unknown>;
+    const senders = JSON.parse(JSON.stringify(input.senders)) as FormSenders;
+    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, FORM_PUBLISH, { path: input.path, form: input.form, definition, senders, sealer, at });
     await appendManaging(this.base, { t: 'form', ucan, ...(self ? { self } : {}) });
     await this.base.update();
     const after = formsIn(await this.formRecords()).get(formKey(input.path, input.form));
