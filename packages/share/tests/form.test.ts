@@ -91,7 +91,8 @@ async function published(over: Partial<SharingOptions> = {}, expiresAt: number |
   const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt });
   const serving = (await ann.serveForm(made)) as ServingForm;
   assert.ok(serving);
-  return { t, ann, made, serving, link: decodeFormLink(made.fragment) };
+  // The link as made, grant and all: these tests drive the protocol by hand, past where a short link fetches it.
+  return { t, ann, made, serving, link: { ...decodeFormLink(made.fragment), grant: made.grant, expiresAt: made.expiresAt } };
 }
 
 const opts = { timeoutMs: 8_000 };
@@ -129,7 +130,7 @@ async function raw(link: FormLink, keySeed: Uint8Array, protocol: string = FORM_
 
 /** Says hello properly, and hears the member prove itself. */
 async function letIn(link: FormLink, visitor: Uint8Array | null) {
-  const asker = visitor === null ? await asLink(link.grant, link.guestSeed) : await asVisitor({ ...link, share: link.id, visitorSeed: visitor });
+  const asker = visitor === null ? await asLink(link.grant!, link.guestSeed) : await asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, share: link.id, visitorSeed: visitor });
   const one = await raw(link, visitor ?? link.guestSeed);
   const answer = one.next();
   one.send({ t: 'hello' }, helloOf(asker));
@@ -288,7 +289,7 @@ test('a form link asks for nothing else: no listing, reading, writing or renamin
   }
   // The share protocol isn't there to be asked.
   const files = await raw(link, link.guestSeed, SHARE_PROTOCOL);
-  files.send({ t: 'hello', id: link.id }, helloOf(await asLink(link.grant, link.guestSeed)));
+  files.send({ t: 'hello', id: link.id }, helloOf(await asLink(link.grant!, link.guestSeed)));
   await wait(400);
   assert.deepEqual(files.heard, []);
   files.close();
@@ -323,13 +324,13 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
 
   assert.deepEqual(frames.map((f) => f.header), [{ t: 'member' }, { t: 'form' }, { t: 'member' }, { t: 'no', reason: 'invalid' }], 'and not one field more');
   assert.equal(text(frames[1]!.data), '{"questions":["Name?"]}');
-  const everything = [...frames.map((f) => text(f.data)), b4a.toString(b4a.from(made.fragment, 'base64url'), 'utf8'), ...containerDecode(link.grant).map((d) => text(d))].join('\n');
+  const everything = [...frames.map((f) => text(f.data)), made.fragment, ...containerDecode(link.grant!).map((d) => text(d))].join('\n');
   for (const secret of [PATH, 'Clients', 'Intake', 'Elsewhere', VIEW, 'private answer', 'first-entry', before.visitor]) {
     assert.equal(everything.includes(secret), false, secret);
   }
   assert.equal(t.rows.size, 1);
   // What it does learn: the root, who made it and who serves it.
-  const named = new Set((await Promise.all(containerDecode(link.grant).map(readDelegation))).flatMap((d) => [d.issuer, d.audience]));
+  const named = new Set((await Promise.all(containerDecode(link.grant!).map(readDelegation))).flatMap((d) => [d.issuer, d.audience]));
   assert.deepEqual([...named].sort(), [didFromSeed(ROOT), didFromSeed(ANN), made.guest].sort());
 });
 
@@ -339,7 +340,7 @@ test('what the application throws, or takes too long over, is never said', async
   const ann = await member(ANN, failing, { formTimings: { answerMs: 300 } });
   const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt: null });
   await ann.serveForm(made);
-  const link = decodeFormLink(made.fragment);
+  const link = { ...decodeFormLink(made.fragment), grant: made.grant, expiresAt: made.expiresAt };
   const one = await letIn(link, null);
   let said = one.next();
   one.send({ t: 'form', inv: b64(await formRequest(one.asker, link.id)) });
@@ -366,12 +367,12 @@ test('a stranger, the relay’s operator, or another holder of the link posing a
   const did = didFromSeed(impostor) as Did;
   const root = didFromSeed(ROOT) as Did;
   const linkKey = await principalFromSeed(link.guestSeed);
-  const grant = await Promise.all(containerDecode(link.grant).map(readDelegation));
+  const grant = await Promise.all(containerDecode(link.grant!).map(readDelegation));
   const toLink = grant.find((d) => d.audience === linkKey.did() && d.cmd === SHARE_ADD)!;
   // Everything somebody with the link could show.
   const proofs: [string, Uint8Array, Uint8Array][] = [
     ['nothing', new Uint8Array(0), impostor],
-    ['the link’s own grant', link.grant, impostor],
+    ['the link’s own grant', link.grant!, impostor],
     ['the member’s chain, which names the member', containerEncode(grant.filter((d) => d.audience !== linkKey.did()).map((d) => d.bytes), 'bytes'), impostor],
     ['the link’s grant, as the link’s key', containerEncode(grant.filter((d) => d !== grant.find((g) => g.audience === linkKey.did() && g.cmd !== SHARE_ADD)).map((d) => d.bytes), 'bytes'), link.guestSeed],
     [

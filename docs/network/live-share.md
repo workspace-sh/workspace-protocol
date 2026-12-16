@@ -42,18 +42,39 @@ workspace's other devices.
 
 ## The link
 
-`<web client>#share=<value>`. The value is base64url JSON holding:
+`<web client>#share=<value>`. The value is binary, written in z-base-32 as an
+invite's seed is (workspace-protocol#197), and holds only what the guest
+needs to reach the share:
 
-- the relay's URL;
-- the sharing device's public key;
+- a version (2) and a kind: files (0) or a form (1);
+- the relay: its number among the relays every app knows, else its address;
+- the sharing device's public key, for files; the workspace root's, for a
+  form;
 - a key seed made for this share's guest;
+- the share's id, 16 bytes.
+
+That is 133 characters on a relay every app knows; with the web client's
+address in front, under 200. Read back, a link must spell its bytes exactly:
+a character added, dropped or changed is not the same link.
+
+What the link no longer carries comes over the relay connection. The meeting
+key (32 bytes where any member waits for this guest at the relay) is
+`SHA-256("workspace share meet\0" ‖ guest seed)`, recorded with the share, so
+both ends derive it. Once met, a guest without its grant sends `link?`. The
+device serving the link answers `link` only to the guest's own key, which the
+connection proves, with:
+
 - the grant: the sharing member's chain from the workspace's root, then its
   delegation to the guest's key of `/workspace/files/read`, and of
-  `/workspace/files/edit` for an edit link. Each names the share's id in its
-  policy (`.share`), and carries the expiry;
-- the meeting key: 32 bytes where any member waits for this guest at the
-  relay;
+  `/workspace/files/edit` for an edit link, each naming the share's id in its
+  policy (`.share`) and carrying the expiry;
 - what the share covers, its access and expiry, for the page to show.
+
+The guest then says hello with that grant, as before. A device that has no
+grant to give, or is asked by another key, drops the connection rather than
+saying the link is off, so the guest tries again and may reach a member that
+has it. A guest not made ready in time lets the connection go and tries
+again, as when nobody answers.
 
 The fragment never reaches a server, the web client's host included. Whoever
 holds the link holds the guest key, so the link is as secret as the access
@@ -280,11 +301,12 @@ grant or the link.
 
 ### The link
 
-`<web client>#share=<value>`, as the others, with `a: "form"`. It holds the
-relay, the link's key seed, the grant, the share's id, the expiry and the
-meeting key. It does not hold the path (`p`) or the sharing device's key (`s`)
-that a view or edit link carries. An older page refuses it, as it knows
-only `view` and `edit`.
+`<web client>#share=<value>`, as the others, of the form kind. It holds the
+relay, the workspace root's public key, the link's key seed and the share's
+id; never the path, or the sharing device's key that a link to files
+carries. A form link is public, so a visitor doesn't take a member's word for
+which workspace it is: the grant it is sent (`link?`, then `link`, with the
+expiry) must lead back to the root its link names.
 
 ### Opening and answering
 

@@ -37,7 +37,8 @@ import {
   type FormAsker,
 } from '../src/share/form-grant.ts';
 import { checkGuestRequest, guestRequest, issueGuestGrant } from '../src/share/grant.ts';
-import { connect, decodeFormLink, decodeShareLink, encodeFormLink, isFormLink, shareUrl } from '../src/share/index.ts';
+import { KNOWN_RELAYS, connect, decodeFormLink, decodeShareLink, encodeFormLink, isFormLink, meetOf, shareUrl } from '../src/share/index.ts';
+import { publicKeyFromDid } from '@workspace.sh/p2p-runtime';
 
 const seed = (n: number) => new Uint8Array(32).fill(n);
 const SHARE = 's1';
@@ -272,14 +273,18 @@ test('a delegation that isn’t the record’s is refused before its policy is e
 
 test('the link holds no path, name, view or device, and each opener refuses the other’s links', async () => {
   const s = await setup();
-  const link = { relay: 'wss://relay.example.com', guestSeed: s.guestSeed, grant: s.grant, id: 'f'.repeat(32), expiresAt: null, meet: seed(4) };
+  const root = publicKeyFromDid(s.root.did() as Parameters<typeof publicKeyFromDid>[0]);
+  const link = { relay: 'wss://relay.example.com', root, guestSeed: s.guestSeed, id: 'f'.repeat(32), meet: meetOf(s.guestSeed) };
   const value = encodeFormLink(link);
-  assert.deepEqual(Object.keys(JSON.parse(Buffer.from(value, 'base64url').toString())).sort(), ['a', 'e', 'g', 'i', 'm', 'r', 't', 'v']);
+  // The relay's address written out, the workspace's root key, the seed and the id: 172 characters here, 133 on a relay every app knows.
+  assert.equal(value.length, 172);
+  assert.equal(encodeFormLink({ ...link, relay: KNOWN_RELAYS[0]! }).length, 133);
   const url = shareUrl('https://example.com/open', link);
   assert.equal(url, `https://example.com/open#share=${value}`);
   for (const text of [value, `#share=${value}`, url]) {
     const back = decodeFormLink(text);
-    assert.deepEqual({ ...back, guestSeed: [...back.guestSeed], grant: [...back.grant], meet: [...back.meet] }, { ...link, guestSeed: [...link.guestSeed], grant: [...link.grant], meet: [...link.meet] });
+    assert.deepEqual([...back.root], [...root]);
+    assert.deepEqual({ ...back, root: [], guestSeed: [...back.guestSeed], meet: [...back.meet] }, { ...link, root: [], guestSeed: [...link.guestSeed], meet: [...link.meet] });
     assert.equal(isFormLink(text), true);
   }
   assert.throws(() => decodeShareLink(value), /opens a form/);

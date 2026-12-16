@@ -1,14 +1,19 @@
 // A share link: everything a browser needs to reach a share, in the part of
 // a URL that never leaves it (the fragment, `#share=…`).
 //
-// It carries the relay to meet at, the sharing device's public key, the
-// guest's own key seed, and the grant the sharing device signed for that
-// guest. Whoever holds the link is the guest, so it is as secret as the
-// access it gives. What the share covers, its access and expiry ride along
-// for the page to show; the sharing device goes by its own record and the
-// grant, never by these.
+// It carries as little as it can (workspace-protocol#197): the relay to meet
+// at, the sharing device's public key (files) or the workspace root's (a
+// form), the guest's own key seed, and the share's id, in binary, written in
+// z-base-32 as an invite's seed is: 133 characters. Whoever holds the
+// link is the guest, so it is as secret as the access it gives. What the
+// share covers, its access and expiry, and the grant the sharing device
+// signed for the guest, come over the relay connection once it is up: the
+// device serving it sends them to the guest's key, which the connection
+// proves. Where members wait for the guest (`meet`) is derived from the seed.
 
 import b4a from 'b4a';
+
+import { sha256 } from '@workspace.sh/p2p-runtime/hash';
 
 import type { Access } from './wire.ts';
 
@@ -19,101 +24,162 @@ export interface ShareLink {
   sharer: Uint8Array;
   /** The guest's key seed: 32 bytes. */
   guestSeed: Uint8Array;
-  /** The guest's grant: a UCAN container, the member's chain and the guest's delegations (./grant.ts). */
-  grant: Uint8Array;
+  /** The share's id: 32 hex characters. */
+  id: string;
+  /** Where any member serving the link waits at the relay for its guest (workspace#1088): derived from the seed. */
+  meet: Uint8Array;
+  /** The guest's grant (a UCAN container, ./grant.ts): sent over the connection, absent until then. */
+  grant?: Uint8Array;
+  /** What the share covers, its access and when it stops working (ms since epoch, or null): sent with the grant. */
+  paths?: string[];
+  access?: Access;
+  expiresAt?: number | null;
+}
+
+/**
+ * A form link (docs/network/live-share.md, "Forms"): the same, with no
+ * sharing device, since any member serves it. It opens for anybody.
+ */
+export interface FormLink {
+  relay: string;
+  /**
+   * The workspace's root public key: 32 bytes. A form link is public, so a
+   * visitor can't take a member's word for which workspace it is: the grant
+   * it is sent must lead back to this root.
+   */
+  root: Uint8Array;
+  /** The link's key seed: 32 bytes. Everybody holding the link has it. */
+  guestSeed: Uint8Array;
   /** The share's id. */
   id: string;
-  /** What the share covers, for the page to show. */
-  paths: string[];
-  access: Access;
-  /** When the link stops working, in milliseconds since epoch, or null for never. */
-  expiresAt: number | null;
-  /**
-   * Where any member serving the link waits at the relay for its guest
-   * (workspace#1088): 32 bytes, as secret as the link, and kept in the
-   * workspace's record of the share so every member knows it. Absent, the
-   * guest meets the sharing device alone.
-   */
-  meet?: Uint8Array;
+  /** Where members serving it wait at the relay: derived from the seed. */
+  meet: Uint8Array;
+  /** A UCAN container: the member's chain, and what the link's key may do (./form-grant.ts). Sent over the connection. */
+  grant?: Uint8Array;
+  /** When the link stops working, in milliseconds since epoch, or null for never. Sent with the grant. */
+  expiresAt?: number | null;
 }
 
 export class ShareLinkError extends Error {}
 
-const b64url = (bytes: Uint8Array) =>
-  b4a.toString(bytes, 'base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const fromB64url = (text: unknown, name: string): Uint8Array => {
-  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/.test(text)) throw new ShareLinkError(`the link's ${name} is not readable`);
-  return new Uint8Array(b4a.from(text.replace(/-/g, '+').replace(/_/g, '/'), 'base64'));
-};
+/** z-base-32, Zooko's alphabet, as an invite is written: no 0, no l, no v, no 2. */
+const ZBASE32 = 'ybndrfg8ejkmcpqxot1uwisza345h769';
+const VERSION = 2;
+const FILES = 0;
+const FORM = 1;
+/** Relays every app knows, by number: a link to one of them names its number, not its address. */
+export const KNOWN_RELAYS: readonly string[] = ['wss://relay.workspace-sh.workers.dev'];
+const MEET_CONTEXT = 'workspace share meet\0';
 
-/** The value that follows `#share=`. */
-export function encodeShareLink(link: ShareLink): string {
-  const body = {
-    v: 1,
-    r: link.relay,
-    s: b64url(link.sharer),
-    g: b64url(link.guestSeed),
-    t: b64url(link.grant),
-    i: link.id,
-    p: link.paths,
-    a: link.access,
-    e: link.expiresAt,
-    ...(link.meet ? { m: b64url(link.meet) } : {}),
-  };
-  return b64url(b4a.from(JSON.stringify(body), 'utf8'));
+function zbase32(bytes: Uint8Array): string {
+  let out = '';
+  let value = 0;
+  let bits = 0;
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += ZBASE32[(value >>> bits) & 31];
+    }
+  }
+  if (bits > 0) out += ZBASE32[(value << (5 - bits)) & 31];
+  return out;
 }
 
-/** A whole URL for a share, on the web client at `base`. */
-export function shareUrl(base: string, link: ShareLink | FormLink): string {
-  return `${base.replace(/#.*$/, '')}#share=${'paths' in link ? encodeShareLink(link) : encodeFormLink(link)}`;
+function fromZbase32(text: string): Uint8Array {
+  const out = new Uint8Array(Math.floor((text.length * 5) / 8));
+  let value = 0;
+  let bits = 0;
+  let at = 0;
+  for (const ch of text) {
+    const i = ZBASE32.indexOf(ch);
+    if (i < 0) throw new ShareLinkError('this is not a share link');
+    value = (value << 5) | i;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out[at++] = (value >>> bits) & 0xff;
+    }
+  }
+  return out;
 }
 
-/**
- * A form link (docs/network/live-share.md, "Forms"): the same value, with
- * access `form`. It opens for anybody, so it doesn't say what the form is in,
- * or which device made it.
- */
-export interface FormLink {
-  relay: string;
-  /** The link's key seed: 32 bytes. Everybody holding the link has it. */
-  guestSeed: Uint8Array;
-  /** A UCAN container: the member's chain, and what the link's key may do (./form-grant.ts). */
-  grant: Uint8Array;
-  /** The share's id. */
-  id: string;
-  /** When the link stops working, in milliseconds since epoch, or null for never. */
-  expiresAt: number | null;
-  /** Where members serving it wait at the relay: 32 bytes. */
-  meet: Uint8Array;
+/** Where members serving a link wait for its guest at the relay: from the guest's seed, so the link needn't carry it. */
+export function meetOf(guestSeed: Uint8Array): Uint8Array {
+  return sha256(b4a.concat([b4a.from(MEET_CONTEXT), guestSeed]));
 }
 
-/** The value that follows `#share=`, for a form. */
-export function encodeFormLink(link: FormLink): string {
-  const body = { v: 1, r: link.relay, g: b64url(link.guestSeed), t: b64url(link.grant), i: link.id, a: 'form', e: link.expiresAt, m: b64url(link.meet) };
-  return b64url(b4a.from(JSON.stringify(body), 'utf8'));
+/** `key`: the sharing device's for files, the workspace root's for a form. */
+function encode(kind: number, relay: string, key: Uint8Array, guestSeed: Uint8Array, id: string): string {
+  if (guestSeed.length !== 32 || key.length !== 32) throw new ShareLinkError('a link’s keys are 32 bytes');
+  if (!/^[0-9a-f]{32}$/.test(id)) throw new ShareLinkError('a share’s id is 32 hex characters');
+  const known = KNOWN_RELAYS.indexOf(relay);
+  const address = known === -1 ? b4a.from(relay, 'utf8') : null;
+  if (address !== null && address.length > 255) throw new ShareLinkError('a relay’s address is too long for a link');
+  const relayPart = address === null ? [known + 1] : [0, address.length, ...address];
+  return zbase32(new Uint8Array([VERSION, kind, ...relayPart, ...key, ...guestSeed, ...b4a.from(id, 'hex')]));
 }
 
-/** The JSON a link carries: the value after `#share=`, or a fragment or whole URL holding one. */
-function bodyOf(text: string): Record<string, unknown> {
+/** The value after `#share=`: from a whole URL, a fragment holding one, or the value itself. */
+function valueOf(text: string): string {
   let value = text.trim();
   const hash = value.indexOf('#');
   if (hash !== -1) value = value.slice(hash + 1);
   const found = value.split('&').find((part) => part.startsWith('share='));
-  if (found) value = found.slice('share='.length);
-  let body: Record<string, unknown>;
-  try {
-    body = JSON.parse(b4a.toString(fromB64url(value, 'body'), 'utf8')) as Record<string, unknown>;
-  } catch {
-    throw new ShareLinkError('this is not a share link');
+  return found ? found.slice('share='.length) : value;
+}
+
+function decode(text: string): { kind: number; relay: string; key: Uint8Array; guestSeed: Uint8Array; id: string } {
+  const value = valueOf(text);
+  const bytes = fromZbase32(value);
+  // One spelling: a character added, dropped or changed is not the same link.
+  if (zbase32(bytes) !== value) throw new ShareLinkError('this is not a share link');
+  if (bytes.length < 3 || bytes[0] !== VERSION || (bytes[1] !== FILES && bytes[1] !== FORM)) throw new ShareLinkError('this is not a share link');
+  const kind = bytes[1]!;
+  let at = 2;
+  let relay: string;
+  if (bytes[at] === 0) {
+    const length = bytes[at + 1] ?? 0;
+    relay = b4a.toString(bytes.subarray(at + 2, at + 2 + length), 'utf8');
+    at += 2 + length;
+  } else {
+    const known = KNOWN_RELAYS[bytes[at]! - 1];
+    if (known === undefined) throw new ShareLinkError("the link's relay is not one this app knows");
+    relay = known;
+    at += 1;
   }
-  if (typeof body !== 'object' || body === null || body.v !== 1) throw new ShareLinkError('this is not a share link');
-  return body;
+  if (!/^wss?:\/\//.test(relay)) throw new ShareLinkError("the link's relay is not readable");
+  const key = bytes.slice(at, at + 32);
+  at += 32;
+  const guestSeed = bytes.slice(at, at + 32);
+  at += 32;
+  const id = b4a.toString(bytes.subarray(at, at + 16), 'hex');
+  at += 16;
+  // Exactly the bytes a link holds: none short, none over, and one spelling.
+  if (key.length !== 32 || guestSeed.length !== 32 || id.length !== 32 || at !== bytes.length) throw new ShareLinkError('this is not a share link');
+  return { kind, relay, key, guestSeed, id };
+}
+
+/** The value that follows `#share=`. */
+export function encodeShareLink(link: Pick<ShareLink, 'relay' | 'sharer' | 'guestSeed' | 'id'>): string {
+  return encode(FILES, link.relay, link.sharer, link.guestSeed, link.id);
+}
+
+/** A whole URL for a share, on the web client at `base`. */
+export function shareUrl(base: string, link: ShareLink | FormLink): string {
+  return `${base.replace(/#.*$/, '')}#share=${'sharer' in link ? encodeShareLink(link) : encodeFormLink(link)}`;
+}
+
+/** The value that follows `#share=`, for a form. */
+export function encodeFormLink(link: Pick<FormLink, 'relay' | 'root' | 'guestSeed' | 'id'>): string {
+  return encode(FORM, link.relay, link.root, link.guestSeed, link.id);
 }
 
 /** Whether a link opens a form (`openForm`) rather than files (`connect`). False for anything that isn't a link. */
 export function isFormLink(text: string): boolean {
   try {
-    return bodyOf(text).a === 'form';
+    return decode(text).kind === FORM;
   } catch {
     return false;
   }
@@ -121,15 +187,9 @@ export function isFormLink(text: string): boolean {
 
 /** Read a form link: the value after `#share=`, or a fragment or whole URL holding one. */
 export function decodeFormLink(text: string): FormLink {
-  const body = bodyOf(text);
-  if (body.a !== 'form') throw new ShareLinkError('this link does not open a form');
-  if (typeof body.r !== 'string' || !/^wss?:\/\//.test(body.r)) throw new ShareLinkError("the link's relay is not readable");
-  const guestSeed = fromB64url(body.g, 'key');
-  const meet = fromB64url(body.m, 'meeting key');
-  if (guestSeed.length !== 32 || meet.length !== 32) throw new ShareLinkError("the link's keys are not readable");
-  if (typeof body.i !== 'string' || body.i === '') throw new ShareLinkError("the link's share is not readable");
-  if (body.e !== null && typeof body.e !== 'number') throw new ShareLinkError("the link's expiry is not readable");
-  return { relay: body.r, guestSeed, grant: fromB64url(body.t, 'grant'), id: body.i, expiresAt: body.e, meet };
+  const link = decode(text);
+  if (link.kind !== FORM) throw new ShareLinkError('this link does not open a form');
+  return { relay: link.relay, root: link.key, guestSeed: link.guestSeed, id: link.id, meet: meetOf(link.guestSeed) };
 }
 
 /**
@@ -137,23 +197,7 @@ export function decodeFormLink(text: string): FormLink {
  * holding one.
  */
 export function decodeShareLink(text: string): ShareLink {
-  const body = bodyOf(text);
-  if (body.a === 'form') throw new ShareLinkError('this link opens a form, not files');
-  const relay = body.r;
-  if (typeof relay !== 'string' || !/^wss?:\/\//.test(relay)) throw new ShareLinkError("the link's relay is not readable");
-  const sharer = fromB64url(body.s, 'sharer');
-  const guestSeed = fromB64url(body.g, 'guest key');
-  if (sharer.length !== 32 || guestSeed.length !== 32) throw new ShareLinkError("the link's keys are not readable");
-  const grant = fromB64url(body.t, 'grant');
-  const id = body.i;
-  if (typeof id !== 'string' || id === '') throw new ShareLinkError("the link's share is not readable");
-  const paths = body.p;
-  if (!Array.isArray(paths) || !paths.every((p) => typeof p === 'string')) throw new ShareLinkError("the link's paths are not readable");
-  const access = body.a;
-  if (access !== 'view' && access !== 'edit') throw new ShareLinkError("the link's access is not readable");
-  const expiresAt = body.e;
-  if (expiresAt !== null && typeof expiresAt !== 'number') throw new ShareLinkError("the link's expiry is not readable");
-  const meet = body.m === undefined ? undefined : fromB64url(body.m, 'meeting key');
-  if (meet !== undefined && meet.length !== 32) throw new ShareLinkError("the link's meeting key is not readable");
-  return { relay, sharer, guestSeed, grant, id, paths: paths as string[], access, expiresAt, ...(meet ? { meet } : {}) };
+  const link = decode(text);
+  if (link.kind !== FILES) throw new ShareLinkError('this link opens a form, not files');
+  return { relay: link.relay, sharer: link.key, guestSeed: link.guestSeed, id: link.id, meet: meetOf(link.guestSeed) };
 }

@@ -314,8 +314,8 @@ test('through a real child, invites are minted, listed and taken back', async ()
     const { link, invite } = await admin.createInvite({ label: 'for a laptop' });
     // The link carries the secret and the record does not — this is the whole
     // property the store is built around, so it is checked over the wire too.
-    // The invite: its key's seed and the delegation to it, in z-base-32.
-    assert.match(link, /^workspace:\/\/v1\/z[^#]+#invite=[ybndrfg8ejkmcpqxot1uwisza345h769]+$/);
+    // The workspace's id and the invite key's seed, each in z-base-32 (workspace-protocol#59, #197).
+    assert.match(link, /^workspace:\/\/v1\/[ybndrfg8ejkmcpqxot1uwisza345h769]{52}#invite=[ybndrfg8ejkmcpqxot1uwisza345h769]{52}$/);
     const secret = link.slice(link.indexOf('#invite=') + '#invite='.length);
     assert.equal(JSON.stringify(invite).includes(secret), false, 'a record carried the secret over the wire');
     assert.equal(invite.usesLeft, 1);

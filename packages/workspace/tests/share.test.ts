@@ -1,37 +1,43 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ShareScope, cleanPath, decodeShareLink, encodeShareLink, shareUrl, type ShareLink } from '../src/share/index.ts';
+import { KNOWN_RELAYS, ShareScope, cleanPath, decodeShareLink, encodeShareLink, meetOf, shareUrl } from '../src/share/index.ts';
 
-const link: ShareLink = {
+// What a short link carries (workspace-protocol#197): the relay, the sharing device's key, the guest's seed and the share's id.
+const link = {
   relay: 'wss://relay.example',
   sharer: new Uint8Array(32).fill(1),
   guestSeed: new Uint8Array(32).fill(2),
-  grant: new Uint8Array([9, 8, 7]),
-  id: 'abc',
-  paths: ['notes', 'plan.md'],
-  access: 'edit',
-  expiresAt: 1_800_000_000_000,
+  id: 'ab'.repeat(16),
 };
 
-test('a share link reads back as it was written, from any of its forms', () => {
+test('a share link reads back as it was written, from any of its forms, and leaves out what comes over the connection', () => {
   const value = encodeShareLink(link);
-  assert.match(value, /^[A-Za-z0-9_-]+$/);
-  for (const form of [value, `share=${value}`, `#share=${value}&doc=notes/a.md`, shareUrl('https://web.example/', link)]) {
+  assert.match(value, /^[ybndrfg8ejkmcpqxot1uwisza345h769]+$/);
+  for (const form of [value, `share=${value}`, `#share=${value}&doc=notes/a.md`, shareUrl('https://web.example/', { ...link, meet: meetOf(link.guestSeed) })]) {
     const back = decodeShareLink(form);
-    assert.deepEqual({ ...back, sharer: [...back.sharer], guestSeed: [...back.guestSeed], grant: [...back.grant] }, {
-      ...link,
-      sharer: [...link.sharer],
-      guestSeed: [...link.guestSeed],
-      grant: [...link.grant],
-    });
+    assert.deepEqual(
+      { relay: back.relay, sharer: [...back.sharer], guestSeed: [...back.guestSeed], id: back.id, meet: [...back.meet] },
+      { relay: link.relay, sharer: [...link.sharer], guestSeed: [...link.guestSeed], id: link.id, meet: [...meetOf(link.guestSeed)] },
+    );
+    assert.equal(back.grant, undefined);
+    assert.equal(back.paths, undefined);
   }
 });
 
+test('a share link on a relay every app knows is 133 characters', () => {
+  const value = encodeShareLink({ ...link, relay: KNOWN_RELAYS[0]! });
+  assert.equal(value.length, 133);
+  assert.equal(decodeShareLink(value).relay, KNOWN_RELAYS[0]);
+});
+
 test('anything that is not a share link is refused', () => {
-  for (const bad of ['', 'share=!!', '#share=e30', encodeShareLink({ ...link, relay: 'http://x' })]) {
-    assert.throws(() => decodeShareLink(bad));
+  const value = encodeShareLink(link);
+  for (const bad of ['', 'share=!!', '#share=e30', value.slice(0, -1), `${value}y`, value.toUpperCase()]) {
+    assert.throws(() => decodeShareLink(bad), bad);
   }
+  assert.throws(() => encodeShareLink({ ...link, id: 'abc' }), /32 hex/);
+  assert.throws(() => decodeShareLink(encodeShareLink({ ...link, relay: 'http://x' })));
 });
 
 test('a path cannot climb out, or into the workspace folder', () => {

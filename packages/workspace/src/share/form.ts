@@ -111,7 +111,9 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
   let rootDid: Did;
   try {
     link = typeof share === 'string' ? decodeFormLink(share) : share;
-    rootDid = await formRoot(link.grant, link.guestSeed);
+    // The workspace the link names, never a member's word for it: a form link is public (workspace-protocol#197).
+    rootDid = didFromPublicKey(link.root) as Did;
+    if (link.grant !== undefined && (await formRoot(link.grant, link.guestSeed)) !== rootDid) throw new Error('a grant for another workspace');
   } catch {
     throw new FormUnavailable('unreadable');
   }
@@ -120,7 +122,11 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
   const visitor = didFromPublicKey(keyPairFromSeed(visitorSeed).publicKey) as Did;
 
   /** One connection, one request. */
-  async function ask(asker: FormAsker, seed: Uint8Array, request: () => Promise<{ header: Header; data?: Uint8Array }>, timeoutMs: number): Promise<Uint8Array> {
+  /**
+   * One connection, one request. A short link holds no grant: the member met is asked for it first, and it
+   * must lead back to the root the link names, before `asker` (which needs it) says hello.
+   */
+  async function ask(asker: () => Promise<FormAsker>, seed: Uint8Array, request: (asker: FormAsker) => Promise<{ header: Header; data?: Uint8Array }>, timeoutMs: number): Promise<Uint8Array> {
     const conn = await meetAt({
       url: link.relay,
       keyPair: keyPairFromSeed(seed),
@@ -152,9 +158,21 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
           receive(bytes).catch(() => fail('offline'));
         },
       });
+      let made: FormAsker | null = null;
+      async function hello(): Promise<void> {
+        made = await asker();
+        message.send(frame({ t: 'hello' }, helloOf(made)));
+      }
       async function receive(bytes: Uint8Array): Promise<void> {
         const { header, data } = unframe(bytes);
         if (header.t === 'no') return fail(FORM_REASONS.find((r) => r === header.reason) ?? 'unavailable');
+        if (header.t === 'link' && link.grant === undefined) {
+          const grant = new Uint8Array(data);
+          if ((await formRoot(grant, link.guestSeed).catch(() => null)) !== rootDid) return fail('offline');
+          link.grant = grant;
+          link.expiresAt = typeof header.expiresAt === 'number' ? header.expiresAt : null;
+          return hello();
+        }
         if (header.t === 'member' && !met) {
           met = true;
           // `/workspace/files/edit`, and not adding: everybody holding the link can show a chain for that.
@@ -166,7 +184,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
           });
           // Not a member: nothing is sent to it, and another connection may find one.
           if (!checked.ok) return fail('offline');
-          const { header: req, data: body } = await request();
+          const { header: req, data: body } = await request(made!);
           asked = req.t;
           message.send(frame(req, body ?? null));
           return;
@@ -177,7 +195,8 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
         fail('offline');
       }
       channel.open();
-      message.send(frame({ t: 'hello' }, helloOf(asker)));
+      if (link.grant === undefined) message.send(frame({ t: 'link?' }));
+      else void hello().catch(() => fail('offline'));
     });
   }
 
@@ -186,7 +205,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
     const until = now() + timeoutMs;
     let pause = 500;
     for (;;) {
-      if (link.expiresAt !== null && now() >= link.expiresAt) throw new FormUnavailable('expired');
+      if (link.expiresAt != null && now() >= link.expiresAt) throw new FormUnavailable('expired');
       try {
         return await once(Math.max(until - now(), 1));
       } catch (error) {
@@ -199,26 +218,29 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
     }
   }
 
-  const questions = await trying(opts.timeoutMs ?? 30_000, async (left) => {
-    const asker = await asLink(link.grant, link.guestSeed);
-    return ask(asker, link.guestSeed, async () => ({ header: { t: 'form', inv: b4a.toString(await formRequest(asker, link.id, now()), 'base64') } }), left);
-  });
+  const questions = await trying(opts.timeoutMs ?? 30_000, async (left) =>
+    ask(
+      () => asLink(link.grant!, link.guestSeed),
+      link.guestSeed,
+      async (asker) => ({ header: { t: 'form', inv: b4a.toString(await formRequest(asker, link.id, now()), 'base64') } }),
+      left,
+    ),
+  );
 
   return {
     questions,
     visitor,
-    expiresAt: link.expiresAt,
+    expiresAt: link.expiresAt ?? null,
     async add(answer, { entry = newEntryId(), timeoutMs = 60_000 } = {}) {
       if (answer.length > MAX_FORM_BYTES) throw new FormUnavailable('invalid', 'This answer is too large to send.');
       if (!ENTRY_ID.test(entry)) throw new Error('an entry’s id is 16 to 64 letters, digits, - or _');
       const bytes = new Uint8Array(answer);
       await trying(timeoutMs, async (left) => {
-        const asker = await asVisitor({ grant: link.grant, guestSeed: link.guestSeed, visitorSeed, share: link.id, now: now() });
-        const request = async () => ({
+        const request = async (asker: FormAsker) => ({
           header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, now()), 'base64') },
           data: bytes,
         });
-        return ask(asker, visitorSeed, request, left);
+        return ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed, share: link.id, now: now() }), visitorSeed, request, left);
       });
       return { entry };
     },

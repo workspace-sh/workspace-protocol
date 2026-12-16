@@ -31,6 +31,10 @@
       "types": "./src/paths.ts",
       "default": "./src/paths.ts"
     },
+    "./link-id": {
+      "types": "./src/link-id.ts",
+      "default": "./src/link-id.ts"
+    },
     "./share": {
       "types": "./src/share/index.ts",
       "default": "./src/share/index.ts"

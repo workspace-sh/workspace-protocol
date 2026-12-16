@@ -43,6 +43,14 @@ export interface ServeFormOptions {
   host: FormHost;
   /** Whether the link is still on here. */
   isOn(): boolean;
+  /**
+   * The link's grant, and when it stops working (ms since epoch, or null):
+   * sent to a visitor whose link carries neither (workspace-protocol#197). A
+   * form link is public, so the grant is too; the visitor checks it leads
+   * back to the root its link names.
+   */
+  grant?: Uint8Array;
+  expiresAt?: number | null;
   timings?: Partial<FormTimings>;
   now?: () => number;
 }
@@ -125,6 +133,9 @@ export function serveForm(opts: ServeFormOptions): ServedForm {
       ({ header, data } = unframe(bytes));
     } catch {
       return end('refused');
+    }
+    if (state === 'hello' && allowed === null && header.t === 'link?' && opts.grant !== undefined) {
+      return send({ t: 'link', expiresAt: opts.expiresAt ?? null }, opts.grant);
     }
     if (state === 'hello' && allowed === null && header.t === 'hello') {
       // Set before anything is awaited: a second hello, or a request sent with it, finds the state moved on.

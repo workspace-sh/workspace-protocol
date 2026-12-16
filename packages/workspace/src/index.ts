@@ -35,6 +35,7 @@ const sodium = sodiumModule as any;
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
 import { appendKey, appendManaging, asFolder, keyRecords, signedOrSelf } from './base.ts';
+import { idOfLinkId, linkIdOf } from './link-id.ts';
 import {
   closesOf,
   entryDigest,
@@ -481,7 +482,9 @@ export function rootDidFromLink(link: string): Did {
   const prefix = 'workspace://v1/';
   const trimmed = link.trim();
   if (!trimmed.startsWith(prefix)) throw new Error(`not a workspace link: ${trimmed}`);
-  const id = trimmed.slice(prefix.length).split(/[/?#]/, 1)[0]!;
+  // The id as links write it (52 z-base-32 characters, link-id.ts), or as they were written before.
+  const id = idOfLinkId(trimmed.slice(prefix.length).split(/[/?#]/, 1)[0]!);
+  if (id === null) throw new Error(`not a workspace link: ${trimmed}`);
   const rootDid = `did:key:${id}` as Did;
   try {
     workspaceIdForRoot(rootDid);
@@ -3189,7 +3192,7 @@ export class Workspace {
     // a claim is answered from the log whether or not the record is there.
     this.inviteSeeds.set(delegation.cid, { seed, expiresAt });
     void this.publishInviteChain(seed, chain).catch(() => {});
-    return { link: `workspace://v1/${this.id}#invite=${encodeInvite({ seed })}`, record };
+    return { link: `workspace://v1/${linkIdOf(this.id)}#invite=${encodeInvite({ seed })}`, record };
   }
 
   /** The seeds of invites this device made and still publishes, by invite id, until they expire. Kept in memory only. */
