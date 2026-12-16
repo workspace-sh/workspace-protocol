@@ -1202,3 +1202,29 @@ test('a device says whose it is with the certificate from that person’s own wo
     });
   });
 });
+
+// PRE-ALPHA SHIM test (branch shim/mint-root-key-once only; not for develop).
+test('shim: a member admitted before the root key existed is given it on the Owner’s next open, and a member never mints', async () => {
+  const { admitMember, keyRecords, systemRecords: records } = await import('../src/base.ts');
+  const createRuntime = makeRuntimeFactory();
+  await withTmp(async (folder) => {
+    const owner = await Workspace.create({ createRuntime, folder, rootSeed: ROOT_SEED });
+    // Admitted in the log alone, as before content keys: no grant delivered, so no box for the root key.
+    const eve = didFromSeed(EVE_SEED);
+    const base = (owner as unknown as { base: Parameters<typeof records>[0] }).base;
+    await admitMember(base, { principal: await principalFromSeed(ROOT_SEED), membership: null }, owner.rootDid, eve);
+    await base.update();
+    const boxedTo = async (b: Parameters<typeof records>[0], did: string) =>
+      keyRecords(await records(b)).some((r) => r.scope.kind === 'root' && r.sealedBy.some((x) => 'to' in x && x.to === did));
+    assert.equal(await boxedTo(base, eve), false, 'no box yet');
+    const keysBefore = keyRecords(await records(base)).length;
+    await owner.close();
+
+    const again = await Workspace.open({ createRuntime, folder, identitySeed: ROOT_SEED, rootSeed: ROOT_SEED });
+    const reopened = (again as unknown as { base: Parameters<typeof records>[0] }).base;
+    assert.equal(await boxedTo(reopened, eve), true, 'given on the Owner’s open');
+    assert.equal(keyRecords(await records(reopened)).filter((r) => r.scope.kind === 'root').map((r) => r.id).filter((v, i, a) => a.indexOf(v) === i).length, 1, 'one root key, never a second');
+    assert.ok(keyRecords(await records(reopened)).length > keysBefore);
+    await again.close();
+  });
+});

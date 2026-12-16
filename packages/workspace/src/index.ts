@@ -2410,11 +2410,43 @@ export class Workspace {
   private async ensureRootKey(): Promise<void> {
     if (this.root === null) return;
     await this.base.update();
-    if (keyRecords(await systemRecords(this.base)).some((r) => r.scope.kind === 'root')) return;
-    const key = randomBytes32();
-    const to = this.rootDid === this.did ? [this.did] : [this.did, this.rootDid];
-    await appendKey(this.base, { principal: this.root, membership: null }, this.rootDid, { scope: ROOT_SCOPE, epoch: 0, id: keyId(key) }, to.map((d) => boxTo(key, d)), true);
-    // Applied now, so its update is over before anyone listens for changes.
+    if (!keyRecords(await systemRecords(this.base)).some((r) => r.scope.kind === 'root')) {
+      const key = randomBytes32();
+      const to = this.rootDid === this.did ? [this.did] : [this.did, this.rootDid];
+      await appendKey(this.base, { principal: this.root, membership: null }, this.rootDid, { scope: ROOT_SCOPE, epoch: 0, id: keyId(key) }, to.map((d) => boxTo(key, d)), true);
+      // Applied now, so its update is over before anyone listens for changes.
+      await this.base.update();
+      this.ring = null;
+    }
+    await this.shimGiveRootKeyToMembers();
+  }
+
+  /**
+   * PRE-ALPHA SHIM, NOT FOR ANY RELEASE: remove before alpha. Lives on the
+   * branch shim/mint-root-key-once only, run once on an Owner's device.
+   *
+   * A workspace made before content keys (#186) has members admitted before
+   * its root key existed. The key reaches a member only with a grant
+   * delivered after it was minted, so those members never get it, and their
+   * writes throw NO_CONTENT_KEY_YET. On the Owner's device, box the root
+   * key's current epoch to every device of a whole-workspace member that has
+   * no box for it. Nothing is minted here beyond what ensureRootKey does.
+   */
+  private async shimGiveRootKeyToMembers(): Promise<void> {
+    if (this.root === null) return;
+    const current = (await this.keyring()).current(ROOT_SCOPE);
+    if (current === null) return;
+    const records = await systemRecords(this.base);
+    const state = membership(records);
+    const boxed = new Set<Did>();
+    for (const r of keyRecords(records)) if (r.id === current.ref.id) for (const b of r.sealedBy) if ('to' in b) boxed.add(b.to);
+    const lacking = [...state.members].filter((did) => {
+      const member = state.via.get(did) ?? did;
+      return did !== this.did && did !== this.rootDid && !boxed.has(did) && !state.removed.has(did) && !state.removed.has(member) && !state.scoped.has(member);
+    });
+    if (lacking.length === 0) return;
+    console.warn(`[workspace] pre-alpha shim: giving the root key to ${lacking.length} member device(s) admitted before it was minted`);
+    await appendKey(this.base, { principal: this.root, membership: null }, this.rootDid, current.ref, lacking.map((d) => boxTo(current.key, d)), false);
     await this.base.update();
     this.ring = null;
   }
