@@ -166,3 +166,47 @@ test('blob chunks are sealed under the content key, and a device without it canâ
   assert.ok(b4a.equals(await contentLog(raw, keys(held)).get(0), chunk));
   await assert.rejects(contentLog(raw, keys(new Keyring())).get(0), /no key/);
 });
+
+// Folders in the record (workspace-protocol#201): an empty folder is an entry
+// naming the folder's own path, ending `/`, and is checked as any write is.
+
+test('a folder entry is kept from a writer of the whole workspace, at the top and nested', async () => {
+  const { admin, device } = await bobWrites();
+  const log = baseDataLog(device);
+  await log.append(sealBlock(entry('folder'), rootRef, contentKey, ['Engineering/']));
+  await log.append(sealBlock(entry('folder'), rootRef, contentKey, ['Engineering/Specs/']));
+  // Removing or renaming one names both ends, as a move of a file does.
+  await log.append(sealBlock(entry('move'), rootRef, contentKey, ['Engineering/Specs/', 'Engineering/Plans/']));
+  const expected = [['Engineering/'], ['Engineering/Specs/'], ['Engineering/Specs/', 'Engineering/Plans/']];
+  assert.deepEqual(await kept(admin), expected);
+  assert.deepEqual(await kept(device), expected);
+});
+
+test('a member given a folder makes folders in it, the folder itself included, and none outside it', async () => {
+  const { admin, device } = await bobWrites('HR/');
+  const log = baseDataLog(device);
+  await log.append(sealBlock(entry('itself'), rootRef, contentKey, ['HR/']));
+  await log.append(sealBlock(entry('in it'), rootRef, contentKey, ['HR/Payroll/']));
+  await log.append(sealBlock(entry('beside it'), rootRef, contentKey, ['Engineering/']));
+  await log.append(sealBlock(entry('out of it'), rootRef, contentKey, ['HR/Payroll/', 'Finance/']));
+  const expected = [['HR/'], ['HR/Payroll/']];
+  assert.deepEqual(await kept(admin), expected);
+  assert.deepEqual(await kept(device), expected);
+});
+
+test('a folder entry is sealed under a key that covers it, and none of its name reads without that key', async () => {
+  const { admin, device } = await bobWrites();
+  const hrKey = new Uint8Array(32).fill(77);
+  const hrRef: KeyRef = { scope: { kind: 'path', path: 'HR/' }, epoch: 0, id: keyId(hrKey) };
+  const log = baseDataLog(device);
+  await log.append(sealBlock(entry('HR/Payroll/'), hrRef, hrKey, ['HR/Payroll/']));
+  await log.append(sealBlock(entry('HR/'), hrRef, hrKey, ['HR/']));
+  // A folder's key covers nothing beside it.
+  await log.append(sealBlock(entry('Engineering/'), hrRef, hrKey, ['Engineering/']));
+  assert.deepEqual(await kept(admin), [['HR/Payroll/'], ['HR/']]);
+  const block = sealBlock(entry('HR/Payroll/'), hrRef, hrKey, ['HR/Payroll/']);
+  assert.equal(openBlock(block, new Keyring()), null, 'without the key, nothing opens');
+  const holder = new Keyring();
+  holder.add(hrRef, hrKey);
+  assert.equal(b4a.toString(openBlock(block, holder)!), JSON.stringify({ s: 'HR/Payroll/' }));
+});
