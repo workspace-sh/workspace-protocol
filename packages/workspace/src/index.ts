@@ -64,7 +64,7 @@ import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope
 import { scopeName } from './keys.ts';
 import { changeGroup, groupPathKeysToGive, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, recordGroupUngrant, shareWithGroup as shareWithGroupIn, GROUPS, type GroupInfo } from './groups.ts';
 import { boxTo, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock, sealBlockTo, type KeyRef, type Keyring } from './keys.ts';
-import { admitMember, answeringDevices, askToWrite, isRole, pathRank, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership } from './base.ts';
+import { admitMember, answeringDevices, askToWrite, isRole, pathRank, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership, type NameParts } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -404,8 +404,10 @@ export interface Member {
 export interface People {
   /** By writer key: the device's DID and the person it belongs to. */
   devices: Record<LogKey, { did: Did; person: Did }>;
-  /** By person: the name they go by. */
+  /** By person: the name they go by, as they chose to be shown (vCard's FN). */
   names: Record<Did, string>;
+  /** By person, when they gave them: the parts of their name (vCard's N), never derived from `names`. */
+  parts: Record<Did, NameParts>;
   /** By writer key: the device that writes there, from its writer record, whose or not. */
   writers: Record<LogKey, Did>;
   /** Every name and binding in order, with where in the log each took effect: who wrote what, as it was then. */
@@ -416,7 +418,7 @@ export type { Admission } from './members.ts';
 export type { GroupInfo } from './groups.ts';
 export type { LinkShare } from './types.ts';
 import type { LinkShare } from './types.ts';
-export type { Authorship } from './base.ts';
+export type { Authorship, NameParts } from './base.ts';
 import type { RelayDescription } from './relays.ts';
 export { WORKSPACE_RELAY_SIGNER, isWorkspaceRelay, relayMessage } from './relay-signature.ts';
 export {
@@ -3944,12 +3946,13 @@ export class Workspace {
   /**
    * Say whose device this is, to everyone in the workspace: `cert` is the
    * person's certificate for this device (`certificate()` of the person's own
-   * workspace) and `name` what the person goes by. `apply` checks both on
-   * every device. Nothing happens before this device can write here.
+   * workspace), `name` what the person goes by, and `parts`, when given, the
+   * parts of their name. `apply` checks all of it on every device. Nothing
+   * happens before this device can write here.
    */
-  async setPerson(person: Did, cert: string, name: string): Promise<void> {
+  async setPerson(person: Did, cert: string, name: string, parts?: NameParts): Promise<void> {
     if (!this.base.writable) return;
-    await bindPerson(this.base, await this.asDevice(), this.rootDid, person, cert, name);
+    await bindPerson(this.base, await this.asDevice(), this.rootDid, person, cert, name, parts);
   }
 
   /**
@@ -3987,8 +3990,8 @@ export class Workspace {
   async people(): Promise<People> {
     await this.base.update();
     const records = await systemRecords(this.base);
-    const { devices, names, writers } = people(records);
-    return { devices: Object.fromEntries(devices), names: Object.fromEntries(names), writers: Object.fromEntries(writers), authorship: authorship(records) };
+    const { devices, names, parts, writers } = people(records);
+    return { devices: Object.fromEntries(devices), names: Object.fromEntries(names), parts: Object.fromEntries(parts), writers: Object.fromEntries(writers), authorship: authorship(records) };
   }
 
   /**

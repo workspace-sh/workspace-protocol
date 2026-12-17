@@ -10,7 +10,7 @@
 // One child process can host multiple open Workspace instances, each
 // identified by an opaque `handle` returned from wsCreate/wsOpen.
 
-import type { Role } from '../base.ts';
+import type { NameParts, Role } from '../base.ts';
 import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 
 export type Hex = string;
@@ -440,7 +440,7 @@ export type Params =
   /** This device's own grant in the workspace, base64. */
   | { method: 'wsCertificate'; handle: string }
   /** Say whose device this is: the person, their certificate for it, and their name. */
-  | { method: 'wsSetPerson'; handle: string; person: string; cert: string; name: string }
+  | { method: 'wsSetPerson'; handle: string; person: string; cert: string; name: string; parts?: NameParts }
   | { method: 'wsClearPerson'; handle: string }
   /** Whose device each writer is, and what each person goes by. */
   | { method: 'wsPeople'; handle: string }
@@ -719,6 +719,8 @@ export interface WsCertificateResult {
 export interface WsPeopleResult {
   devices: Record<string, { did: string; person: string }>;
   names: Record<string, string>;
+  /** By person, when they gave them: the parts of their name. */
+  parts: Record<string, NameParts>;
   authorship: {
     names: Array<{ key: string; name: string; at: number }>;
     bindings: Array<{ key: string; person: string | null; name: string; at: number }>;
