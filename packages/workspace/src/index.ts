@@ -96,6 +96,7 @@ import {
   type ConnectionAuth,
   type RequestHandling,
 } from '@workspace.sh/p2p-runtime';
+import { workspaceSeed } from '@workspace.sh/p2p-runtime/derive';
 import {
   chainContainer,
   checkInvocation,
@@ -3936,6 +3937,24 @@ export class Workspace {
    * This device's own grant here, base64. In a person's own workspace it is
    * the certificate: the person key saying this device is theirs.
    */
+  /**
+   * A separate identity for the workspace whose root is `workspaceRootDid`
+   * (workspace-protocol#208): the person key used there alone, derived from
+   * this workspace's root seed and that workspace's root, so it links to none
+   * of the person's others and comes back from the same seed. With `device`,
+   * also the certificate binding that device to it, as `setPerson` takes.
+   * Only in a person's own workspace, on the device that holds its key.
+   */
+  async separateIdentity(workspaceRootDid: Did, device?: Did): Promise<{ person: Did; cert?: string }> {
+    if (this.rootKeyPair === null) throw new Error('only the device that holds the person’s key makes a separate identity');
+    const seed = workspaceSeed(this.rootKeyPair.secretKey.subarray(0, 32), workspaceRootDid, 'person');
+    const principal = await principalFromSeed(seed);
+    const person = principal.did() as Did;
+    if (device === undefined) return { person };
+    const envelope = await createEnvelope({ did: device, resource: `workspace://v1/${workspaceIdForRoot(person)}`, key: randomBytes32(), role: 'viewer' }, principal);
+    return { person, cert: b4a.toString(envelope.ucan, 'base64') };
+  }
+
   async certificate(): Promise<string> {
     const { envelopes } = await readBundleFolder(this.folder);
     const mine = [...envelopes].reverse().find((e) => e.recipient === this.did);

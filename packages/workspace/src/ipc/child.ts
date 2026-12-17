@@ -65,6 +65,7 @@ import type {
   WsAuthoredEntriesResult,
   WsDeviceNamesResult,
   WsCertificateResult,
+  WsSeparateIdentityResult,
   WsPeopleResult,
   WsGrantDeviceResult,
   WsRequestsEnabledResult,
@@ -878,6 +879,10 @@ export class WorkspaceChild {
       case 'wsCertificate': {
         const ws = this.require(params.handle);
         return { cert: await ws.certificate() } satisfies WsCertificateResult;
+      }
+      case 'wsSeparateIdentity': {
+        const ws = this.require(params.handle);
+        return (await ws.separateIdentity(params.workspaceRootDid as Did, params.device as Did | undefined)) satisfies WsSeparateIdentityResult;
       }
       case 'wsSetPerson': {
         const ws = this.require(params.handle);
