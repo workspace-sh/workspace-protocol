@@ -881,7 +881,7 @@ export class WorkspaceChild {
       }
       case 'wsSetPerson': {
         const ws = this.require(params.handle);
-        await ws.setPerson(params.person as Did, params.cert, params.name);
+        await ws.setPerson(params.person as Did, params.cert, params.name, params.parts);
         return { ok: true } satisfies WsWriteResult;
       }
       case 'wsClearPerson': {

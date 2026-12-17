@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { didFromSeed, type Did } from '@workspace.sh/p2p-runtime';
 import { createEnvelope, delegateEnvelope, principalFromSeed, workspaceIdForRoot } from '@workspace.sh/portable-bootstrap';
 
-import { type Signer, admitMember, askToWrite, baseDataLog, bindPerson, cleanDeviceName, DEVICE_NAME_MAX, deviceNames, membership, authorship, nameDevice, people, removeMember, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply } from '../src/base.ts';
+import { type Signer, admitMember, appendManaging, ATTRIBUTE, askToWrite, baseDataLog, bindPerson, cleanDeviceName, cleanNameParts, NAME_PART_VALUES_MAX, signed, DEVICE_NAME_MAX, deviceNames, membership, authorship, nameDevice, people, removeMember, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply } from '../src/base.ts';
 import { fakeBases } from './fake-base.ts';
 import { openedText, sealedEntry } from './signers.ts';
 
@@ -234,6 +234,62 @@ test('a writer says whose device it is, with the person key’s certificate', as
   assert.equal(admin.systemLength, before);
   await bindPerson(device, bob, ROOT_DID, person, cert, 'Robert');
   assert.equal(people(await systemRecords(admin)).names.get(person), 'Robert');
+});
+
+test('a person’s name has parts as vCard does, each kept whole and in no order, and the display name is never made from them', async () => {
+  const { admin, device, bob } = await withSecondDevice();
+  const person = didFromSeed(PERSON);
+  const cert = await certificate(PERSON, didFromSeed(BOB));
+  const read = async () => {
+    const p = people(await systemRecords(admin));
+    return { name: p.names.get(person), parts: p.parts.get(person) };
+  };
+
+  // Family name first, as the person writes it; the parts say which is which.
+  await bindPerson(device, bob, ROOT_DID, person, cert, '佐藤 美咲', { family: ['佐藤'], given: ['美咲'] });
+  assert.deepEqual(await read(), { name: '佐藤 美咲', parts: { family: ['佐藤'], given: ['美咲'] } });
+
+  // Given names of several words stay whole; a value's own spaces are tidied, never split on.
+  await bindPerson(device, bob, ROOT_DID, person, cert, 'Ana', { given: [' María  José '], family: ['García', 'López'] });
+  assert.deepEqual(await read(), { name: 'Ana', parts: { given: ['María José'], family: ['García', 'López'] } });
+
+  // Parts that are neither given nor family name.
+  const arabic = { prefix: ['Dr.'], given: ['Muhammad'], additional: ['ibn Ahmad'], family: ['al-Rashid'] };
+  await bindPerson(device, bob, ROOT_DID, person, cert, 'Dr. Muhammad al-Rashid', arabic);
+  assert.deepEqual(await read(), { name: 'Dr. Muhammad al-Rashid', parts: arabic });
+
+  // Said again unchanged: nothing more is recorded.
+  const before = admin.systemLength;
+  await bindPerson(device, bob, ROOT_DID, person, cert, 'Dr. Muhammad al-Rashid', arabic);
+  assert.equal(admin.systemLength, before);
+
+  // A display name alone: the parts go, and the name stays as given.
+  await bindPerson(device, bob, ROOT_DID, person, cert, 'Muhammad');
+  assert.deepEqual(await read(), { name: 'Muhammad', parts: undefined });
+});
+
+test('a binding whose parts aren’t a name’s parts is refused whole, not kept without them', async () => {
+  const { admin, device, bob } = await withSecondDevice();
+  const person = didFromSeed(PERSON);
+  const cert = await certificate(PERSON, didFromSeed(BOB));
+  await bindPerson(device, bob, ROOT_DID, person, cert, 'Bob');
+  const before = admin.systemLength;
+  const long = 'x'.repeat(DEVICE_NAME_MAX + 1);
+  for (const parts of [{ first: ['Bob'] }, { given: 'Bob' }, { given: [3] }, { given: [long] }, { given: Array(NAME_PART_VALUES_MAX + 1).fill('B') }, ['Bob']]) {
+    const ucan = await signed(bob, ROOT_DID, ATTRIBUTE, { base: device.key, writerKey: device.localWriterKey, person, name: 'Robert', parts });
+    await appendManaging(device, { t: 'person', ucan, cert });
+  }
+  await admin.update();
+  assert.equal(admin.systemLength, before, 'none recorded');
+  assert.equal(people(await systemRecords(admin)).names.get(person), 'Bob');
+  await assert.rejects(bindPerson(device, bob, ROOT_DID, person, cert, 'Robert', { first: ['Bob'] } as never), /parts/);
+});
+
+test('a name’s parts as kept', () => {
+  assert.equal(cleanNameParts(undefined), undefined);
+  assert.equal(cleanNameParts({ given: ['  ', ''] }), undefined, 'empty values and parts are left out');
+  assert.deepEqual(cleanNameParts({ given: ['a\nb'], family: [] }), { given: ['a b'] });
+  assert.equal(cleanNameParts({ given: ['ok'], nickname: ['x'] }), null);
 });
 
 test('a binding and a name say where in the log they took effect, and a device can end its own binding', async () => {

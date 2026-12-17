@@ -166,7 +166,7 @@ export type SystemRecord =
    * `name`; the latest one counts. A null `person` ends the binding: the
    * device was unlinked, and what it writes from `at` on is its own.
    */
-  | { t: 'person'; key: LogKey; did: Did; person: Did | null; name: string; at: number }
+  | { t: 'person'; key: LogKey; did: Did; person: Did | null; name: string; parts?: NameParts; at: number }
   /**
    * Whether members' devices may meet through relays for this workspace, and
    * if `only` is given, through those relays alone (an organisation's own,
@@ -253,6 +253,53 @@ export function unwrapData(stored: Uint8Array): { bytes: Uint8Array; by?: LogKey
     by: b4a.toString(stored.subarray(1, 1 + KEY_BYTES), 'hex'),
   };
 }
+
+/**
+ * The parts of a person's name, as vCard's N has them (RFC 6350): each a list
+ * of whole values as the person typed them, never split on spaces and in no
+ * implied order. How to write a formal name from them is a locale's choice;
+ * the display name (`name`) is what the person chose to be called, and is
+ * never built from these.
+ */
+export interface NameParts {
+  given?: string[];
+  family?: string[];
+  additional?: string[];
+  prefix?: string[];
+  suffix?: string[];
+}
+
+export const NAME_PART_KEYS = ['given', 'family', 'additional', 'prefix', 'suffix'] as const;
+/** At most this many values in one part. */
+export const NAME_PART_VALUES_MAX = 8;
+
+/**
+ * A name's parts as kept: `undefined` when there are none, `null` when what
+ * was given isn't parts (a key not in NAME_PART_KEYS, a part that isn't a
+ * list of strings, a value or a list over its cap), which refuses the record
+ * rather than keeping the display name alone. Each value is one line, trimmed;
+ * empty values and empty parts are left out.
+ */
+export function cleanNameParts(raw: unknown): NameParts | null | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out: NameParts = {};
+  for (const [key, list] of Object.entries(raw as Record<string, unknown>)) {
+    if (!(NAME_PART_KEYS as readonly string[]).includes(key)) return null;
+    if (!Array.isArray(list) || list.length > NAME_PART_VALUES_MAX) return null;
+    const values: string[] = [];
+    for (const v of list) {
+      if (typeof v !== 'string') return null;
+      const one = v.replace(/\s+/g, ' ').trim();
+      if ([...one].length > DEVICE_NAME_MAX) return null;
+      if (one !== '') values.push(one);
+    }
+    if (values.length > 0) out[key as keyof NameParts] = values;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+const sameParts = (a: NameParts | undefined, b: NameParts | undefined): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 /** A device name as kept: one line, trimmed, at most DEVICE_NAME_MAX characters; empty for none. */
 export function cleanDeviceName(name: unknown): string {
@@ -870,9 +917,11 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         }
         if (!isDid(person)) continue;
         const name = cleanDeviceName(a.args.name);
-        if (last && last.did === did && last.person === person && last.name === name) continue;
+        const parts = cleanNameParts(a.args.parts);
+        if (parts === null) continue;
+        if (last && last.did === did && last.person === person && last.name === name && sameParts(last.parts, parts)) continue;
         if (!(await certifies(v.cert, person, did))) continue;
-        const r: SystemRecord = { t: 'person', key: node.from, did, person, name, at: views.data.length };
+        const r: SystemRecord = { t: 'person', key: node.from, did, person, name, ...(parts ? { parts } : {}), at: views.data.length };
         bound.set(node.from, r);
         await record(r);
       } else if (v.t === 'join') {
@@ -1397,10 +1446,12 @@ export function deviceNames(records: readonly SystemRecord[]): Map<LogKey, strin
 export function people(records: readonly SystemRecord[]): {
   devices: Map<LogKey, { did: Did; person: Did }>;
   names: Map<Did, string>;
+  parts: Map<Did, NameParts>;
   writers: Map<LogKey, Did>;
 } {
   const devices = new Map<LogKey, { did: Did; person: Did }>();
   const names = new Map<Did, string>();
+  const parts = new Map<Did, NameParts>();
   const writers = new Map<LogKey, Did>();
   for (const r of records) {
     if (r.t === 'writer') {
@@ -1415,8 +1466,11 @@ export function people(records: readonly SystemRecord[]): {
     devices.set(r.key, { did: r.did, person: r.person });
     if (r.name === '') names.delete(r.person);
     else names.set(r.person, r.name);
+    // The latest binding says the parts too: one without any clears them.
+    if (r.parts) parts.set(r.person, r.parts);
+    else parts.delete(r.person);
   }
-  return { devices, names, writers };
+  return { devices, names, parts, writers };
 }
 
 /**
@@ -1424,8 +1478,10 @@ export function people(records: readonly SystemRecord[]): {
  * from the person's own workspace (a container, base64), and the invocation
  * ties this device to the log it writes to.
  */
-export async function bindPerson(base: MultiLog, signer: Signer, rootDid: Did, person: Did, cert: string, name: string): Promise<void> {
-  const ucan = await signed(signer, rootDid, ATTRIBUTE, { base: base.key, writerKey: base.localWriterKey, person, name: cleanDeviceName(name) });
+export async function bindPerson(base: MultiLog, signer: Signer, rootDid: Did, person: Did, cert: string, name: string, parts?: NameParts): Promise<void> {
+  const kept = cleanNameParts(parts);
+  if (kept === null) throw new Error('a name’s parts are lists of names: given, family, additional, prefix and suffix');
+  const ucan = await signed(signer, rootDid, ATTRIBUTE, { base: base.key, writerKey: base.localWriterKey, person, name: cleanDeviceName(name), ...(kept ? { parts: kept } : {}) });
   await base.append(tagged(SYSTEM, enc({ t: 'person', ucan, cert })));
 }
 

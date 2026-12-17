@@ -416,7 +416,7 @@ isn't listed among the workspace's files.
 | Column | What it holds | Who sees it |
 |---|---|---|
 | `id` | The person's ID: their person key (`did:key`), the one their devices are bound to; a device not bound to a person is listed by its own key | Every member |
-| `name` | The name the person gave themselves | Every member |
+| `name` | The name the person gave themselves to be shown by (vCard's FN). When they gave them, the parts of their name (vCard's N: given, family, additional, prefix and suffix, each a list of whole values in no implied order) are kept beside it, and the name is never made from them | Every member |
 | `role` | Their role on the workspace | Every member |
 | `groups` | The groups they're in | Every member |
 | `devices` | How many devices they have in the workspace | Managers and above |

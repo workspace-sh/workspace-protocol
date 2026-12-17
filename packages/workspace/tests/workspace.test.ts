@@ -1198,6 +1198,14 @@ test('a device says whose it is with the certificate from that person’s own wo
       const seen = await admin.people();
       assert.deepEqual(seen.devices[bob.writerKey], { did: didFromSeed(BOB_SEED), person: person.rootDid });
       assert.equal(seen.names[person.rootDid], 'Bob Marsh');
+      assert.equal(seen.parts[person.rootDid], undefined, 'no parts unless given');
+
+      // The parts of the name, as the person gave them, beside the display name.
+      await bob.setPerson(person.rootDid, cert, 'Bob Marsh', { given: ['Robert James'], family: ['Marsh'] });
+      await settle();
+      const again = await admin.people();
+      assert.equal(again.names[person.rootDid], 'Bob Marsh');
+      assert.deepEqual(again.parts[person.rootDid], { given: ['Robert James'], family: ['Marsh'] });
       await Promise.all([admin.close(), bob.close(), person.close()]);
     });
   });

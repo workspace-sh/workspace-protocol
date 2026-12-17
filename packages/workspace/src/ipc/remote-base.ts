@@ -20,7 +20,7 @@
 //
 // The `Transport` type below is erased at compile time and never reaches the
 // bundler, so it can keep coming from the barrel.
-import type { Role } from '../base.ts';
+import type { NameParts, Role } from '../base.ts';
 import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
@@ -347,8 +347,8 @@ export class RemoteWorkspace {
   }
 
   /** Say whose device this is, to everyone in the workspace. */
-  async setPerson(person: string, cert: string, name: string): Promise<void> {
-    await this.rpc({ method: 'wsSetPerson', handle: this.handle, person, cert, name });
+  async setPerson(person: string, cert: string, name: string, parts?: NameParts): Promise<void> {
+    await this.rpc({ method: 'wsSetPerson', handle: this.handle, person, cert, name, ...(parts ? { parts } : {}) });
   }
 
   /** Whose device each writer is, and what each person goes by. */
