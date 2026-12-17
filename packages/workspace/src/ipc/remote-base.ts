@@ -62,6 +62,7 @@ import type {
   WsAuthoredEntriesResult,
   WsDeviceNamesResult,
   WsCertificateResult,
+  WsSeparateIdentityResult,
   WsPeopleResult,
   WsGrantDeviceResult,
   WireGrant,
@@ -344,6 +345,11 @@ export class RemoteWorkspace {
   async certificate(): Promise<string> {
     const r = (await this.rpc({ method: 'wsCertificate', handle: this.handle })) as WsCertificateResult;
     return r.cert;
+  }
+
+  /** In a person's own workspace: their separate identity for one workspace, and with `device`, its certificate (#208). */
+  async separateIdentity(workspaceRootDid: string, device?: string): Promise<WsSeparateIdentityResult> {
+    return (await this.rpc({ method: 'wsSeparateIdentity', handle: this.handle, workspaceRootDid, ...(device ? { device } : {}) })) as WsSeparateIdentityResult;
   }
 
   /** Say whose device this is, to everyone in the workspace. */

@@ -23,6 +23,10 @@
       "types": "./src/did.ts",
       "default": "./src/did.ts"
     },
+    "./derive": {
+      "types": "./src/derive.ts",
+      "default": "./src/derive.ts"
+    },
     "./node": {
       "types": "./src/runtime.node.ts",
       "default": "./src/runtime.node.ts"
@@ -100,6 +104,7 @@
   },
   "dependencies": {
     "@hyperswarm/secret-stream": "6.9.1",
+    "@noble/hashes": "^2.4.0",
     "autobase": "7.28.2",
     "b4a": "1.8.0",
     "bare-fs": "4.7.4",

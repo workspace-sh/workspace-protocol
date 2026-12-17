@@ -230,6 +230,7 @@ export type Method =
   | 'wsSetDeviceName'
   | 'wsCertificate'
   | 'wsSetPerson'
+  | 'wsSeparateIdentity'
   | 'wsClearPerson'
   | 'wsPeople'
   | 'wsLinkShares'
@@ -442,6 +443,8 @@ export type Params =
   /** Say whose device this is: the person, their certificate for it, and their name. */
   | { method: 'wsSetPerson'; handle: string; person: string; cert: string; name: string; parts?: NameParts }
   | { method: 'wsClearPerson'; handle: string }
+  /** In a person's own workspace: their separate identity for one workspace, and a device's certificate for it (#208). */
+  | { method: 'wsSeparateIdentity'; handle: string; workspaceRootDid: string; device?: string }
   /** Whose device each writer is, and what each person goes by. */
   | { method: 'wsPeople'; handle: string }
   | { method: 'wsLinkShares'; handle: string }
@@ -715,6 +718,10 @@ export interface WsDeviceNamesResult {
 }
 export interface WsCertificateResult {
   cert: string;
+}
+export interface WsSeparateIdentityResult {
+  person: string;
+  cert?: string;
 }
 export interface WsPeopleResult {
   devices: Record<string, { did: string; person: string }>;

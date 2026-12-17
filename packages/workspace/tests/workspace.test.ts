@@ -1167,6 +1167,42 @@ test('a device revoked and then invited again is a member again, and can write',
   });
 });
 
+test('a separate identity: a person key for one workspace alone, from the person’s own, binding a device as the usual one does', async () => {
+  const createRuntime = makeRuntimeFactory();
+  await withTmp(async (folder) => {
+    await withTmp(async (personFolder) => {
+      const person = await Workspace.create({ createRuntime, folder: personFolder, rootSeed: PERSON_SEED, identitySeed: BOB_SEED });
+      const admin = await Workspace.create({ createRuntime, folder, rootSeed: ROOT_SEED });
+      const separate = await person.separateIdentity(admin.rootDid as Did, didFromSeed(BOB_SEED));
+      assert.notEqual(separate.person, person.rootDid);
+      assert.equal((await person.separateIdentity(admin.rootDid as Did)).person, separate.person, 'the same key every time');
+      assert.notEqual((await person.separateIdentity(didFromSeed(CAROL_SEED))).person, separate.person, 'another workspace, another key');
+
+      await admin.invite(didFromSeed(BOB_SEED));
+      const bob = await Workspace.open({ createRuntime, folder, identitySeed: BOB_SEED });
+      await settle();
+      await bob.setPerson(separate.person, separate.cert!, 'Sam at the club');
+      await settle();
+      const seen = await admin.people();
+      assert.deepEqual(seen.devices[bob.writerKey], { did: didFromSeed(BOB_SEED), person: separate.person });
+      assert.equal(seen.names[separate.person], 'Sam at the club');
+      assert.equal(JSON.stringify(seen).includes(person.rootDid), false, 'the usual person key appears nowhere');
+      await Promise.all([admin.close(), bob.close(), person.close()]);
+    });
+  });
+});
+
+test('only the device that holds the person’s key makes a separate identity', async () => {
+  const createRuntime = makeRuntimeFactory();
+  await withTmp(async (folder) => {
+    const admin = await Workspace.create({ createRuntime, folder, rootSeed: ROOT_SEED });
+    await admin.invite(didFromSeed(BOB_SEED));
+    const bob = await Workspace.open({ createRuntime, folder, identitySeed: BOB_SEED });
+    await assert.rejects(bob.separateIdentity(didFromSeed(CAROL_SEED)), /holds the person’s key/);
+    await Promise.all([admin.close(), bob.close()]);
+  });
+});
+
 test('a member that cannot write yet makes no grant', async () => {
   const createRuntime = makeRuntimeFactory();
   await withTmp(async (folder) => {

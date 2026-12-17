@@ -292,6 +292,19 @@ test('a name’s parts as kept', () => {
   assert.equal(cleanNameParts({ given: ['ok'], nickname: ['x'] }), null);
 });
 
+test('a separate identity binds as any person does: a key derived for this workspace, with no workspace of its own', async () => {
+  const { workspaceSeed } = await import('@workspace.sh/p2p-runtime/derive');
+  const { admin, device, bob } = await withSecondDevice();
+  const separate = workspaceSeed(PERSON, ROOT_DID, 'person');
+  const person = didFromSeed(separate);
+  assert.notEqual(person, didFromSeed(PERSON));
+  await bindPerson(device, bob, ROOT_DID, person, await certificate(separate, didFromSeed(BOB)), 'Sam at the club');
+  const seen = people(await systemRecords(admin));
+  assert.deepEqual(seen.devices.get(device.localWriterKey), { did: didFromSeed(BOB), person });
+  assert.equal(seen.names.get(person), 'Sam at the club');
+  assert.equal(seen.names.has(didFromSeed(PERSON)), false, 'the usual person key appears nowhere');
+});
+
 test('a binding and a name say where in the log they took effect, and a device can end its own binding', async () => {
   const { admin, device, bob } = await withSecondDevice();
   const person = didFromSeed(PERSON);
