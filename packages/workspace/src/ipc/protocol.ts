@@ -254,7 +254,8 @@ export type Method =
   | 'wsShareForm'
   | 'wsShareForms'
   | 'wsShareFormAnswer'
-  | 'wsShareAddAnswer';
+  | 'wsShareAddAnswer'
+  | 'formLink';
 
 export type { FormAdded };
 
@@ -429,6 +430,13 @@ export type Params =
       entry?: Record<string, unknown>;
       entryId?: string;
     }
+  /**
+   * A form link answered from this device the way a web page answers it: as a visitor with a key of its own,
+   * never as a member, so nothing in the answer says which member or device sent it. `open` returns the
+   * questions; `add` sends `answerHex` (the answer's bytes, as the web page sends them) under `entry`, which
+   * names it, so a try made again with the same `entry` is the same answer from the same visitor.
+   */
+  | { method: 'formLink'; op: 'open' | 'add'; link: string; answerHex?: Hex; entry?: string; timeoutMs?: number }
   /** `group`: sealed under that group's key, which only its members hold; the writer must be one. */
   | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string }
   | { method: 'wsEntries'; handle: string }
@@ -699,6 +707,11 @@ export interface WsFormResult {
   entries?: OpenedFormEntry[];
   entry?: string;
 }
+
+/** A form link's answer: what `open` or `add` gives, or why it couldn't (the web page's reasons, `FormUnavailableReason`). */
+export type FormLinkResult =
+  | { ok: true; questionsHex?: Hex; expiresAt?: number | null; entry?: string }
+  | { ok: false; reason: import('../share/form.ts').FormUnavailableReason; message: string };
 
 export interface WsListGroupsResult {
   groups: WireGroup[];

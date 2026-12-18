@@ -41,6 +41,7 @@ import type {
   ShareAddEvent,
   WsShareResult,
   WsLinkSharesResult,
+  FormLinkResult,
   WsShareLinkResult,
   Hex,
   Method,
@@ -271,6 +272,14 @@ export class RemoteWorkspace {
       offEvents();
       signal?.removeEventListener('abort', cancel);
     }
+  }
+
+  /**
+   * Open or answer a form link through `transport`'s child, as a web page would: as a visitor with a key of its
+   * own, never as a member, so nothing in an answer says which member or device sent it.
+   */
+  static async formLink(transport: Transport, params: Omit<Extract<Params, { method: 'formLink' }>, 'method'>): Promise<FormLinkResult> {
+    return (await RemoteWorkspace.rpcOnce(transport, { method: 'formLink', ...params })) as FormLinkResult;
   }
 
   // One-shot RPC used only for the bootstrap call, before the instance (and

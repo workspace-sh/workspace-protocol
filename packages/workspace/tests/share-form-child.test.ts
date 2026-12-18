@@ -118,6 +118,33 @@ test('a form link, made by one member, answered through another, moved, and turn
   const stranger = await openForm(link.fragment, { timeoutMs: 20_000 });
   await assert.rejects(stranger.add(new TextEncoder().encode('mine'), { entry: first.entry }), fails('invalid'));
 
+  // A member answers through its own device's child, the way a web page does (Anonymous Answers): the row
+  // carries a visitor's key of its own, never the member's DID, its device's key, or its name.
+  const viaB = await RemoteWorkspace.formLink(b.transport, { op: 'open', link: link.fragment, timeoutMs: 20_000 });
+  assert.ok(viaB.ok);
+  assert.equal(Buffer.from(viaB.questionsHex!, 'hex').toString(), '{"q":1}');
+  const memberSent = await RemoteWorkspace.formLink(b.transport, { op: 'add', link: link.fragment, answerHex: hex(new TextEncoder().encode('from a member')), timeoutMs: 20_000 });
+  assert.ok(memberSent.ok && memberSent.entry);
+  const memberRow = rows.get(memberSent.entry!)!;
+  assert.equal(memberRow.text, 'from a member');
+  const bDid = b.ws.did;
+  const { didFromPublicKey, keyPairFromSeed } = await import('@workspace.sh/p2p-runtime/did');
+  const bDevice = didFromPublicKey(keyPairFromSeed(B).publicKey);
+  assert.notEqual(memberRow.by, bDid, 'not the member');
+  assert.notEqual(memberRow.by, bDevice, 'not the device');
+  assert.notEqual(memberRow.by, form.visitor, 'not another visitor either');
+  assert.ok(!memberRow.text.includes('B'), 'no name in the answer');
+  // Sent again under the same entry: the same visitor, so it's taken once.
+  const sentAgain = await RemoteWorkspace.formLink(b.transport, { op: 'add', link: link.fragment, answerHex: hex(new TextEncoder().encode('from a member')), entry: memberSent.entry!, timeoutMs: 20_000 });
+  assert.deepEqual(sentAgain, { ok: true, entry: memberSent.entry });
+  // A second answer from the same member is a different visitor: the two can't be told to be one sender's.
+  const secondSent = await RemoteWorkspace.formLink(b.transport, { op: 'add', link: link.fragment, answerHex: hex(new TextEncoder().encode('again')), timeoutMs: 20_000 });
+  assert.ok(secondSent.ok);
+  assert.notEqual(rows.get(secondSent.entry!)!.by, memberRow.by);
+  const bad = await RemoteWorkspace.formLink(b.transport, { op: 'open', link: 'not a link', timeoutMs: 2_000 });
+  assert.deepEqual([bad.ok, !bad.ok && bad.reason], [false, 'unreadable']);
+  for (const id of [memberSent.entry!, secondSent.entry!]) rows.delete(id);
+
   // Listed and sent again like any other link; another member lists it and can't send it.
   const listed = async (d: typeof a) => (await d.ws.linkShares()).find((l) => l.id === link.id);
   const onA = await listed(a);
