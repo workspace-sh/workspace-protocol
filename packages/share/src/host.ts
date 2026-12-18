@@ -17,6 +17,9 @@ import b4a from 'b4a';
 import sodium from 'sodium-universal';
 import { meetAt, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { didFromPublicKey, keyPairFromSeed, publicKeyFromDid } from '@workspace.sh/p2p-runtime/did';
+import { puzzles } from '@workspace.sh/p2p-runtime/puzzle';
+import { hmac } from '@noble/hashes/hmac.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 
 const publicKeyOf = (did: Did) => publicKeyFromDid(did as Parameters<typeof publicKeyFromDid>[0]);
 import { containerDecode, principalFromSeed, readDelegation, revoke, type Did, type IsRevoked } from '@workspace.sh/ucan-boundary';
@@ -78,6 +81,12 @@ export interface SharingOptions {
   forms?: FormHost;
   /** How long a visitor to a form has for each step, for tests. */
   formTimings?: Partial<FormTimings>;
+  /**
+   * The proof of work asked of a public form's answers (workspace-protocol#181):
+   * on by default, at p2p-runtime/puzzle's base work, rising with the answers
+   * taken. `false` asks none (for tests that aren't about it).
+   */
+  formPuzzle?: false | { work?: { min: number; max: number }; load?: { windowS: number; step: number; most: number }; ttlS?: number };
   socket?: RelaySocketFactory;
   now?: () => number;
 }
@@ -590,6 +599,21 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
 
     const places = pool.link();
     const rate = new Rate(FORM_BURST, FORM_RATE);
+    // This device's own challenges for this link: named for both, so only this device takes their solutions
+    // (each is taken once, and that is remembered here), and signed with a key derived from this device's seed,
+    // which no other device or visitor holds.
+    const puzzle =
+      opts.formPuzzle === false
+        ? undefined
+        : puzzles({
+            key: hmac(sha256, opts.seed, new TextEncoder().encode('workspace-sh/puzzle-key/v1')),
+            purpose: `form:${recorded.id}:${did}`,
+            random,
+            ...(opts.formPuzzle?.work ? { work: opts.formPuzzle.work } : {}),
+            ...(opts.formPuzzle?.load ? { load: opts.formPuzzle.load } : {}),
+            ...(opts.formPuzzle?.ttlS ? { ttlS: opts.formPuzzle.ttlS } : {}),
+            now,
+          });
 
     /** Wait at the relay for one visitor and serve them. Resolves as soon as one is paired, so the next wait starts then. */
     const next = (release: () => void): Promise<'paired' | 'nobody'> =>
@@ -627,6 +651,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
               grant: recorded.grant,
               expiresAt: recorded.expiresAt,
               ...(opts.formTimings ? { timings: opts.formTimings } : {}),
+              ...(puzzle ? { puzzle } : {}),
               now,
             });
             served.add(one);

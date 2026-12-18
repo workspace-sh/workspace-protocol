@@ -23,6 +23,7 @@
     "node": ">=22.6"
   },
   "dependencies": {
+    "@noble/hashes": "^2.4.0",
     "@workspace.sh/p2p-runtime": "*",
     "@workspace.sh/ucan-boundary": "*",
     "@workspace.sh/workspace": "*",

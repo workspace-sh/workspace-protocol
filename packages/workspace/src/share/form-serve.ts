@@ -51,6 +51,15 @@ export interface ServeFormOptions {
    */
   grant?: Uint8Array;
   expiresAt?: number | null;
+  /**
+   * A proof of work for answers (workspace-protocol#181): a challenge goes out
+   * with every `member`, and an answer is taken only with a solution to one
+   * issued here. Absent, nothing is asked, as before.
+   */
+  puzzle?: {
+    issue(): Promise<unknown>;
+    check(payload: unknown): Promise<{ ok: boolean }>;
+  };
   timings?: Partial<FormTimings>;
   now?: () => number;
 }
@@ -145,9 +154,11 @@ export function serveForm(opts: ServeFormOptions): ServedForm {
       const checked = await opts.checker.hello(b4a.from(data), peer, now());
       if (!checked.ok) return end(checked.reason);
       allowed = checked.op;
+      // Issued with the reply to hello, on every connection: the questions' visitor solves it while filling the form in.
+      const puzzle = opts.puzzle ? await opts.puzzle.issue() : undefined;
       state = 'request';
       within(timings.requestMs, () => end('refused'));
-      return send({ t: 'member' }, opts.proof);
+      return send(puzzle === undefined ? { t: 'member' } : { t: 'member', puzzle }, opts.proof);
     }
     if (state !== 'request' || header.t !== allowed || typeof header.inv !== 'string') return end('refused');
     state = 'answering';
@@ -167,6 +178,8 @@ export function serveForm(opts: ServeFormOptions): ServedForm {
       return answer({ t: 'form' }, questions);
     }
     if (data.length > MAX_FORM_BYTES) return end('invalid');
+    // Before anything else is checked: the cheapest refusal for a flood.
+    if (opts.puzzle && !(await opts.puzzle.check(header.puzzle)).ok) return end('puzzle');
     const entry = new Uint8Array(data);
     const checked = await opts.checker.add(invocation, peer, entry, now());
     if (!checked.ok) return end(checked.reason);

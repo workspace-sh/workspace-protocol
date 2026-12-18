@@ -469,6 +469,44 @@ many links through such a relay needs that raised.
 What these don't bound is how many answers someone adds over a day. The
 application knows the count, and closes the form.
 
+### A moment's work for each answer
+
+Each answer also costs its sender a moment of computing (workspace-protocol#181),
+so a script that floods a form pays for every answer it adds. No third party
+is asked and nothing tracks anyone.
+
+- **The puzzle** is ALTCHA's, version 2 (SHA-256, its deterministic mode), so
+  its MIT widget solves it in a page. `@workspace.sh/p2p-runtime/puzzle`
+  issues and checks challenges for a named purpose, with no knowledge of
+  forms; forms are its first caller, and a join request by link can be the
+  next.
+- **When it is set.** A serving member sends a challenge with every `member`
+  reply, on every connection. The page gets one with the questions and solves
+  it while the form is filled in.
+- **Who takes the solution.** A challenge is named for its link and the
+  device that issued it, and signed with a key derived from that device's
+  own seed. Only that device takes its solution, and only once: it remembers
+  each challenge's nonce until it expires (30 minutes). An answer that
+  reaches another member serving the same link solves that member's
+  challenge on the spot, which takes a moment. One solution is one answer,
+  however many members serve the link.
+- **How much work.** The issuer picks the counter, so the work is known: 20 000
+  to 40 000 SHA-256 derivations, about 0.6–1 s on one slowed browser thread
+  (DevTools' CPU ×6), and under 0.1 s with the widget's workers on a recent
+  phone or computer. Every ten answers a link took in the last ten minutes
+  add the base again, up to eight times it: a flooded link costs each new
+  sender more, and eases back once the flood stops.
+- **Refused** answers are told `puzzle`, before anything else in them is
+  checked.
+- **Before this.** A member that asks for no puzzle sends no challenge, and a
+  page that finds none sends no solution, so pages and members from before
+  go on as they did. A page from before, reaching a member that asks, is
+  refused with a reason it doesn't know, which it shows as unavailable;
+  reloading the page fixes it.
+- **Members answering in the app** through the workspace's own log are asked
+  nothing. One sending through the link, as a visitor does (Anonymous
+  Answers), solves the challenge in the app.
+
 ### From the apps
 
 `wsShareForm` makes a link to a form view and answers as `wsShare` does. An
