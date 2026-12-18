@@ -10,8 +10,8 @@ import Protomux from 'protomux';
 
 import { startRelayServer } from '../../relay/src/node.ts';
 import { didFromSeed } from '@workspace.sh/p2p-runtime';
-import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
-import { meetAt, type RelaySocket } from '@workspace.sh/p2p-runtime/relay';
+import { didFromPublicKey, keyPairFromSeed, publicKeyFromDid } from '@workspace.sh/p2p-runtime/did';
+import { hostedMeetKey, meetAt, type RelaySocket } from '@workspace.sh/p2p-runtime/relay';
 import { puzzlePayload, solvePuzzle, type PuzzleChallenge } from '@workspace.sh/p2p-runtime/puzzle';
 import { createEnvelope } from '@workspace.sh/portable-bootstrap';
 import { containerDecode, containerEncode, delegate, principalFromSeed, readDelegation, type Did } from '@workspace.sh/ucan-boundary';
@@ -104,7 +104,7 @@ const fails = (reason: string) => (e: unknown) => {
 
 /** A hand-driven connection: says what it's told to, and keeps what it hears. */
 async function raw(link: FormLink, keySeed: Uint8Array, protocol: string = FORM_PROTOCOL) {
-  const conn = await meetAt({ url: link.relay, keyPair: keyPairFromSeed(keySeed), key: b4a.toString(link.meet, 'hex'), role: 'reach', timeoutMs: 8_000 });
+  const conn = await meetAt({ url: link.relay, keyPair: keyPairFromSeed(keySeed), key: b4a.toString(link.meet, 'hex'), role: 'visit', timeoutMs: 8_000 });
   assert.ok(conn, 'reached a member');
   conn.on('error', () => {});
   const heard: { header: Header; data: Uint8Array }[] = [];
@@ -335,7 +335,9 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
   for (const ch of challenges) {
     assert.deepEqual(Object.keys(ch).sort(), ['parameters', 'signature']);
     assert.deepEqual(Object.keys(ch.parameters).sort(), ['algorithm', 'cost', 'data', 'expiresAt', 'keyLength', 'keyPrefix', 'keySignature', 'nonce', 'salt']);
-    assert.deepEqual(ch.parameters.data, { purpose: `form:${link.id}:${didFromSeed(ANN)}` });
+    // Named for the link and a tag of the serving device, never its DID.
+    assert.match(String((ch.parameters.data as { purpose: string }).purpose), new RegExp(`^form:${link.id}:[0-9a-f]{16}$`));
+    assert.equal(JSON.stringify(ch).includes(didFromSeed(ANN)), false);
   }
   const bare = frames.map(({ header: { puzzle: _puzzle, ...rest } }) => rest);
   assert.deepEqual(bare, [{ t: 'member' }, { t: 'form' }, { t: 'member' }, { t: 'no', reason: 'invalid' }], 'and not one field more');
@@ -345,9 +347,11 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
     assert.equal(everything.includes(secret), false, secret);
   }
   assert.equal(t.rows.size, 1);
-  // What it does learn: the root, who made it and who serves it.
+  // What it does learn: the link's own key and the link's guest key. Never the workspace, or who made or serves it
+  // (workspace-protocol#213).
   const named = new Set((await Promise.all(containerDecode(link.grant!).map(readDelegation))).flatMap((d) => [d.issuer, d.audience]));
-  assert.deepEqual([...named].sort(), [didFromSeed(ROOT), didFromSeed(ANN), made.guest].sort());
+  assert.deepEqual([...named].sort(), [didFromPublicKey(link.host), made.guest].sort());
+  for (const who of [didFromSeed(ROOT), didFromSeed(ANN)]) assert.equal(everything.includes(who), false, who);
 });
 
 test('what the application throws, or takes too long over, is never said', async () => {
@@ -406,7 +410,10 @@ test('a stranger, the relay’s operator, or another holder of the link posing a
     let running = true;
     const posing = (async () => {
       while (running) {
-        const conn = await meetAt({ url: relay.url, keyPair: keyPairFromSeed(keySeed), key: made.meet, role: 'serve', timeoutMs: 1_500 });
+        // Hosting the link's meeting needs its own key (workspace-protocol#213): a host without it is turned away
+        // by the relay, and one that waits as a plain `serve` never meets a form's visitors.
+        for (const role of ['host', 'serve'] as const) {
+        const conn = await meetAt({ url: relay.url, keyPair: keyPairFromSeed(keySeed), key: made.meet, role, timeoutMs: 700 });
         if (!conn) continue;
         conn.on('error', () => {});
         const channel = Protomux.from(conn).createChannel({ protocol: FORM_PROTOCOL })!;
@@ -418,13 +425,13 @@ test('a stranger, the relay’s operator, or another holder of the link posing a
           },
         });
         channel.open();
+        }
       }
     })();
     await assert.rejects(form.add(bytes('my address'), { timeoutMs: 1_500 }), fails('offline'), name);
     running = false;
     await posing;
-    assert.ok(heard.length > 0, `${name}: it was met`);
-    assert.deepEqual(new Set(heard), new Set(['hello']), `${name}: and heard no more than hello`);
+    assert.deepEqual(heard, [], `${name}: never met by a visitor, so it heard nothing at all`);
   }
 });
 
@@ -522,6 +529,20 @@ test('the link is made again from its record, by the device that made it', async
   assert.ok(made.fragment.length < 2_600, `${made.fragment.length} characters`);
 });
 
+test('a form link names its own key, never the workspace or a member: nothing in it leads to the workspace’s topic', async () => {
+  const { made, link } = await published();
+  const root = publicKeyFromDid(didFromSeed(ROOT) as Parameters<typeof publicKeyFromDid>[0]);
+  const ann = keyPairFromSeed(ANN).publicKey;
+  assert.ok(!b4a.equals(link.host, root), 'not the workspace’s root key');
+  assert.ok(!b4a.equals(link.host, ann), 'nor the key of the member who made it');
+  // The key the link carries is the one its record keeps the secret half of, and its meeting is committed to it.
+  assert.ok(b4a.equals(link.host, keyPairFromSeed(b4a.from(made.host, 'hex')).publicKey));
+  assert.equal(made.meet, hostedMeetKey(link.host));
+  // Its grant comes from that key alone: no delegation in it is issued by the workspace or a member.
+  const issuers = new Set((await Promise.all(containerDecode(made.grant).map(readDelegation))).map((d) => d.issuer));
+  assert.deepEqual([...issuers], [didFromPublicKey(link.host)]);
+});
+
 test('a flooded link stays slow for itself alone: others are answered, files too', async () => {
   const t = table();
   const ann = await member(ANN, t.host, { waitMs: 10_000 });
@@ -538,7 +559,7 @@ test('a flooded link stays slow for itself alone: others are answered, files too
   let paired = 0;
   for (const { meet } of flooded) {
     for (let i = 0; i < 14; i++) {
-      const ws = new WebSocket(`${relay.url}/v1/reach/${meet}`);
+      const ws = new WebSocket(`${relay.url}/v1/visit/${meet}`);
       ws.onmessage = (e) => void (e.data === 'paired' && paired++);
       ws.onerror = () => {};
       sockets.push(ws);

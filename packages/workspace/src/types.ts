@@ -55,5 +55,10 @@ export interface LinkShare {
   readonly meet?: string;
   /** The guest's grant (a UCAN container, base64): with the guest's key, the link. Not secret alone. */
   readonly grant?: string;
+  /**
+   * A form link's own host key's seed (64 hex characters, workspace-protocol#213): what members serve it with.
+   * Secret: whoever holds it can wait for the link's visitors.
+   */
+  readonly host?: string;
 }
 

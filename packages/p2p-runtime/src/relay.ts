@@ -286,7 +286,7 @@ export interface MeetAtOptions {
    * `serve`: one of the devices standing ready under the key (several may);
    * `reach`: the visitor, paired with whichever has waited longest.
    */
-  role: 'serve' | 'reach';
+  role: 'serve' | 'reach' | 'host' | 'visit';
   /** The device the other end must be, when known (a server knows its visitor). */
   expect?: Uint8Array;
   timeoutMs?: number;
@@ -310,9 +310,35 @@ export interface MeetAtOptions {
  * server starts the handshake (XX), so each learns the other's key; a server
  * that was told whom to expect checks it.
  */
+/** What a hosted meeting's key is made from (relay `HOST_MEET_CONTEXT`). */
+const HOST_MEET_CONTEXT = 'workspace form host\0';
+/** What a host signs for the relay (relay `HOST_PROOF_CONTEXT`). */
+const HOST_PROOF_CONTEXT = 'workspace relay host\0';
+
+/**
+ * The meeting key for a meeting only the holder of `publicKey` may host: SHA-256 of a context and the key, in
+ * hex. Anyone who has the public key can visit it; the relay lets a device host it only with a signature by
+ * the key's secret half (`hostProof`).
+ */
+export function hostedMeetKey(publicKey: Uint8Array): string {
+  const out = b4a.alloc(32);
+  sodium.crypto_hash_sha256(out, b4a.concat([b4a.from(HOST_MEET_CONTEXT), publicKey]));
+  return b4a.toString(out, 'hex');
+}
+
+/** The query a host sends: its public key, the time, and its signature over the meeting key and that time. */
+export function hostProof(keyPair: KeyPair, key: string, nowMs: number): string {
+  const ts = String(Math.floor(nowMs / 1000));
+  const sig = b4a.alloc(64);
+  sodium.crypto_sign_detached(sig, b4a.from(`${HOST_PROOF_CONTEXT}${key}\0${ts}`), keyPair.secretKey);
+  return `pub=${b4a.toString(keyPair.publicKey, 'hex')}&ts=${ts}&sig=${b4a.toString(sig, 'hex')}`;
+}
+
 export function meetAt(opts: MeetAtOptions): Promise<RelayedConnection | null> {
   const base = opts.url.replace(/\/+$/, '');
-  const ws = (opts.socket ?? defaultSocket)(`${base}/v${RELAY_PROTOCOL}/${opts.role}/${opts.key}`);
+  // A host proves to the relay that it holds the key its meeting key commits to (hostedMeetKey).
+  const query = opts.role === 'host' ? `?${hostProof(opts.keyPair, opts.key, Date.now())}` : '';
+  const ws = (opts.socket ?? defaultSocket)(`${base}/v${RELAY_PROTOCOL}/${opts.role}/${opts.key}${query}`);
   ws.binaryType = 'arraybuffer';
   let beat: Heartbeat | null = null;
   return new Promise((resolve) => {
@@ -360,7 +386,7 @@ export function meetAt(opts: MeetAtOptions): Promise<RelayedConnection | null> {
       if (opts.handshakeMs !== undefined) giveUpIn(opts.handshakeMs);
       opts.onPaired?.();
       const raw = new SocketStream(ws, pairedBeat, opts.maxBytes);
-      const conn = new NoiseSecretStream(opts.role === 'serve', raw, { keyPair: opts.keyPair }) as RelayedConnection;
+      const conn = new NoiseSecretStream(opts.role === 'serve' || opts.role === 'host', raw, { keyPair: opts.keyPair }) as RelayedConnection;
       conn.relayed = true;
       conn.relayUrl = opts.url;
       conn.on('error', () => finish(null));

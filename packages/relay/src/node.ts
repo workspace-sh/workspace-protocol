@@ -13,6 +13,8 @@ import {
   PONG,
   PROTOCOL_VERSION,
   deadlineFor,
+  checkHostProof,
+  lobbyName,
   meetingFrom,
   meetingOf,
   newSide,
@@ -116,14 +118,21 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
   };
 
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    const path = new URL(req.url ?? '/', 'http://relay').pathname;
-    const at = meetingFrom(path);
+    const url = new URL(req.url ?? '/', 'http://relay');
+    const at = meetingFrom(url.pathname);
     if (!at) return refuse(socket, 404, 'Not Found');
-    // Pairing and serving are apart, so each has its own list under a key.
-    const key = at.role === 'pair' ? at.key : `served:${at.key}`;
+    // Pairing and serving are apart, so each has its own list under a key; hosting, apart again.
+    const key = at.role === 'pair' ? at.key : `served:${lobbyName(at)}`;
     const role = at.role;
     const address = addressOf(req);
     if ((perAddress.get(address) ?? 0) >= maxPerAddress) return refuse(socket, 429, 'Too Many Requests');
+    if (at.hosted && at.role === 'serve') {
+      // Proved before anything is kept for it: a host that can't sign for the meeting's key is turned away.
+      void checkHostProof(url.searchParams, at.key, Date.now()).then((ok) => (ok ? accept() : refuse(socket, 403, 'Forbidden')));
+      return;
+    }
+    accept();
+    function accept(): void {
     const present = meetings.get(key)?.length ?? 0;
     if (present === 0 && meetings.size >= maxMeetings) return refuse(socket, 503, 'Service Unavailable');
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -187,6 +196,7 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
       ws.on('close', () => leave(key, me));
       ws.on('error', () => ws.terminate());
     });
+    }
   });
 
   await new Promise<void>((resolve) => server.listen(opts.port ?? 0, opts.host ?? '127.0.0.1', resolve));

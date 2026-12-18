@@ -15,7 +15,7 @@
 
 import b4a from 'b4a';
 import sodium from 'sodium-universal';
-import { meetAt, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
+import { hostedMeetKey, meetAt, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { didFromPublicKey, keyPairFromSeed, publicKeyFromDid } from '@workspace.sh/p2p-runtime/did';
 import { puzzles } from '@workspace.sh/p2p-runtime/puzzle';
 import { hmac } from '@noble/hashes/hmac.js';
@@ -124,6 +124,12 @@ export interface RecordedForm {
   expiresAt: number | null;
   meet: string;
   grant: Uint8Array;
+  /**
+   * The link's own host key's seed (64 hex characters, workspace-protocol#213): the root of its grant, the key
+   * a member serves it with, and what the relay asks for before letting a device wait for its visitors. Kept in
+   * the workspace's record, which only members read; never in the link.
+   */
+  host: string;
 }
 
 export interface MadeForm extends RecordedForm {
@@ -216,7 +222,7 @@ export interface Sharing {
   /** The value of a form link this device made, made again from its record: null when it didn't. */
   formAgain(recorded: RecordedForm): string | null;
   /** The `/ucan/revoke` of each delegation this device made in a form link's grant, as UCAN containers. */
-  formRevocations(recorded: Pick<RecordedForm, 'guest' | 'grant'>): Promise<Uint8Array[]>;
+  formRevocations(recorded: Pick<RecordedForm, 'guest' | 'grant' | 'host'>): Promise<Uint8Array[]>;
   /** A file in the folder changed; every share covering it tells its guest. */
   changed(path: string): void;
   /**
@@ -523,10 +529,13 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     return encodeShareLink({ relay: opts.relay, sharer: keyPair.publicKey, guestSeed, id: recorded.id });
   }
 
+  /** A form link's host key, from the seed its record keeps. */
+  const hostKeyOf = (recorded: Pick<RecordedForm, 'host'>) => keyPairFromSeed(b4a.from(recorded.host, 'hex') as Uint8Array);
+
   const formFragment = (recorded: RecordedForm, guestSeed: Uint8Array): { link: FormLink; fragment: string } => {
     const link: FormLink = {
       relay: opts.relay,
-      root: publicKeyOf(rootDid),
+      host: hostKeyOf(recorded).publicKey,
       guestSeed,
       grant: recorded.grant,
       id: recorded.id,
@@ -541,10 +550,14 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     const id = b4a.toString(random(16), 'hex');
     const guestSeed = guestSeedFor(opts.seed, id);
     const guest = didFromPublicKey(keyPairFromSeed(guestSeed).publicKey) as Did;
+    // The link's own key (workspace-protocol#213): made here for this one link, so nothing a stranger holding the
+    // link is sent names the workspace or this device.
+    const hostSeed = random(32);
     const grant = await issueFormGrant({
       member: principal,
       ...(opts.membership ? { membership: await opts.membership() } : {}),
       rootDid,
+      host: await principalFromSeed(hostSeed),
       guest,
       share: id,
       expiresAt: spec.expiresAt,
@@ -555,9 +568,11 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       path: new ShareScope([spec.path]).paths[0]!,
       view: spec.view,
       expiresAt: spec.expiresAt,
-      // Where members serving it wait for visitors: from the link's seed, so the link needn't carry it.
-      meet: b4a.toString(meetOf(guestSeed), 'hex'),
+      // Where members serving it wait for visitors: a hosted meeting, committed to the link's own key, so only a
+      // device holding that key's secret half can wait there (the relay asks it to prove it).
+      meet: hostedMeetKey(keyPairFromSeed(hostSeed).publicKey),
       grant,
+      host: b4a.toString(hostSeed, 'hex'),
     };
     return { ...recorded, ...formFragment(recorded, guestSeed) };
   }
@@ -568,10 +583,10 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     return formFragment(recorded, guestSeed).fragment;
   }
 
-  /** The delegations this device made to a link's key, each revoked. */
-  async function revocationsOf(grant: Uint8Array, guest: Did): Promise<Uint8Array[]> {
-    const mine = (await Promise.all(containerDecode(grant).map(readDelegation))).filter((d) => d.audience === guest && d.issuer === did);
-    return Promise.all(mine.map((d) => revoke({ issuer: principal, path: [d] })));
+  /** The delegations `by` made to a link's key, each revoked by it: this device's, or a form link's own host key's. */
+  async function revocationsOf(grant: Uint8Array, guest: Did, by = principal): Promise<Uint8Array[]> {
+    const mine = (await Promise.all(containerDecode(grant).map(readDelegation))).filter((d) => d.audience === guest && d.issuer === by.did());
+    return Promise.all(mine.map((d) => revoke({ issuer: by, path: [d] })));
   }
 
   const forms = new Set<ServingForm & { follow(from: string, to: string): void; done: Promise<void> }>();
@@ -580,12 +595,15 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   async function serveFormLink(recorded: RecordedForm): Promise<ServingForm | null> {
     const host = opts.forms;
     if (closed || !host) return null;
-    // What every visitor is shown first: without it none would go on.
-    const proof = async () => memberProof({ did, rootDid, cmd: SHARE_EDIT, ...(opts.membership ? { membership: await opts.membership() } : {}) });
-    if ((await proof()) === null) return null;
-    // One for the link, so a request copied from one connection is refused on the next.
+    // Only a device that may edit serves a form, but its membership is never shown: a visitor checks only that it
+    // holds the link's own key, which the handshake proves (workspace-protocol#213).
+    const mayEdit = async () => (await memberProof({ did, rootDid, cmd: SHARE_EDIT, ...(opts.membership ? { membership: await opts.membership() } : {}) })) !== null;
+    if (!(await mayEdit())) return null;
+    const hostKey = hostKeyOf(recorded);
+    const hostDid = didFromPublicKey(hostKey.publicKey) as Did;
+    // One for the link, so a request copied from one connection is refused on the next. Rooted in the link's key.
     const checker = await formChecker(
-      { rootDid, share: recorded.id, guest: recorded.guest, grant: recorded.grant, expiresAt: recorded.expiresAt },
+      { rootDid: hostDid, share: recorded.id, guest: recorded.guest, grant: recorded.grant, expiresAt: recorded.expiresAt },
       opts.isRevoked ? { isRevoked: opts.isRevoked } : {},
     );
     let path = new ShareScope([recorded.path]).paths[0]!;
@@ -601,13 +619,15 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     const rate = new Rate(FORM_BURST, FORM_RATE);
     // This device's own challenges for this link: named for both, so only this device takes their solutions
     // (each is taken once, and that is remembered here), and signed with a key derived from this device's seed,
-    // which no other device or visitor holds.
+    // which no other device or visitor holds. The device is named by a tag only it can make (from its seed and the
+    // link), never its DID: a visitor learns nothing of who serves the link (workspace-protocol#213).
+    const deviceTag = b4a.toString(hmac(sha256, opts.seed, new TextEncoder().encode(`workspace-sh/form-device/v1\0${recorded.id}`)), 'hex').slice(0, 16);
     const puzzle =
       opts.formPuzzle === false
         ? undefined
         : puzzles({
             key: hmac(sha256, opts.seed, new TextEncoder().encode('workspace-sh/puzzle-key/v1')),
-            purpose: `form:${recorded.id}:${did}`,
+            purpose: `form:${recorded.id}:${deviceTag}`,
             random,
             ...(opts.formPuzzle?.work ? { work: opts.formPuzzle.work } : {}),
             ...(opts.formPuzzle?.load ? { load: opts.formPuzzle.load } : {}),
@@ -621,9 +641,10 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         let socket: RelaySocket | null = null;
         void meetAt({
           url: opts.relay,
-          keyPair,
+          // As the link's own key, at its hosted meeting: the relay lets this device wait there only with proof of it.
+          keyPair: hostKey,
           key: recorded.meet,
-          role: 'serve',
+          role: 'host',
           timeoutMs: opts.waitMs ?? SERVE_WAIT_MS,
           handshakeMs: 10_000,
           maxBytes: MAX_CONNECTION_BYTES,
@@ -639,13 +660,13 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         })
           .then(async (conn) => {
             if (!conn) return;
-            const shown = stopped || closed ? null : await proof();
-            if (shown === null || stopped || closed) return void conn.destroy();
+            if (stopped || closed || !(await mayEdit()) || stopped || closed) return void conn.destroy();
             const one = serveForm({
               connection: conn,
               checker,
               at: () => ({ path, view: recorded.view }),
-              proof: shown,
+              // Nothing of this device or the workspace: the handshake with the link's key is the proof.
+              proof: new Uint8Array(0),
               host,
               isOn: () => on,
               grant: recorded.grant,
@@ -729,7 +750,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     makeForm,
     serveForm: serveFormLink,
     formAgain,
-    formRevocations: ({ guest, grant }) => revocationsOf(grant, guest),
+    formRevocations: async ({ guest, grant, host }) => revocationsOf(grant, guest, await principalFromSeed(b4a.from(host, 'hex') as Uint8Array)),
     changed,
     moved,
     async close() {

@@ -59,6 +59,7 @@ import { checkEntry as checkFormEntry, checkPublish as checkFormPublish, checkTa
 import { isWorkspacePath, MAX_BOXES, pathPolicy, pathUnder, readBlock, readBoxes, readKeyRef, scopeCovers, type BlockHeader, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
 
 import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
+import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
 import { CONNECT, decodeDelivery, encodeDelivery, INVITE_COMMAND, ROLE_COMMANDS, type Envelope } from '@workspace.sh/portable-bootstrap';
 import {
   chainFor,
@@ -202,7 +203,7 @@ export type SystemRecord =
    * always has `meet` and `grant`, and what a later record changes is where
    * the table is.
    */
-  | { t: 'share'; id: string; scope: { kind: 'file' | 'folder'; path: string; also?: string[]; view?: string }; access: 'view' | 'edit' | 'form'; expiresAt: number | null; guest: Did; updatedAt: number; madeBy: Did; cid: string; meet?: string; grant?: string }
+  | { t: 'share'; id: string; scope: { kind: 'file' | 'folder'; path: string; also?: string[]; view?: string }; access: 'view' | 'edit' | 'form'; expiresAt: number | null; guest: Did; updatedAt: number; madeBy: Did; cid: string; meet?: string; grant?: string; host?: string }
   | {
       t: 'unshare';
       id: string;
@@ -951,7 +952,8 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
           // went; nobody turns it back on, or turns it into another kind of link.
           if (last === undefined) {
             // First recorded by whoever made it: a device that missed that record doesn't take a later one for it.
-            if (await grantedBy(share.grant!, a.issuer, share.guest)) await record({ t: 'share', ...share, madeBy: a.issuer, cid: a.cid });
+            const by = hostDidOf(share.host);
+            if (by !== null && (await grantedBy(share.grant!, by, share.guest))) await record({ t: 'share', ...share, madeBy: a.issuer, cid: a.cid });
           }
           else if (last.t === 'share' && sameForm(last, share) && last.scope.path !== share.scope.path) {
             await record({ ...last, scope: { ...last.scope, path: share.scope.path }, updatedAt: share.updatedAt, cid: a.cid });
@@ -1349,11 +1351,15 @@ function sameForm(a: ShareFields, b: ShareFields): boolean {
     a.guest === b.guest &&
     a.expiresAt === b.expiresAt &&
     a.meet === b.meet &&
-    a.grant === b.grant
+    a.grant === b.grant &&
+    a.host === b.host
   );
 }
 
-/** Whether a link's grant (base64) is delegations from `by` to the link's key. Its members check the rest when they serve it. */
+/**
+ * Whether a link's grant (base64) is delegations from `by` to the link's key. Its members check the rest when
+ * they serve it. A form link's is from its own host key (`hostDidOf`), never a member's.
+ */
 async function grantedBy(grant: string, by: Did, guest: Did): Promise<boolean> {
   try {
     const chains = await readChains(b4a.from(grant, 'base64'));
@@ -1361,6 +1367,12 @@ async function grantedBy(grant: string, by: Did, guest: Did): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** A form link's host key's DID, from the seed its record keeps (hex): null if it isn't one. */
+function hostDidOf(seed: string | undefined): Did | null {
+  if (seed === undefined || !/^[0-9a-f]{64}$/.test(seed)) return null;
+  return didFromPublicKey(keyPairFromSeed(b4a.from(seed, 'hex')).publicKey) as Did;
 }
 
 /** Whether a form's path is one file inside the workspace, written one way: an app is handed it as it is. */
@@ -1375,7 +1387,7 @@ function isTablePath(path: string): boolean {
 /** A share's fields from its invocation's arguments, or null if they are not a share. */
 function parseShare(args: Record<string, unknown> | undefined): ShareFields | null {
   if (!args) return null;
-  const { share, scope, access, expiresAt, guest, updatedAt, meet, grant } = args as Record<string, unknown>;
+  const { share, scope, access, expiresAt, guest, updatedAt, meet, grant, host } = args as Record<string, unknown>;
   if (typeof share !== 'string' || !isDid(guest) || typeof updatedAt !== 'number') return null;
   if (access !== 'view' && access !== 'edit' && access !== 'form') return null;
   if (expiresAt !== null && typeof expiresAt !== 'number') return null;
@@ -1390,8 +1402,10 @@ function parseShare(args: Record<string, unknown> | undefined): ShareFields | nu
     const view = (sc as { view?: unknown }).view;
     // Every member serves it from the record alone, so one without all of this is not a form link.
     if (sc.kind !== 'file' || !isTablePath(sc.path) || typeof view !== 'string' || view === '' || view.length > 256) return null;
-    if (meetKey === undefined || grantText === undefined) return null;
-    return { id: share, scope: { kind: 'file', path: sc.path, view }, access, expiresAt, guest, updatedAt, meet: meetKey, grant: grantText };
+    // Its host key's seed (workspace-protocol#213): every member serves with it, and only members read it.
+    const hostSeed = typeof host === 'string' && /^[0-9a-f]{64}$/.test(host) ? host : undefined;
+    if (meetKey === undefined || grantText === undefined || hostSeed === undefined) return null;
+    return { id: share, scope: { kind: 'file', path: sc.path, view }, access, expiresAt, guest, updatedAt, meet: meetKey, grant: grantText, host: hostSeed };
   }
   return {
     id: share,

@@ -37,7 +37,7 @@ import {
   type FormAsker,
 } from '../src/share/form-grant.ts';
 import { checkGuestRequest, guestRequest, issueGuestGrant } from '../src/share/grant.ts';
-import { KNOWN_RELAYS, connect, decodeFormLink, decodeShareLink, encodeFormLink, isFormLink, meetOf, shareUrl } from '../src/share/index.ts';
+import { KNOWN_RELAYS, connect, decodeFormLink, decodeShareLink, encodeFormLink, formMeetOf, isFormLink, shareUrl } from '../src/share/index.ts';
 import { publicKeyFromDid } from '@workspace.sh/p2p-runtime';
 
 const seed = (n: number) => new Uint8Array(32).fill(n);
@@ -55,9 +55,11 @@ async function setup(over: { expiresAt?: number | null; cmds?: string[] } = {}) 
   );
   const expiresAt = over.expiresAt === undefined ? null : over.expiresAt;
   const membership = containerEncode(held.map((d) => d.bytes), 'bytes');
-  const grant = await issueFormGrant({ member, membership, rootDid: root.did(), guest: link.did(), share: SHARE, expiresAt });
-  const record = { rootDid: root.did(), share: SHARE, guest: link.did(), grant, expiresAt };
-  return { root, member, link, membership, grant, record, guestSeed: seed(3) };
+  // The link's own key (workspace-protocol#213): the root of the form's grant. `ws` is the workspace's.
+  const host = await principalFromSeed(seed(4));
+  const grant = await issueFormGrant({ member, membership, rootDid: root.did(), host, guest: link.did(), share: SHARE, expiresAt });
+  const record = { rootDid: host.did(), share: SHARE, guest: link.did(), grant, expiresAt };
+  return { root: host, ws: root, member, link, membership, grant, record, guestSeed: seed(3) };
 }
 
 const visitorOf = (s: { grant: Uint8Array; guestSeed: Uint8Array }, n = 7) => asVisitor({ grant: s.grant, guestSeed: s.guestSeed, visitorSeed: seed(n), share: SHARE });
@@ -202,10 +204,12 @@ test('time: the link’s end is "expired", a visitor’s wrong clock is "clock"'
   assert.equal(await reason(now - 300_000, request()), 'clock', 'five minutes ahead');
 });
 
-test('revoked: either delegation, or the membership the link rests on, stops all of it', async () => {
+test('revoked: either of the link key’s two delegations stops all of it', async () => {
   const s = await setup();
   const tokens = await Promise.all(containerDecode(s.grant).map(readDelegation));
-  assert.equal(tokens.length, 3);
+  // Two, both from the link's own key: no member's chain is in a form link's grant (workspace-protocol#213).
+  assert.equal(tokens.length, 2);
+  assert.ok(tokens.every((d) => d.issuer === s.root.did()));
   for (const gone of tokens) {
     const checker = await formChecker(s.record, { isRevoked: (cid) => cid === gone.cid });
     const link = await asLink(s.grant, s.guestSeed);
@@ -226,13 +230,13 @@ test('view and edit grants against the two commands: an edit grant covers adding
     ['view', { [SHARE_FORM]: true, [SHARE_ADD]: false }],
     ['edit', { [SHARE_FORM]: true, [SHARE_ADD]: true }],
   ] as ['view' | 'edit', Record<string, boolean>][]) {
-    const grant = await issueGuestGrant({ member: s.member, membership: s.membership, rootDid: s.root.did(), guest: s.link.did(), share: SHARE, access, expiresAt: null });
+    const grant = await issueGuestGrant({ member: s.member, membership: s.membership, rootDid: s.ws.did(), guest: s.link.did(), share: SHARE, access, expiresAt: null });
     const chains = await readChains(grant);
     for (const [cmd, held] of Object.entries(covers)) {
       const chain = chainFor(chains, cmd);
       assert.equal(chain !== undefined, held, `${access} ${cmd}`);
       if (chain === undefined) continue;
-      const checked = await checkInvocation(await forged(s.link, chain, { share: SHARE }, cmd), { audience: s.root.did(), subject: s.root.did(), cmd });
+      const checked = await checkInvocation(await forged(s.link, chain, { share: SHARE }, cmd), { audience: s.ws.did(), subject: s.ws.did(), cmd });
       assert.equal(checked.ok, true, `${access} ${cmd}: ${checked.ok ? '' : checked.error}`);
     }
     // A form link's member takes neither: they aren't proofs its record holds.
@@ -245,7 +249,7 @@ test('view and edit grants against the two commands: an edit grant covers adding
     await assert.rejects(guestRequest({ grant: s.grant, guestSeed: s.guestSeed, share: SHARE, op, path: 'a.table' }), /does not allow|can only view/);
     const chain = (await readChains(s.grant)).find((c) => c.at(-1)!.cmd === (op === 'list' || op === 'read' ? SHARE_FORM : SHARE_ADD))!;
     const asked = await forged(s.link, chain, { share: SHARE, path: 'a.table' }, chain.at(-1)!.cmd);
-    const said = await checkGuestRequest(asked, { rootDid: s.root.did(), guest: s.link.did(), share: SHARE, op, path: 'a.table', replayStore: replayStore() });
+    const said = await checkGuestRequest(asked, { rootDid: s.ws.did(), guest: s.link.did(), share: SHARE, op, path: 'a.table', replayStore: replayStore() });
     assert.equal(said.ok, false, op);
   }
 });
@@ -273,18 +277,18 @@ test('a delegation that isn’t the record’s is refused before its policy is e
 
 test('the link holds no path, name, view or device, and each opener refuses the other’s links', async () => {
   const s = await setup();
-  const root = publicKeyFromDid(s.root.did() as Parameters<typeof publicKeyFromDid>[0]);
-  const link = { relay: 'wss://relay.example.com', root, guestSeed: s.guestSeed, id: 'f'.repeat(32), meet: meetOf(s.guestSeed) };
+  const host = publicKeyFromDid(s.root.did() as Parameters<typeof publicKeyFromDid>[0]);
+  const link = { relay: 'wss://relay.example.com', host, guestSeed: s.guestSeed, id: 'f'.repeat(32), meet: formMeetOf(host) };
   const value = encodeFormLink(link);
-  // The relay's address written out, the workspace's root key, the seed and the id: 172 characters here, 133 on a relay every app knows.
+  // The relay's address written out, the link's own key, the seed and the id: 172 characters here, 133 on a relay every app knows.
   assert.equal(value.length, 172);
   assert.equal(encodeFormLink({ ...link, relay: KNOWN_RELAYS[0]! }).length, 133);
   const url = shareUrl('https://example.com/open', link);
   assert.equal(url, `https://example.com/open#share=${value}`);
   for (const text of [value, `#share=${value}`, url]) {
     const back = decodeFormLink(text);
-    assert.deepEqual([...back.root], [...root]);
-    assert.deepEqual({ ...back, root: [], guestSeed: [...back.guestSeed], meet: [...back.meet] }, { ...link, root: [], guestSeed: [...link.guestSeed], meet: [...link.meet] });
+    assert.deepEqual([...back.host], [...host]);
+    assert.deepEqual({ ...back, host: [], guestSeed: [...back.guestSeed], meet: [...back.meet] }, { ...link, host: [], guestSeed: [...link.guestSeed], meet: [...link.meet] });
     assert.equal(isFormLink(text), true);
   }
   assert.throws(() => decodeShareLink(value), /opens a form/);

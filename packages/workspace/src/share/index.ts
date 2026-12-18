@@ -14,7 +14,7 @@
 // and so is a member's proof of who it is (./member.ts).
 
 export { guestSeedFor, guestDidFor } from './guest-key.ts';
-export { encodeShareLink, decodeShareLink, encodeFormLink, decodeFormLink, isFormLink, meetOf, shareUrl, ShareLinkError, KNOWN_RELAYS, type ShareLink, type FormLink } from './link.ts';
+export { encodeShareLink, decodeShareLink, encodeFormLink, decodeFormLink, formMeetOf, isFormLink, meetOf, shareUrl, ShareLinkError, KNOWN_RELAYS, type ShareLink, type FormLink } from './link.ts';
 export { connect, ShareUnavailable, type SharedFiles, type SharedFs, type ConnectOptions } from './guest.ts';
 export { serveShare, type ShareFs, type ServeShareOptions, type ServedShare } from './serve.ts';
 export { ShareScope, SharePathError, cleanPath } from './paths.ts';
