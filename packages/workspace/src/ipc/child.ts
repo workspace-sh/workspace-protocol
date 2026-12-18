@@ -24,6 +24,7 @@ import b4a from 'b4a';
 import { guestDidFor } from '../share/guest-key.ts';
 import { FORM_ADDED, type FormAdded, type FormEntry, type FormHost } from '../share/form-wire.ts';
 import { ShareScope } from '../share/paths.ts';
+import { FormUnavailable, newEntryId, openForm, type OpenFormOptions } from '../share/form.ts';
 import type { LinkShare } from '../types.ts';
 import type {
   AskCodeEvent,
@@ -38,6 +39,7 @@ import type {
   RequestEndedEvent,
   RequestEvent,
   WsAskCancelResult,
+  FormLinkResult,
   WsCloseResult,
   WsEntriesResult,
   WsFlushResult,
@@ -212,6 +214,12 @@ export class WorkspaceChild {
   private joins = new Map<string, AbortController>();
   /** Asks in progress that can be cancelled, by `askId`. */
   private asks = new Map<string, AbortController>();
+  /**
+   * Each form answer's visitor key, by the answer's entry: a fresh key for every answer, so two answers can't be
+   * told to be one sender's, and the same key when one is tried again, so it isn't added twice. Kept while the
+   * child runs; the oldest go first.
+   */
+  private formVisitors = new Map<string, Uint8Array>();
   /** The DHT used when a create or open request names none. */
   private defaultBootstrap: BootstrapNode[] | undefined;
   /** The relays every workspace this child opens may meet its devices through. */
@@ -718,6 +726,39 @@ export class WorkspaceChild {
         const ask = this.asks.get(params.askId);
         ask?.abort();
         return { cancelled: ask !== undefined } satisfies WsAskCancelResult;
+      }
+      case 'formLink': {
+        const fail = (e: unknown): FormLinkResult => {
+          if (e instanceof FormUnavailable) return { ok: false, reason: e.reason, message: e.message };
+          throw e;
+        };
+        const timeoutMs = params.timeoutMs ?? 20_000;
+        // The same relay socket the workspace's own links use (Bare's, in the worklet); its own type is the share client's.
+        const socket = this.relaySocket ? { socket: this.relaySocket as NonNullable<OpenFormOptions['socket']> } : {};
+        if (params.op === 'open') {
+          try {
+            const form = await openForm(params.link, { timeoutMs, ...socket });
+            return { ok: true, questionsHex: b4a.toString(form.questions, 'hex'), expiresAt: form.expiresAt } satisfies FormLinkResult;
+          } catch (e) {
+            return fail(e);
+          }
+        }
+        if (params.answerHex === undefined) throw new Error('a form answer needs answerHex');
+        const entry = params.entry ?? newEntryId();
+        let visitorSeed = this.formVisitors.get(entry);
+        if (!visitorSeed) {
+          // 32 random bytes from libsodium (as the entry ids are), on every platform the child runs on.
+          visitorSeed = hexToBytes(newEntryId() + newEntryId());
+          this.formVisitors.set(entry, visitorSeed);
+          while (this.formVisitors.size > 256) this.formVisitors.delete(this.formVisitors.keys().next().value as string);
+        }
+        try {
+          const form = await openForm(params.link, { timeoutMs, visitorSeed, ...socket });
+          const added = await form.add(hexToBytes(params.answerHex), { entry, timeoutMs: Math.max(timeoutMs, 60_000) });
+          return { ok: true, entry: added.entry } satisfies FormLinkResult;
+        } catch (e) {
+          return fail(e);
+        }
       }
       case 'wsInvite': {
         const ws = this.require(params.handle);
