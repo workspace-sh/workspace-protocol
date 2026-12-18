@@ -22,6 +22,7 @@ import Protomux from 'protomux';
 import c from 'compact-encoding';
 import { meetAt, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
+import { puzzlePayload, solvePuzzle, type PuzzleChallenge } from '@workspace.sh/p2p-runtime/puzzle';
 import type { Did } from '@workspace.sh/ucan-boundary';
 
 import { ENTRY_ID, addRequest, asLink, asVisitor, formRequest, formRoot, helloOf, type FormAsker } from './form-grant.ts';
@@ -51,6 +52,7 @@ const WORDS: Record<FormUnavailableReason, string> = {
   invalid: 'This answer doesn’t fit the form.',
   changed: 'The questions have changed. Open the form again.',
   unavailable: 'The form can’t be reached just now. Try again in a while.',
+  puzzle: 'This answer couldn’t be checked. Send it again.',
 };
 
 /** A form that could not be opened or answered, with words for the person holding the link. */
@@ -83,12 +85,24 @@ export interface OpenForm {
   /** When the link stops working, in milliseconds since epoch, or null for never. */
   readonly expiresAt: number | null;
   /**
+   * The proof of work the member who gave the questions asks for an answer
+   * (workspace-protocol#181), for a page to solve while the form is filled in
+   * (ALTCHA's widget takes it as it is); null when that member asks for none.
+   */
+  readonly puzzle: PuzzleChallenge | null;
+  /**
    * Add an answer. Resolves once a member has saved it, trying again for
    * `timeoutMs` if the connection drops or nobody is there. To try again after
    * it gives up, pass the same `entry`, so an answer that was saved, and whose
    * reply was lost, isn't added twice.
+   *
+   * `puzzle` is the widget's payload for `this.puzzle`: sent when the answer
+   * reaches the member who issued it. A member that issued another challenge
+   * (another device serving the link, or the first one's expired) has its own
+   * solved here, which takes a moment; with no payload at all, every challenge
+   * is solved here.
    */
-  add(answer: Uint8Array, opts?: { entry?: string; timeoutMs?: number }): Promise<{ entry: string }>;
+  add(answer: Uint8Array, opts?: { entry?: string; timeoutMs?: number; puzzle?: string }): Promise<{ entry: string }>;
 }
 
 const random = (n: number): Uint8Array => {
@@ -126,7 +140,17 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
    * One connection, one request. A short link holds no grant: the member met is asked for it first, and it
    * must lead back to the root the link names, before `asker` (which needs it) says hello.
    */
-  async function ask(asker: () => Promise<FormAsker>, seed: Uint8Array, request: (asker: FormAsker) => Promise<{ header: Header; data?: Uint8Array }>, timeoutMs: number): Promise<Uint8Array> {
+  /** What a connection's member said with its chain: who it is, and the challenge it set, if any. */
+  interface Met {
+    member: Did;
+    puzzle: PuzzleChallenge | null;
+  }
+  async function ask(
+    asker: () => Promise<FormAsker>,
+    seed: Uint8Array,
+    request: (asker: FormAsker, met: Met) => Promise<{ header: Header; data?: Uint8Array }>,
+    timeoutMs: number,
+  ): Promise<{ data: Uint8Array; met: Met }> {
     const conn = await meetAt({
       url: link.relay,
       keyPair: keyPairFromSeed(seed),
@@ -138,9 +162,9 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       ...(opts.socket ? { socket: opts.socket } : {}),
     });
     if (!conn) throw new FormUnavailable('offline');
-    return new Promise<Uint8Array>((resolve, reject) => {
+    return new Promise<{ data: Uint8Array; met: Met }>((resolve, reject) => {
       let asked: string | null = null;
-      let met = false;
+      let met: Met | null = null;
       const finish = (end: () => void) => {
         clearTimeout(timer);
         end();
@@ -173,24 +197,26 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
           link.expiresAt = typeof header.expiresAt === 'number' ? header.expiresAt : null;
           return hello();
         }
-        if (header.t === 'member' && !met) {
-          met = true;
+        if (header.t === 'member' && met === null) {
+          const member = didFromPublicKey(conn.remotePublicKey) as Did;
+          const puzzle = isChallenge(header.puzzle) ? header.puzzle : null;
+          met = { member, puzzle };
           // `/workspace/files/edit`, and not adding: everybody holding the link can show a chain for that.
           const checked = await checkMember(new Uint8Array(data), {
-            peer: didFromPublicKey(conn.remotePublicKey) as Did,
+            peer: member,
             rootDid,
             cmd: SHARE_EDIT,
             now: now(),
           });
           // Not a member: nothing is sent to it, and another connection may find one.
           if (!checked.ok) return fail('offline');
-          const { header: req, data: body } = await request(made!);
+          const { header: req, data: body } = await request(made!, met);
           asked = req.t;
           message.send(frame(req, body ?? null));
           return;
         }
-        if (asked === 'form' && header.t === 'form' && data.length <= MAX_FORM_BYTES) return finish(() => resolve(new Uint8Array(data)));
-        if (asked === 'add' && header.t === 'added') return finish(() => resolve(new Uint8Array(0)));
+        if (asked === 'form' && header.t === 'form' && data.length <= MAX_FORM_BYTES) return finish(() => resolve({ data: new Uint8Array(data), met: met! }));
+        if (asked === 'add' && header.t === 'added') return finish(() => resolve({ data: new Uint8Array(0), met: met! }));
         // Anything else is not this protocol.
         fail('offline');
       }
@@ -218,7 +244,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
     }
   }
 
-  const questions = await trying(opts.timeoutMs ?? 30_000, async (left) =>
+  const asked = await trying(opts.timeoutMs ?? 30_000, async (left) =>
     ask(
       () => asLink(link.grant!, link.guestSeed),
       link.guestSeed,
@@ -226,23 +252,63 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       left,
     ),
   );
+  // Whose challenge the page will solve: its payload is sent to that member alone.
+  const solvingFor = asked.met.puzzle === null ? null : asked.met.member;
 
   return {
-    questions,
+    questions: asked.data,
     visitor,
     expiresAt: link.expiresAt ?? null,
-    async add(answer, { entry = newEntryId(), timeoutMs = 60_000 } = {}) {
+    puzzle: asked.met.puzzle,
+    async add(answer, { entry = newEntryId(), timeoutMs = 60_000, puzzle } = {}) {
       if (answer.length > MAX_FORM_BYTES) throw new FormUnavailable('invalid', 'This answer is too large to send.');
       if (!ENTRY_ID.test(entry)) throw new Error('an entry’s id is 16 to 64 letters, digits, - or _');
       const bytes = new Uint8Array(answer);
+      // The page's solution is used once, by the member that set it: a second try is a new challenge.
+      let solved = puzzle;
       await trying(timeoutMs, async (left) => {
-        const request = async (asker: FormAsker) => ({
-          header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, now()), 'base64') },
-          data: bytes,
-        });
+        const request = async (asker: FormAsker, met: Met) => {
+          let proof: string | undefined;
+          if (met.puzzle !== null) {
+            if (solved !== undefined && met.member === solvingFor) {
+              proof = solved;
+              solved = undefined;
+            } else {
+              // Bounded: no member's challenge keeps a page busy for long (the most a busy link asks is well under this).
+              const solution = solvePuzzle(met.puzzle, MOST_PUZZLE_WORK);
+              if (solution !== null) proof = puzzlePayload(met.puzzle, solution);
+            }
+          }
+          return {
+            header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, now()), 'base64'), ...(proof === undefined ? {} : { puzzle: proof }) },
+            data: bytes,
+          };
+        };
         return ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed, share: link.id, now: now() }), visitorSeed, request, left);
       });
       return { entry };
     },
   };
+}
+
+/** The most key derivations a page spends on one challenge: the busiest default (8 × 40 000) with room to spare. */
+const MOST_PUZZLE_WORK = 1_000_000;
+
+/** Whether a member's `puzzle` is a challenge in the shape this page can solve: anything else is ignored. */
+function isChallenge(value: unknown): value is PuzzleChallenge {
+  if (typeof value !== 'object' || value === null) return false;
+  const v = value as { parameters?: Record<string, unknown>; signature?: unknown };
+  const p = v.parameters;
+  return (
+    typeof v.signature === 'string' &&
+    typeof p === 'object' &&
+    p !== null &&
+    p.algorithm === 'SHA-256' &&
+    typeof p.nonce === 'string' &&
+    typeof p.salt === 'string' &&
+    typeof p.keyPrefix === 'string' &&
+    Number.isInteger(p.cost) &&
+    (p.cost as number) >= 1 &&
+    (p.cost as number) <= 16
+  );
 }

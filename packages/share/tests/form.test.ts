@@ -12,6 +12,7 @@ import { startRelayServer } from '../../relay/src/node.ts';
 import { didFromSeed } from '@workspace.sh/p2p-runtime';
 import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
 import { meetAt, type RelaySocket } from '@workspace.sh/p2p-runtime/relay';
+import { puzzlePayload, solvePuzzle, type PuzzleChallenge } from '@workspace.sh/p2p-runtime/puzzle';
 import { createEnvelope } from '@workspace.sh/portable-bootstrap';
 import { containerDecode, containerEncode, delegate, principalFromSeed, readDelegation, type Did } from '@workspace.sh/ucan-boundary';
 import { connect, decodeFormLink, newEntryId, openForm, type FormAdded, type FormHost, type FormLink, type FormUnavailable } from '@workspace.sh/workspace/share';
@@ -134,8 +135,14 @@ async function letIn(link: FormLink, visitor: Uint8Array | null) {
   const one = await raw(link, visitor ?? link.guestSeed);
   const answer = one.next();
   one.send({ t: 'hello' }, helloOf(asker));
-  assert.equal((await answer)?.header.t, 'member');
-  return { ...one, asker };
+  const member = (await answer)?.header;
+  assert.equal(member?.t, 'member');
+  /** The member's proof of work for this connection, solved as a page's widget would (workspace-protocol#181). */
+  const solved = () => {
+    const challenge = member!.puzzle as PuzzleChallenge;
+    return puzzlePayload(challenge, solvePuzzle(challenge)!);
+  };
+  return { ...one, asker, solved };
 }
 const b64 = (b: Uint8Array) => b4a.toString(b, 'base64');
 
@@ -262,16 +269,16 @@ test('one connection takes one request, and a copied one is refused on the next'
   const one = await letIn(link, visitor);
   const invocation = await addRequest(one.asker, link.id, newEntryId(), answer);
   let said = one.next();
-  one.send({ t: 'add', inv: b64(invocation) }, answer);
+  one.send({ t: 'add', inv: b64(invocation), puzzle: one.solved() }, answer);
   assert.equal((await said)?.header.t, 'added');
-  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), answer)) }, answer);
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), answer)), puzzle: one.solved() }, answer);
   await wait(200);
   assert.equal(one.heard.length, 2, 'nothing more is answered');
   one.close();
 
   const two = await letIn(link, visitor);
   said = two.next();
-  two.send({ t: 'add', inv: b64(invocation) }, answer);
+  two.send({ t: 'add', inv: b64(invocation), puzzle: two.solved() }, answer);
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'refused' });
   assert.equal(t.rows.size, 1);
 });
@@ -318,13 +325,22 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
   questions.close();
   const visitor = await letIn(link, seed(60));
   said = visitor.next();
-  visitor.send({ t: 'add', inv: b64(await addRequest(visitor.asker, link.id, 'first-entry-0001', bytes('x'))) }, bytes('x'));
+  visitor.send({ t: 'add', inv: b64(await addRequest(visitor.asker, link.id, 'first-entry-0001', bytes('x'))), puzzle: visitor.solved() }, bytes('x'));
   await said;
   frames.push(...visitor.heard);
 
-  assert.deepEqual(frames.map((f) => f.header), [{ t: 'member' }, { t: 'form' }, { t: 'member' }, { t: 'no', reason: 'invalid' }], 'and not one field more');
+  // The challenge with each `member` is the only field more: its parameters, and nothing in them but the work and what it's for.
+  const challenges = frames.flatMap((f) => (f.header.t === 'member' ? [f.header.puzzle as PuzzleChallenge] : []));
+  assert.equal(challenges.length, 2);
+  for (const ch of challenges) {
+    assert.deepEqual(Object.keys(ch).sort(), ['parameters', 'signature']);
+    assert.deepEqual(Object.keys(ch.parameters).sort(), ['algorithm', 'cost', 'data', 'expiresAt', 'keyLength', 'keyPrefix', 'keySignature', 'nonce', 'salt']);
+    assert.deepEqual(ch.parameters.data, { purpose: `form:${link.id}:${didFromSeed(ANN)}` });
+  }
+  const bare = frames.map(({ header: { puzzle: _puzzle, ...rest } }) => rest);
+  assert.deepEqual(bare, [{ t: 'member' }, { t: 'form' }, { t: 'member' }, { t: 'no', reason: 'invalid' }], 'and not one field more');
   assert.equal(text(frames[1]!.data), '{"questions":["Name?"]}');
-  const everything = [...frames.map((f) => text(f.data)), made.fragment, ...containerDecode(link.grant!).map((d) => text(d))].join('\n');
+  const everything = [...frames.map((f) => `${JSON.stringify(f.header)}\n${text(f.data)}`), made.fragment, ...containerDecode(link.grant!).map((d) => text(d))].join('\n');
   for (const secret of [PATH, 'Clients', 'Intake', 'Elsewhere', VIEW, 'private answer', 'first-entry', before.visitor]) {
     assert.equal(everything.includes(secret), false, secret);
   }
@@ -347,7 +363,7 @@ test('what the application throws, or takes too long over, is never said', async
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'unavailable' });
   const two = await letIn(link, seed(61));
   said = two.next();
-  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, newEntryId(), bytes('x'))) }, bytes('x'));
+  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, newEntryId(), bytes('x'))), puzzle: two.solved() }, bytes('x'));
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'unavailable' });
 
   failing.form = () => new Promise(() => {});
@@ -422,6 +438,67 @@ test('an edit link’s holder can’t pose as a member either', async () => {
   const checked = await checkMember(edit, { peer: guest, rootDid: didFromSeed(ROOT) as Did, cmd: SHARE_EDIT });
   assert.equal(checked.ok, false);
   assert.match(checked.ok ? '' : checked.error, /polic|argument/i);
+});
+
+// The proof of work on answers (workspace-protocol#181).
+
+test('an answer with no solution to the member’s challenge is refused, and nothing is added', async () => {
+  const { t, link } = await published();
+  const one = await letIn(link, seed(70));
+  const said = one.next();
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('x'))) }, bytes('x'));
+  assert.deepEqual((await said)?.header, { t: 'no', reason: 'puzzle' });
+  assert.equal(t.rows.size, 0);
+});
+
+test('a solution is taken once: sent again on another connection, it is refused', async () => {
+  const { t, link } = await published();
+  const one = await letIn(link, seed(71));
+  const proof = one.solved();
+  let said = one.next();
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('a'))), puzzle: proof }, bytes('a'));
+  assert.equal((await said)?.header.t, 'added');
+  one.close();
+  const two = await letIn(link, seed(71));
+  said = two.next();
+  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, newEntryId(), bytes('b'))), puzzle: proof }, bytes('b'));
+  assert.deepEqual((await said)?.header, { t: 'no', reason: 'puzzle' });
+  assert.equal(t.rows.size, 1);
+});
+
+test('a solution to an expired challenge is refused', async () => {
+  const { t, link } = await published({ formPuzzle: { ttlS: 1 } });
+  const one = await letIn(link, seed(72));
+  const proof = one.solved();
+  await wait(2_100);
+  const said = one.next();
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('x'))), puzzle: proof }, bytes('x'));
+  assert.deepEqual((await said)?.header, { t: 'no', reason: 'puzzle' });
+  assert.equal(t.rows.size, 0);
+});
+
+test('a page solves the challenge given with the questions while the form is filled in, and its answer is taken', async () => {
+  const { t, made } = await published();
+  const form = await openForm(made.fragment, opts);
+  assert.ok(form.puzzle, 'the questions come with a challenge');
+  // What ALTCHA's widget hands the page, made here the same way.
+  const payload = puzzlePayload(form.puzzle!, solvePuzzle(form.puzzle!)!);
+  const { entry } = await form.add(bytes('{"Name":"Ana"}'), { puzzle: payload });
+  assert.deepEqual([...t.rows.keys()], [entry]);
+});
+
+test('a member that asks for no proof of work (one from before) takes answers as it did, from new pages and old', async () => {
+  const { t, made, link } = await published({ formPuzzle: false });
+  // A new page: it finds no challenge, and sends none.
+  const form = await openForm(made.fragment, opts);
+  assert.equal(form.puzzle, null);
+  await form.add(bytes('new page'));
+  // An old page, by hand: no puzzle field at all.
+  const one = await letIn(link, seed(73));
+  const said = one.next();
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('old page'))) }, bytes('old page'));
+  assert.equal((await said)?.header.t, 'added');
+  assert.equal(t.rows.size, 2);
 });
 
 test('a Viewer makes no form link, and serves none', async () => {

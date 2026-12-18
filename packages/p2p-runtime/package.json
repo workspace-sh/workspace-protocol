@@ -27,6 +27,10 @@
       "types": "./src/derive.ts",
       "default": "./src/derive.ts"
     },
+    "./puzzle": {
+      "types": "./src/puzzle.ts",
+      "default": "./src/puzzle.ts"
+    },
     "./node": {
       "types": "./src/runtime.node.ts",
       "default": "./src/runtime.node.ts"
@@ -123,6 +127,7 @@
   "devDependencies": {
     "@types/node": "^22.9.0",
     "@types/ws": "8.18.1",
+    "altcha-lib": "2.10.0",
     "typescript": "^5.6.0",
     "ws": "8.18.3"
   },

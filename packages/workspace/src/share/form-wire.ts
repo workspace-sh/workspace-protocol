@@ -2,13 +2,19 @@
 // the share protocol's frames (wire.ts), and one request for each connection
 // (docs/network/live-share.md, "Opening and answering").
 //
-//   visitor → member   { t: 'hello' }        + the chain its key holds
-//   member  → visitor  { t: 'member' }       + the member's own chain
+//   visitor → member   { t: 'hello' }           + the chain its key holds
+//   member  → visitor  { t: 'member', puzzle? } + the member's own chain
 //   visitor → member   { t: 'form', inv }
-//   member  → visitor  { t: 'form' }         + the questions
-//   visitor → member   { t: 'add', inv }     + the answer
+//   member  → visitor  { t: 'form' }            + the questions
+//   visitor → member   { t: 'add', inv, puzzle? } + the answer
 //   member  → visitor  { t: 'added' }
-//   member  → visitor  { t: 'no', reason }   then the connection ends
+//   member  → visitor  { t: 'no', reason }      then the connection ends
+//
+// `puzzle` (workspace-protocol#181): a member that asks for a proof of work
+// sends a challenge with every `member` (p2p-runtime/puzzle), and takes an
+// answer only with a solution to a challenge it issued itself. A member that
+// doesn't ask sends none, and a visitor that finds none sends none: pages and
+// members from before both go on as they did.
 
 import type { Did } from '@workspace.sh/ucan-boundary';
 
@@ -21,7 +27,7 @@ export const MAX_FORM_BYTES = 256 * 1024;
 export const MAX_CONNECTION_BYTES = 512 * 1024;
 
 /** Everything a visitor can be told in place of what it asked for. */
-export const FORM_REASONS = ['expired', 'revoked', 'closed', 'clock', 'refused', 'invalid', 'changed', 'unavailable'] as const;
+export const FORM_REASONS = ['expired', 'revoked', 'closed', 'clock', 'refused', 'invalid', 'changed', 'unavailable', 'puzzle'] as const;
 export type FormReason = (typeof FORM_REASONS)[number];
 
 /** An answer, as the application is given it. */
