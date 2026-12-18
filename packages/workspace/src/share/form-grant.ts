@@ -2,7 +2,10 @@
 // UCAN 1.0 (docs/network/live-share.md, "Forms").
 //
 // The grant is two delegations to the link's key, `/workspace/files/read/form`
-// and `/workspace/files/edit/add`, each naming the share in its policy. The
+// and `/workspace/files/edit/add`, each naming the share in its policy, made
+// by the link's own host key (workspace-protocol#213): the link is the root of
+// its own authority, so nothing a visitor is sent names the workspace or a
+// member. A member may make one only if its own role shares and adds. The
 // questions are asked for with the link's key. An answer is added with a key
 // the visitor's page made, which the link's key delegates the second command
 // to: that one hop, and no other. The serving member holds the grant in the
@@ -54,32 +57,34 @@ const policyFor = (share: string) => [['==', '.share', share]];
 /** A form link can't be made from this membership. */
 export class FormGrantError extends Error {}
 
-/** Sign a form link's grant: the member's chains for the two commands, then the delegation of each to the link's key. */
+/**
+ * Sign a form link's grant: the link's host key delegates each of the two commands to the link's key. The
+ * member making it is checked first (its role must share, as well as add), but its chain isn't put in the
+ * grant, so the link says nothing of the member or the workspace.
+ */
 export async function issueFormGrant(opts: {
   member: Principal;
   /** The member's membership, root to this device. Absent when this device is the root. */
   membership?: Uint8Array;
   rootDid: Did;
+  /** The link's own host key: the grant's issuer and subject. */
+  host: Principal;
   guest: Did;
   share: string;
   /** Milliseconds since epoch, or null for no end. */
   expiresAt: number | null;
 }): Promise<Uint8Array> {
-  const held: Delegated[] = [];
   if (opts.member.did() !== opts.rootDid) {
     const chains = opts.membership === undefined ? [] : await readChains(opts.membership);
     // Making any link is sharing: the member's role must share, as well as add.
-    if (chainFor(chains, SHARE_MAKE) === undefined) throw new FormGrantError('only someone who can edit this workspace’s files can make a form link');
-    for (const cmd of [SHARE_FORM, SHARE_ADD]) {
-      const chain = chainFor(chains, cmd);
-      if (chain === undefined) throw new FormGrantError('only someone who can edit this workspace’s files can make a form link');
-      held.push(...chain);
+    for (const cmd of [SHARE_MAKE, SHARE_FORM, SHARE_ADD]) {
+      if (chainFor(chains, cmd) === undefined) throw new FormGrantError('only someone who can edit this workspace’s files can make a form link');
     }
   }
   const expiration = opts.expiresAt === null ? null : Math.floor(opts.expiresAt / 1000);
   const to = (cmd: string) =>
-    delegate({ issuer: opts.member, audience: opts.guest, subject: opts.rootDid, cmd, policy: policyFor(opts.share), expiration });
-  return containerEncode([...held, await to(SHARE_FORM), await to(SHARE_ADD)].map((d) => d.bytes), 'bytes');
+    delegate({ issuer: opts.host, audience: opts.guest, subject: opts.host.did() as Did, cmd, policy: policyFor(opts.share), expiration });
+  return containerEncode([await to(SHARE_FORM), await to(SHARE_ADD)].map((d) => d.bytes), 'bytes');
 }
 
 /** The grant's chain to the link's key for `cmd`, root first. */
@@ -89,7 +94,7 @@ async function chainIn(grant: Uint8Array, guest: Did, cmd: string): Promise<read
   return chain;
 }
 
-/** The workspace a form link is for, read from its grant. */
+/** The key a form link's grant comes from (its host key, workspace-protocol#213), read from the grant. */
 export async function formRoot(grant: Uint8Array, guestSeed: Uint8Array): Promise<Did> {
   const guest = (await principalFromSeed(guestSeed)).did();
   await chainIn(grant, guest, SHARE_ADD);
@@ -154,6 +159,7 @@ export function addRequest(asker: FormAsker, share: string, entry: string, bytes
 
 /** A form link as a serving member knows it, from the workspace's record. */
 export interface FormLinkRecord {
+  /** The link's host key's DID: what the grant, and every request, is rooted in. */
   readonly rootDid: Did;
   readonly share: string;
   /** The link's key. */

@@ -37,6 +37,8 @@ import {
   expiredDays,
   meetingEvent,
   outcomeOfClose,
+  checkHostProof,
+  lobbyName,
   meetingFrom,
   meetingKeyFrom,
   newSide,
@@ -103,16 +105,21 @@ app.get('/v1/pair/:key', (c) => {
 // Serving and reaching: the key's lobby says which meeting, and the
 // connection goes to that meeting's own object, named apart from pairing's.
 app.get('/v1/:role/:key', async (c) => {
-  const at = meetingFrom(new URL(c.req.url).pathname);
+  const url = new URL(c.req.url);
+  const at = meetingFrom(url.pathname);
   if (!at || at.role === 'pair') return c.text('Not Found', 404);
   if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') return c.text('expected a WebSocket', 426);
-  const placed = await c.env.LOBBIES.get(c.env.LOBBIES.idFromName(at.key)).place(at.role);
+  // A host proves it holds the key its meeting is for, before anything is kept for it.
+  if (at.hosted && at.role === 'serve' && !(await checkHostProof(url.searchParams, at.key, Date.now()))) return c.text('Forbidden', 403);
+  // Hosted meetings have their own lobby: a plain serve under the same key never meets a visit.
+  const lobby = lobbyName(at);
+  const placed = await c.env.LOBBIES.get(c.env.LOBBIES.idFromName(lobby)).place(at.role);
   if (!placed.ok) return turnAway(placed.reason);
-  const stub = c.env.MEETINGS.get(c.env.MEETINGS.idFromName(`served:${at.key}:${placed.meeting}`));
+  const stub = c.env.MEETINGS.get(c.env.MEETINGS.idFromName(`served:${lobby}:${placed.meeting}`));
   const headers = new Headers(c.req.raw.headers);
   headers.set(
     LOBBY_HEADER,
-    JSON.stringify({ key: at.key, meeting: placed.meeting, role: at.role, pairs: placed.pairs } satisfies Placed),
+    JSON.stringify({ key: lobby, meeting: placed.meeting, role: at.role, pairs: placed.pairs } satisfies Placed),
   );
   return stub.fetch(new Request(c.req.raw, { headers }));
 });
