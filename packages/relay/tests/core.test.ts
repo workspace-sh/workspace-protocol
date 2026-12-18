@@ -131,3 +131,14 @@ test('an address is counted as itself, or an IPv6 one by its /64', () => {
   assert.equal(addressKey('2001:db8:1:2:aaaa::1'), addressKey('2001:db8:1:2:bbbb::9'));
   assert.notEqual(addressKey('2001:db8:1:2::1'), addressKey('2001:db8:1:3::1'));
 });
+
+import { lobbyKeepsUntil } from '../src/core.ts';
+
+test('a lobby lets a waiting meeting go one wait after nobody could still be in it', () => {
+  const l = { ...DEFAULT_LIMITS, waitMs: 1_000, serveWaitMs: 5_000 };
+  assert.equal(lobbyKeepsUntil({ role: 'reach', joinedAt: 100 }, l), 100 + 1_000 + 1_000);
+  assert.equal(lobbyKeepsUntil({ role: 'pair', joinedAt: 100 }, l), 100 + 1_000 + 1_000);
+  assert.equal(lobbyKeepsUntil({ role: 'serve', joinedAt: 100 }, l), 100 + 5_000 + 1_000);
+  // A serving side never waits less than anyone else.
+  assert.equal(lobbyKeepsUntil({ role: 'serve', joinedAt: 0 }, { ...l, serveWaitMs: 10 }), 2_000);
+});
