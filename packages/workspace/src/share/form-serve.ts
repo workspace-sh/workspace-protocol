@@ -29,7 +29,12 @@ export interface FormTimings {
   totalMs: number;
 }
 
-export const FORM_TIMINGS: FormTimings = { helloMs: 10_000, requestMs: 30_000, answerMs: 30_000, leaveMs: 20_000, totalMs: 90_000 };
+/**
+ * A visitor's page says hello the moment the connection is made, so 3 s is ample on a slow phone, and a
+ * connection that says nothing gives up its place quickly: a link takes only a few at once, and one that
+ * stalls on purpose shouldn't hold one for long.
+ */
+export const FORM_TIMINGS: FormTimings = { helloMs: 3_000, requestMs: 30_000, answerMs: 30_000, leaveMs: 20_000, totalMs: 90_000 };
 
 export interface ServeFormOptions {
   /** A Noise connection from p2p-runtime's meetAt, its other end's key proven. */
