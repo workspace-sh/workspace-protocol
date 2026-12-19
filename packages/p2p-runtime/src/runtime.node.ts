@@ -694,6 +694,11 @@ class NodeBase implements MultiLog {
     return this.base.view.system.length as number;
   }
 
+  get systemHeld(): number {
+    const system = this.base.view.system;
+    return Math.min(system.length as number, (system.contiguousLength ?? system.length) as number);
+  }
+
   async getSystem(index: number): Promise<Uint8Array> {
     return new Uint8Array(await this.base.view.system.get(index));
   }

@@ -551,6 +551,12 @@ export interface MultiLog {
   /** A block of the system view. */
   getSystem(index: number): Promise<Uint8Array>;
   /**
+   * How many of the system view's blocks, from the first, this device holds
+   * now: reading those never waits on the network. A view caught up from a
+   * peer can know its length before it holds every block.
+   */
+  readonly systemHeld?: number;
+  /**
    * Append a block to this device's input core. `optimistic` appends one
    * before this device is a writer; `apply` decides whether it counts.
    */

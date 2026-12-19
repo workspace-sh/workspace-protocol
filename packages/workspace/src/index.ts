@@ -1243,10 +1243,17 @@ export class Workspace {
   private removalsAt = -1;
 
   /** Read the log's removals again, if its records have changed: the gate asks before it decides. */
+  /**
+   * Read the removals the log holds. The gate asks this before deciding on a
+   * connection, so it reads only what this device already holds: a block it
+   * would have to fetch could only come over a connection the gate hasn't
+   * admitted yet, and the two would wait on each other for good
+   * (workspace-protocol#210). What arrives later is read on the next call.
+   */
   private async readRemovals(): Promise<void> {
-    if (this.closed || this.base.systemLength === this.removalsAt) return;
-    const length = this.base.systemLength;
-    this.noteRemovals(await systemRecords(this.base), length);
+    const length = Math.min(this.base.systemLength, this.base.systemHeld ?? this.base.systemLength);
+    if (this.closed || length === this.removalsAt) return;
+    this.noteRemovals(await systemRecords(this.base, length), length);
   }
 
   /**
