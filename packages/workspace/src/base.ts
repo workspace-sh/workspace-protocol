@@ -432,9 +432,9 @@ function parse(body: Uint8Array): Record<string, unknown> | null {
 }
 
 /** The system view's records, in order. */
-export async function systemRecords(base: MultiLog): Promise<SystemRecord[]> {
+export async function systemRecords(base: MultiLog, upTo: number = base.systemLength): Promise<SystemRecord[]> {
   const out: SystemRecord[] = [];
-  for (let i = 0; i < base.systemLength; i++) {
+  for (let i = 0; i < upTo; i++) {
     const r = parse(await base.getSystem(i));
     if (r !== null) out.push(r as SystemRecord);
   }
