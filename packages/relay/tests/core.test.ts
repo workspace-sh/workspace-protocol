@@ -39,9 +39,12 @@ const MAX_WAITING = DEFAULT_LIMITS.maxWaiting;
 
 test('a path names its key and how the connection takes part', () => {
   const key = 'a'.repeat(64);
-  assert.deepEqual(meetingFrom(`/v1/pair/${key}`), { key, role: 'pair' });
-  assert.deepEqual(meetingFrom(`/v1/serve/${key}`), { key, role: 'serve' });
-  assert.deepEqual(meetingFrom(`/v1/reach/${key}`), { key, role: 'reach' });
+  assert.deepEqual(meetingFrom(`/v1/pair/${key}`), { key, role: 'pair', hosted: false });
+  assert.deepEqual(meetingFrom(`/v1/serve/${key}`), { key, role: 'serve', hosted: false });
+  assert.deepEqual(meetingFrom(`/v1/reach/${key}`), { key, role: 'reach', hosted: false });
+  // Hosting and visiting serve and reach, in lobbies of their own.
+  assert.deepEqual(meetingFrom(`/v1/host/${key}`), { key, role: 'serve', hosted: true });
+  assert.deepEqual(meetingFrom(`/v1/visit/${key}`), { key, role: 'reach', hosted: true });
   assert.equal(meetingFrom(`/v1/watch/${key}`), null);
   assert.equal(meetingFrom('/v1/serve/short'), null);
 });

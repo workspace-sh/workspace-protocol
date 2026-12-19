@@ -117,6 +117,8 @@ export interface ChildForm {
   expiresAt: number | null;
   meet: string;
   grant: Uint8Array;
+  /** The link's own host key's seed, hex (workspace-protocol#213). */
+  host: string;
 }
 
 export interface ChildSharing {
@@ -147,7 +149,7 @@ export interface ChildSharing {
   /** The link to a form this device made, made again: null if it didn't make it. */
   formAgain?(recorded: ChildForm): string | null;
   /** The `/ucan/revoke` of each delegation this device made in a form link's grant. */
-  formRevocations?(recorded: Pick<ChildForm, 'guest' | 'grant'>): Promise<Uint8Array[]>;
+  formRevocations?(recorded: Pick<ChildForm, 'guest' | 'grant' | 'host'>): Promise<Uint8Array[]>;
   /** A file changed on this device, `path` relative to the folder: its guests are told. */
   changed(path: string): void;
   /** What was at `from` is at `to` now, relative to the folder: its shares follow it. */
@@ -184,8 +186,8 @@ const LOOK_MS = 15_000;
 /** The form links among a workspace's, each with all it takes to serve it. */
 function formsOf(links: readonly LinkShare[]): ChildForm[] {
   return links.flatMap((l) =>
-    l.access === 'form' && l.view !== undefined && l.meet !== undefined && l.grant !== undefined
-      ? [{ id: l.id, guest: l.guest as Did, path: l.path, view: l.view, expiresAt: l.expiresAt, meet: l.meet, grant: new Uint8Array(b4a.from(l.grant, 'base64')) }]
+    l.access === 'form' && l.view !== undefined && l.meet !== undefined && l.grant !== undefined && l.host !== undefined
+      ? [{ id: l.id, guest: l.guest as Did, path: l.path, view: l.view, expiresAt: l.expiresAt, meet: l.meet, grant: new Uint8Array(b4a.from(l.grant, 'base64')), host: l.host }]
       : [],
   );
 }
@@ -485,6 +487,7 @@ export class WorkspaceChild {
           updatedAt: Date.now(),
           ...(link.meet ? { meet: link.meet } : {}),
           ...(link.grant ? { grant: link.grant } : {}),
+          ...(link.host ? { host: link.host } : {}),
         });
       }
     }
@@ -939,8 +942,9 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         const seedHex = this.openedWith.get(params.handle)?.seedHex;
         const seed = seedHex === undefined ? null : hexToBytes(seedHex);
-        // Each with whether this device made it, and can send it again; the grant stays here.
-        return (await ws.linkShares()).map(({ grant, ...link }) => ({
+        // Each with whether this device made it, and can send it again; the grant, and a form link's host key,
+        // stay here.
+        return (await ws.linkShares()).map(({ grant, host: _host, ...link }) => ({
           ...link,
           madeHere: link.madeBy === ws.did,
           sendable: seed !== null && grant !== undefined && link.meet !== undefined && guestDidFor(seed, link.id) === link.guest,
@@ -1119,6 +1123,7 @@ export class WorkspaceChild {
           updatedAt: Date.now(),
           meet: made.meet,
           grant: b4a.toString(grant, 'base64'),
+          host: made.host,
         });
         if (!(await ws.linkShares()).some((l) => l.id === made.id)) throw new Error('the workspace did not take the link: this device can’t share files');
         await this.formServing.get(params.handle)?.look();

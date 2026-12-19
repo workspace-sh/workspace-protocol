@@ -145,15 +145,66 @@ export function lobbyKeepsUntil(entry: { role: Role; joinedAt: number }, limits:
   return entry.joinedAt + wait + limits.waitMs;
 }
 
-const MEET_PATH = /^\/v1\/(pair|serve|reach)\/([0-9a-f]{64})$/;
+const MEET_PATH = /^\/v1\/(pair|serve|reach|host|visit)\/([0-9a-f]{64})$/;
 
 /** How a connection takes part: one of two in a meeting, or serving a key or reaching one that is served. */
 export type Role = 'pair' | 'serve' | 'reach';
 
-/** The meeting key and role in a request path, or null if the path is not a meeting request. */
-export function meetingFrom(pathname: string): { key: string; role: Role } | null {
+/**
+ * The meeting key and role in a request path, or null if the path is not a meeting request.
+ *
+ * `host` and `visit` serve and reach as `serve` and `reach` do, in lobbies of their own (`hosted`): only a
+ * device that proves it holds the key the meeting key commits to may host (`checkHostProof`), and a `serve`
+ * connection, which proves nothing, never meets a `visit`. A form's public link is met this way, so someone who
+ * only has the link can't stand in for the members who answer it.
+ */
+export function meetingFrom(pathname: string): { key: string; role: Role; hosted: boolean } | null {
   const m = MEET_PATH.exec(pathname);
-  return m ? { key: m[2]!, role: m[1] as Role } : null;
+  if (!m) return null;
+  const said = m[1]!;
+  const role: Role = said === 'host' ? 'serve' : said === 'visit' ? 'reach' : (said as Role);
+  return { key: m[2]!, role, hosted: said === 'host' || said === 'visit' };
+}
+
+/** What a meeting key is made from for a hosted meeting: shared with the clients that make them. */
+export const HOST_MEET_CONTEXT = 'workspace form host\0';
+/** What a host signs: this, the meeting key in hex, a NUL, and the time in seconds. */
+export const HOST_PROOF_CONTEXT = 'workspace relay host\0';
+/** How far a host's signed time may be from the relay's clock. */
+export const HOST_PROOF_SKEW_S = 120;
+
+const hexBytes = (hex: string): Uint8Array<ArrayBuffer> | null =>
+  /^(?:[0-9a-f]{2})+$/.test(hex) ? new Uint8Array(hex.match(/../g)!.map((b) => parseInt(b, 16))) : null;
+const hexOf = (bytes: ArrayBuffer | Uint8Array): string => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+
+/**
+ * Whether a `host` connection to meeting `key` proves it holds the key the meeting is for: its query carries
+ * `pub` (the Ed25519 public key, hex), `ts` (seconds) and `sig` (hex) over HOST_PROOF_CONTEXT, `key`, NUL and
+ * `ts`. The meeting key must be SHA-256(HOST_MEET_CONTEXT ‖ pub), so nobody can host a meeting under a key of
+ * their own. Uses Web Crypto, as Workers and Node both have it.
+ */
+export async function checkHostProof(query: URLSearchParams, key: string, nowMs: number, subtle: typeof globalThis.crypto.subtle = globalThis.crypto.subtle): Promise<boolean> {
+  try {
+    const pub = hexBytes(query.get('pub') ?? '');
+    const sig = hexBytes(query.get('sig') ?? '');
+    const ts = query.get('ts') ?? '';
+    if (pub === null || pub.length !== 32 || sig === null || sig.length !== 64 || !/^\d{1,12}$/.test(ts)) return false;
+    if (Math.abs(Number(ts) - Math.floor(nowMs / 1000)) > HOST_PROOF_SKEW_S) return false;
+    const context = new TextEncoder().encode(HOST_MEET_CONTEXT);
+    const committed = new Uint8Array(context.length + 32);
+    committed.set(context);
+    committed.set(pub, context.length);
+    if (hexOf(await subtle.digest('SHA-256', committed)) !== key) return false;
+    const signer = await subtle.importKey('raw', pub, { name: 'Ed25519' }, false, ['verify']);
+    return await subtle.verify('Ed25519', signer, sig, new TextEncoder().encode(`${HOST_PROOF_CONTEXT}${key}\0${ts}`));
+  } catch {
+    return false;
+  }
+}
+
+/** The name a key's lobby goes by: hosted meetings are apart from served ones under the same key. */
+export function lobbyName(at: { key: string; hosted: boolean }): string {
+  return at.hosted ? `hosted:${at.key}` : at.key;
 }
 
 /** The meeting key in a request path, or null if the path is not a meeting request. */

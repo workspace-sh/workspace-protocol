@@ -892,6 +892,19 @@ async function knownGrant(ucan: Uint8Array): Promise<KnownGrant | null> {
   return role === null ? null : { role, chains };
 }
 
+/** A form link's host key's DID, from the seed its record keeps (hex, workspace-protocol#213). */
+function hostDidOfSeed(seed: string): Did {
+  return didFromPublicKey(keyPairFromSeed(new Uint8Array(b4a.from(seed, 'hex'))).publicKey) as Did;
+}
+
+/**
+ * A link's revocation, if it holds: one by the workspace's members, rooted in the workspace, or, for a form link,
+ * one by the link's own host key, rooted in that key (its delegations were made by it).
+ */
+async function shareRevocationHolds(container: Uint8Array, rootDid: Did, host: Did | undefined): Promise<Awaited<ReturnType<typeof revocationHolds>>> {
+  return (await revocationHolds(container, rootDid)) ?? (host === undefined ? null : await revocationHolds(container, host));
+}
+
 export class Workspace {
   /** Stable workspace identifier — the root DID's multibase key. */
   readonly id: string;
@@ -1160,10 +1173,13 @@ export class Workspace {
   private noteUnshares(): void {
     void systemRecords(this.base)
       .then(async (records) => {
+        // A form link's delegations are its own host key's (workspace-protocol#213), so are their revocations.
+        const hosts = new Map<string, Did>();
+        for (const r of records) if (r.t === 'share' && r.host !== undefined) hosts.set(r.id, hostDidOfSeed(r.host));
         for (const r of records) {
           if (r.t !== 'unshare') continue;
           for (const text of r.revocations) {
-            const revocation = await revocationHolds(new Uint8Array(b4a.from(text, 'base64')), this.rootDid);
+            const revocation = await shareRevocationHolds(new Uint8Array(b4a.from(text, 'base64')), this.rootDid, hosts.get(r.id));
             if (revocation !== null && !this.revoked.isRevoked(revocation.cid)) this.revoked.add(revocation);
           }
         }
@@ -1183,8 +1199,9 @@ export class Workspace {
     const path = made === undefined ? undefined : made.scope.kind === 'folder' ? asFolder(made.scope.path) : made.scope.path;
     await appendUnshare(this.base, await this.asDevice(), this.rootDid, id, Date.now(), revocations, path);
     // Held here at once, as a revocation published to the key log is: a guest asking in the same breath is refused.
+    const host = made?.host === undefined ? undefined : hostDidOfSeed(made.host);
     for (const container of revocations) {
-      const revocation = await revocationHolds(container, this.rootDid);
+      const revocation = await shareRevocationHolds(container, this.rootDid, host);
       if (revocation !== null) this.revoked.add(revocation);
     }
   }
@@ -3998,12 +4015,18 @@ export class Workspace {
     const on = new Map<string, LinkShare>();
     for (const r of records) {
       if (r.t === 'share') {
-        on.set(r.id, { id: r.id, path: r.scope.path, kind: r.scope.kind, access: r.access, expiresAt: r.expiresAt, guest: r.guest, madeBy: r.madeBy, updatedAt: r.updatedAt, ...(r.scope.also ? { also: r.scope.also } : {}), ...(r.scope.view ? { view: r.scope.view } : {}), ...(r.meet ? { meet: r.meet } : {}), ...(r.grant ? { grant: r.grant } : {}) });
+        on.set(r.id, { id: r.id, path: r.scope.path, kind: r.scope.kind, access: r.access, expiresAt: r.expiresAt, guest: r.guest, madeBy: r.madeBy, updatedAt: r.updatedAt, ...(r.scope.also ? { also: r.scope.also } : {}), ...(r.scope.view ? { view: r.scope.view } : {}), ...(r.meet ? { meet: r.meet } : {}), ...(r.grant ? { grant: r.grant } : {}), ...(r.host ? { host: r.host } : {}) });
       } else if (r.t === 'unshare') {
         on.delete(r.id);
       }
     }
-    return [...on.values()].filter((l) => l.expiresAt === null || l.expiresAt > now).sort((a, b) => b.updatedAt - a.updatedAt);
+    // A form link's grant comes from its own key, not its maker's membership (workspace-protocol#213), so a link
+    // whose maker has been removed is taken off here, as one resting on that membership always was.
+    const { removed } = membership(records);
+    return [...on.values()]
+      .filter((l) => l.expiresAt === null || l.expiresAt > now)
+      .filter((l) => l.access !== 'form' || !removed.has(l.madeBy as Did))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   async people(): Promise<People> {

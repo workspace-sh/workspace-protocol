@@ -46,10 +46,11 @@ workspace's other devices.
 invite's seed is (workspace-protocol#197), and holds only what the guest
 needs to reach the share:
 
-- a version (2) and a kind: files (0) or a form (1);
+- a version (2) and a kind: files (0) or a form (2; kind 1, which named the
+  workspace's root, is no longer read);
 - the relay: its number among the relays every app knows, else its address;
-- the sharing device's public key, for files; the workspace root's, for a
-  form;
+- the sharing device's public key, for files; the link's own host key, for a
+  form (below);
 - a key seed made for this share's guest;
 - the share's id, 16 bytes.
 
@@ -302,11 +303,29 @@ grant or the link.
 ### The link
 
 `<web client>#share=<value>`, as the others, of the form kind. It holds the
-relay, the workspace root's public key, the link's key seed and the share's
-id; never the path, or the sharing device's key that a link to files
-carries. A form link is public, so a visitor doesn't take a member's word for
-which workspace it is: the grant it is sent (`link?`, then `link`, with the
-expiry) must lead back to the root its link names.
+relay, the link's own **host key** (a public key), the link's key seed and the
+share's id; never the path, the workspace's root key or any member's key
+(workspace-protocol#213, decided 19 Dec 2026). A form link is posted in public,
+so it must not lead to the workspace: the root key is also the workspace's
+address on the DHT, from which its devices' network addresses follow.
+
+The host key is made for the one link by the member who makes it. Its secret
+half (the seed) is in the link's record in the log, which only members read.
+It is:
+
+- the root of the link's grant: the two delegations to the link's key are
+  issued by the host key, and carry no member's chain. The member making the
+  link must itself hold sharing, reading forms and adding (checked when it
+  signs), but none of that is in the grant;
+- the key a member serving the link connects with, so the Noise handshake
+  itself proves the member holds the link's key;
+- what the relay asks for before letting a device wait for the link's
+  visitors (below).
+
+The grant the visitor is sent (`link?`, then `link`, with the expiry) must
+lead back to the host key its link names. Links of the earlier kind, which
+named the workspace's root, stop working; nothing reads them (pre-alpha, no
+migration).
 
 ### Opening and answering
 
@@ -371,59 +390,37 @@ devices are online; that an entry was already there. `changed`, `moved` and
 `online` are not part of this protocol. Renaming or moving the table changes
 the record and not the link.
 
-A proof chain names everyone it passes through, so a visitor does learn some
-DIDs, and this can't be avoided while UCAN's chains are the proof:
-
-- the workspace's root, and the member who made the link (and, if that device
-  got its access from another of the person's devices, that one);
-- the member serving the connection, and its chain.
-
-A DID is a key, not a name. The root's DID is also the workspace's public
-address (`workspace://v1/<id>`): whoever has it can find the workspace's
-devices on the DHT, ask to join if the workspace answers such requests, and
-open a connection that its gate then refuses. Posting a form link posts that
-address. Over many connections, the members seen serving also put a floor
-under how many there are.
+A visitor learns two keys, both made for this link alone: the host key and
+the link's key. Never the workspace's root, which is also its address on the
+DHT, nor the member who made the link or any member serving it: serving
+members all connect as the host key, and a proof of work's challenge names
+the serving device by a tag only that device can make from its seed and the
+link, not by its DID. The relay sees the visitor's address and the host's,
+and the meeting key, as for any link.
 
 ### Who answers
 
-Anyone who knows a meeting key can wait under it at the relay: the relay's
-operator, and everybody holding a form link. So the serving member proves
-itself before the visitor sends anything typed. It shows its own chain from
-the workspace's root, and the visitor checks, with the same check a member
-makes of a chain, that:
+Members wait for a form link's visitors at a **hosted meeting** of the relay
+(`/v1/host/<key>`; visitors use `/v1/visit/<key>`): its key is
+SHA-256(`workspace form host\0` ‖ host public key), and the relay lets a device
+host it only with a signature, by the host key's secret half, over the
+meeting key and the current time (`?pub=…&ts=…&sig=…`, within a few minutes of
+the relay's clock). So someone who holds only the link, the relay's operator
+included, can't wait for its visitors: they have the host key's public half,
+not its secret. A host and a visitor at the same meeting are paired as a
+`serve` and a `reach` are elsewhere; a plain `serve` is never paired with a
+`visit`.
 
-- it starts at the root DID in the link's own grant;
-- it ends at the key the Noise handshake proved is on the other end;
-- it grants `/workspace/files/edit`, with no arguments.
+The visitor then checks that the key the Noise handshake proved is on the
+other end is the host key its link names, before sending anything typed. A
+member sends no chain of its own: holding the host key, from the log only
+members read, is the proof.
 
-The last is why the command is not `/workspace/files/edit/add`. Everybody
-holding the link holds that, and could show the link's own grant as if it were
-a membership. Every grant a link carries has a policy on `.share`, and a
-policy on an argument that isn't there refuses, so no link's grant, of this
-share or any other, an edit link's included, passes as a membership.
-
-**A removed member can still pose as one.** A membership has no expiry, and the
-visitor has no revocation list, so someone removed from the workspace who has
-the link can wait at the relay, show a chain that checks, and take the answers
-of the visitors they are paired with. What the specifications offer:
-
-- Expiry is what they prefer, for this reason: it needs no information from
-  anyone else ([Revocation § Approach](https://github.com/ucan-wg/revocation#approach)).
-  Memberships that expire and are renewed would close this to the length of
-  one period. Workspace's don't today.
-- An agent may pass on revocations about other subjects
-  ([Revocation § Store](https://github.com/ucan-wg/revocation#store)), so an
-  honest member could give visitors the ones it holds. A visitor paired with
-  the removed member first would still not have them, and it would tell
-  strangers who was removed. Not built.
-
-Turning the link off doesn't stop them either, as the page has no way to hear
-of it but from a member. A new link that they don't have does.
-
-Someone who only waits under the key, with no chain to show, gets nothing a
-visitor typed, but can still be in the way: the visitors paired with them have
-to try again, or are told the form is closed when it isn't.
+A removed member who kept the host key's seed could still host the link until
+it is turned off: removing a member takes its form links off for the others
+(they stop being listed and served), but turning off a link made by someone
+still in the workspace is what ends it for a holder of its seed. Making a new
+link makes a new host key.
 
 **View and edit links are checked the same way.** Their guest takes only a
 device that proves it is a member: the member shows its chain with `ready`,

@@ -2,8 +2,8 @@
 // a URL that never leaves it (the fragment, `#share=…`).
 //
 // It carries as little as it can (workspace-protocol#197): the relay to meet
-// at, the sharing device's public key (files) or the workspace root's (a
-// form), the guest's own key seed, and the share's id, in binary, written in
+// at, the sharing device's public key (files) or the link's own key (a form,
+// workspace-protocol#213), the guest's own key seed, and the share's id, in binary, written in
 // z-base-32 as an invite's seed is: 133 characters. Whoever holds the
 // link is the guest, so it is as secret as the access it gives. What the
 // share covers, its access and expiry, and the grant the sharing device
@@ -38,16 +38,20 @@ export interface ShareLink {
 
 /**
  * A form link (docs/network/live-share.md, "Forms"): the same, with no
- * sharing device, since any member serves it. It opens for anybody.
+ * sharing device, since any member serves it. It opens for anybody, so it
+ * says nothing of the workspace behind it (workspace-protocol#213): no root
+ * key, from which the workspace's network topic follows, and no member's key.
  */
 export interface FormLink {
   relay: string;
   /**
-   * The workspace's root public key: 32 bytes. A form link is public, so a
-   * visitor can't take a member's word for which workspace it is: the grant
-   * it is sent must lead back to this root.
+   * The link's own public key: 32 bytes, made for this one link. Its secret
+   * half is in the workspace's record, which only members read. It is the
+   * root of the link's grant, the key a member serving the link connects
+   * with (so the handshake itself proves it holds the link), and what the
+   * relay asks a member to sign with before letting it wait for visitors.
    */
-  root: Uint8Array;
+  host: Uint8Array;
   /** The link's key seed: 32 bytes. Everybody holding the link has it. */
   guestSeed: Uint8Array;
   /** The share's id. */
@@ -66,7 +70,8 @@ export class ShareLinkError extends Error {}
 const ZBASE32 = 'ybndrfg8ejkmcpqxot1uwisza345h769';
 const VERSION = 2;
 const FILES = 0;
-const FORM = 1;
+/** A form link names its own key (2); one that named the workspace's root (1) is no longer read. */
+const FORM = 2;
 /** Relays every app knows, by number: a link to one of them names its number, not its address. */
 export const KNOWN_RELAYS: readonly string[] = ['wss://relay.workspace-sh.workers.dev'];
 const MEET_CONTEXT = 'workspace share meet\0';
@@ -110,7 +115,18 @@ export function meetOf(guestSeed: Uint8Array): Uint8Array {
   return sha256(b4a.concat([b4a.from(MEET_CONTEXT), guestSeed]));
 }
 
-/** `key`: the sharing device's for files, the workspace root's for a form. */
+/** What a hosted meeting's key is made from: the relay's `HOST_MEET_CONTEXT`. */
+const HOST_MEET_CONTEXT = 'workspace form host\0';
+
+/**
+ * Where members serving a form link wait for visitors: a hosted meeting (relay `/v1/host`, `/v1/visit`), its
+ * key committed to the link's key, so only a device holding that key's secret half can wait there.
+ */
+export function formMeetOf(host: Uint8Array): Uint8Array {
+  return sha256(b4a.concat([b4a.from(HOST_MEET_CONTEXT), host]));
+}
+
+/** `key`: the sharing device's for files, the link's own for a form. */
 function encode(kind: number, relay: string, key: Uint8Array, guestSeed: Uint8Array, id: string): string {
   if (guestSeed.length !== 32 || key.length !== 32) throw new ShareLinkError('a link’s keys are 32 bytes');
   if (!/^[0-9a-f]{32}$/.test(id)) throw new ShareLinkError('a share’s id is 32 hex characters');
@@ -172,8 +188,8 @@ export function shareUrl(base: string, link: ShareLink | FormLink): string {
 }
 
 /** The value that follows `#share=`, for a form. */
-export function encodeFormLink(link: Pick<FormLink, 'relay' | 'root' | 'guestSeed' | 'id'>): string {
-  return encode(FORM, link.relay, link.root, link.guestSeed, link.id);
+export function encodeFormLink(link: Pick<FormLink, 'relay' | 'host' | 'guestSeed' | 'id'>): string {
+  return encode(FORM, link.relay, link.host, link.guestSeed, link.id);
 }
 
 /** Whether a link opens a form (`openForm`) rather than files (`connect`). False for anything that isn't a link. */
@@ -189,7 +205,7 @@ export function isFormLink(text: string): boolean {
 export function decodeFormLink(text: string): FormLink {
   const link = decode(text);
   if (link.kind !== FORM) throw new ShareLinkError('this link does not open a form');
-  return { relay: link.relay, root: link.key, guestSeed: link.guestSeed, id: link.id, meet: meetOf(link.guestSeed) };
+  return { relay: link.relay, host: link.key, guestSeed: link.guestSeed, id: link.id, meet: formMeetOf(link.key) };
 }
 
 /**

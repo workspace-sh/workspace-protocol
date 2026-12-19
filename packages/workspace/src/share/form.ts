@@ -27,9 +27,7 @@ import type { Did } from '@workspace.sh/ucan-boundary';
 
 import { ENTRY_ID, addRequest, asLink, asVisitor, formRequest, formRoot, helloOf, type FormAsker } from './form-grant.ts';
 import { FORM_PROTOCOL, FORM_REASONS, MAX_CONNECTION_BYTES, MAX_FORM_BYTES, type FormReason } from './form-wire.ts';
-import { SHARE_EDIT } from './grant.ts';
 import { decodeFormLink, type FormLink } from './link.ts';
-import { checkMember } from './member.ts';
 import { frame, unframe, type Header } from './wire.ts';
 
 export { decodeFormLink, isFormLink, ShareLinkError, type FormLink } from './link.ts';
@@ -125,8 +123,8 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
   let rootDid: Did;
   try {
     link = typeof share === 'string' ? decodeFormLink(share) : share;
-    // The workspace the link names, never a member's word for it: a form link is public (workspace-protocol#197).
-    rootDid = didFromPublicKey(link.root) as Did;
+    // The link's own key, never a member's word for it: a form link is public (workspace-protocol#197, #213).
+    rootDid = didFromPublicKey(link.host) as Did;
     if (link.grant !== undefined && (await formRoot(link.grant, link.guestSeed)) !== rootDid) throw new Error('a grant for another workspace');
   } catch {
     throw new FormUnavailable('unreadable');
@@ -155,7 +153,8 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       url: link.relay,
       keyPair: keyPairFromSeed(seed),
       key: b4a.toString(link.meet, 'hex'),
-      role: 'reach',
+      // A hosted meeting: only a device holding the link's key can wait there for visitors.
+      role: 'visit',
       timeoutMs,
       handshakeMs: Math.min(timeoutMs, 10_000),
       maxBytes: MAX_CONNECTION_BYTES,
@@ -200,16 +199,11 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
         if (header.t === 'member' && met === null) {
           const member = didFromPublicKey(conn.remotePublicKey) as Did;
           const puzzle = isChallenge(header.puzzle) ? header.puzzle : null;
+          // Who it is: the link's own host key, proved by the handshake, which only members hold. Nothing else of
+          // the member, or the workspace, is asked for or shown.
+          // Not the link's key: nothing is sent to it, and another connection may find one.
+          if (!b4a.equals(conn.remotePublicKey, link.host)) return fail('offline');
           met = { member, puzzle };
-          // `/workspace/files/edit`, and not adding: everybody holding the link can show a chain for that.
-          const checked = await checkMember(new Uint8Array(data), {
-            peer: member,
-            rootDid,
-            cmd: SHARE_EDIT,
-            now: now(),
-          });
-          // Not a member: nothing is sent to it, and another connection may find one.
-          if (!checked.ok) return fail('offline');
           const { header: req, data: body } = await request(made!, met);
           asked = req.t;
           message.send(frame(req, body ?? null));

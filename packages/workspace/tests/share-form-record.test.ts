@@ -16,10 +16,22 @@ const K = new Uint8Array(32).fill(9);
 const ANN = new Uint8Array(32).fill(2);
 const BEN = new Uint8Array(32).fill(3);
 const LINK_KEY = didFromSeed(new Uint8Array(32).fill(5));
-/** The grant Ann makes; its own checks are in share-form.test.ts. */
-const grantFrom = async (seed: Uint8Array) =>
+/** The link's own host key's seed (workspace-protocol#213), and another link's. */
+const HOST = new Uint8Array(32).fill(6);
+const OTHER_HOST = new Uint8Array(32).fill(7);
+const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
+/** The grant Ann makes, from the link's host key; its own checks are in share-form.test.ts. */
+const grantFrom = async (seed: Uint8Array, host: Uint8Array = HOST) =>
   Buffer.from(
-    await issueFormGrant({ member: await principalFromSeed(seed), membership: (await member(seed)).membership!, rootDid: ROOT_DID, guest: LINK_KEY, share: 'f1', expiresAt: null }),
+    await issueFormGrant({
+      member: await principalFromSeed(seed),
+      membership: (await member(seed)).membership!,
+      rootDid: ROOT_DID,
+      host: await principalFromSeed(host),
+      guest: LINK_KEY,
+      share: 'f1',
+      expiresAt: null,
+    }),
   ).toString('base64');
 const FORM = {
   id: 'f1',
@@ -30,6 +42,7 @@ const FORM = {
   updatedAt: 1,
   meet: 'ab'.repeat(32),
   grant: await grantFrom(ANN),
+  host: hex(HOST),
 };
 
 async function workspace() {
@@ -69,7 +82,8 @@ test('a form link is recorded with its table and view; any member moves it, and 
     { ...moved, scope: { ...moved.scope, view: 'view-2' } },
     { ...moved, guest: didFromSeed(BEN) },
     { ...moved, meet: 'cd'.repeat(32) },
-    { ...moved, grant: await grantFrom(BEN) },
+    { ...moved, grant: await grantFrom(BEN, OTHER_HOST) },
+    { ...moved, host: hex(OTHER_HOST) },
     { ...moved, expiresAt: 5 },
     { ...moved, access: 'view' as const },
     { ...moved, access: 'edit' as const },
@@ -92,6 +106,7 @@ test('a form record a member couldn’t serve, or that covers more than one tabl
   const { annBase, ann, now } = await workspace();
   const { meet: _m, ...noMeet } = FORM;
   const { grant: _g, ...noGrant } = FORM;
+  const { host: _h, ...noHost } = FORM;
   for (const bad of [
     noMeet,
     noGrant,
@@ -101,7 +116,9 @@ test('a form record a member couldn’t serve, or that covers more than one tabl
     { ...FORM, scope: { ...FORM.scope, path: '' } },
     { ...FORM, scope: { ...FORM.scope, path: '../elsewhere.table' } },
     { ...FORM, scope: { ...FORM.scope, path: '.workspace/keys' } },
-    { ...FORM, grant: await grantFrom(BEN) }, // not the one recording it
+    { ...FORM, grant: await grantFrom(ANN, OTHER_HOST) }, // not from the link's own key
+    noHost,
+    { ...FORM, host: 'not a seed' },
     { ...FORM, grant: 'Q2hhaW4=' },
   ]) {
     await recordShare(annBase, ann, ROOT_DID, bad);
