@@ -237,6 +237,12 @@ export interface ListOptions {
    * bytes are paid for and discarded.
    */
   extensions?: string[];
+  /**
+   * Paths (workspace-relative) not to read or return: the ones the caller
+   * already has. Someone looking for files it has never had sends what it
+   * knows, and only the rest are read and cross the bridge.
+   */
+  except?: readonly string[];
 }
 
 /** One file found in the working tree. */
@@ -270,9 +276,10 @@ export async function listWorkingTree(
 ): Promise<WorkingTreeEntry[]> {
   const out: WorkingTreeEntry[] = [];
   const extensions = options.extensions?.map(e => e.toLowerCase());
+  const known = new Set(options.except ?? []);
   const wanted = (relPath: string): boolean =>
-    extensions === undefined ||
-    extensions.some(ext => relPath.toLowerCase().endsWith(ext));
+    !known.has(relPath) &&
+    (extensions === undefined || extensions.some(ext => relPath.toLowerCase().endsWith(ext)));
 
   const walk = async (dir: string): Promise<void> => {
     let names: string[];

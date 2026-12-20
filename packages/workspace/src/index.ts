@@ -184,6 +184,22 @@ export type { AskStage, PendingRequest, RequestEnded } from './requests.ts';
 /** A factory that builds a platform runtime — inject from the platform package. */
 export type RuntimeFactory = (opts: CreateRuntimeOptions) => Promise<P2PRuntime>;
 
+/** The log from a reader's place on (Workspace.entriesSince). */
+export interface EntriesSince {
+  /** The block the reply starts at: the reader's place, or lower where what it held was rewritten. The reader drops what it holds from here. */
+  from: number;
+  /** Pass back with the next call. */
+  epoch: string;
+  /** Blocks read: the reader's place after this. */
+  length: number;
+  /** Below this nothing can change: a place a reader may keep across restarts. */
+  final: number;
+  /** Each entry this device can open from `from` on, with its block. */
+  entries: Array<{ i: number; bytes: Uint8Array; by?: LogKey }>;
+  /** Entries from `from` on sealed under a key this device doesn't hold. */
+  unreadable?: number;
+}
+
 type Bootstrap = Array<{ host: string; port: number }>;
 
 /** Opens a browser-shaped WebSocket to a relay URL: see `@workspace.sh/p2p-runtime`'s relay.ts. */
@@ -1113,6 +1129,8 @@ export class Workspace {
     });
     // A grant delivered for a new role may arrive after the record that gave it.
     this.offDelivery = this.keyDeliveryLog.on('append', () => this.askToWriteInBackground());
+    // The view rewritten from a block on (writers' blocks reordered as they merge): what readers hold from there is read again.
+    this.offTruncate = this.base.on('truncate', (to) => this.rewritten(to));
     // Becoming a writer changes what the apps offer (and what they reconcile).
     this.offWritable = this.base.on('writable', () => {
       // Made a viewer, or removed: if it is made an editor, or let back in, it asks again.
@@ -3914,24 +3932,129 @@ export class Workspace {
     // folder with a corrupt or missing transport message hydrates into — and
     // stopping is also the right ANSWER, not merely the terminating one,
     // since a tail that failed verification must not fold in.
+    await this.readThrough();
+    const out: Array<{ bytes: Uint8Array; by?: LogKey }> = [];
+    // An entry sealed under a key this device doesn't hold is left out and counted, never handed on as bytes.
+    let unreadable = 0;
+    for (const read of this.readCache) {
+      if (read.bytes === null) unreadable++;
+      else out.push({ bytes: read.bytes, ...(read.by === undefined ? {} : { by: read.by }) });
+    }
+    return { entries: out, writerKey: this.base.localWriterKey, ...(unreadable > 0 ? { unreadable } : {}) };
+  }
+
+  /**
+   * The entries from block `from` on, for a reader that holds those before
+   * it: read from where it left off, never the whole log again on every
+   * change. `epoch` is the one this returned last; what was rewritten since
+   * (the view reordered, an entry this device couldn't open now opening, or
+   * the reverse) makes the reply start lower, at the first block rewritten,
+   * and the reader drops what it holds from there. A reader with no epoch
+   * (one from before this engine started) is trusted only up to what can't
+   * have changed: the signed prefix, and before the first entry it couldn't
+   * open. `final` is where a reader may keep its place across restarts.
+   */
+  async entriesSince(from: number, epoch?: string): Promise<EntriesSince> {
+    await this.readThrough();
+    const held = this.readCache.length;
+    let start = Math.max(0, Math.min(Math.floor(from), held));
+    const final = this.finalLength();
+    const [instance, n] = epoch === undefined ? [null, NaN] : epoch.split(':');
+    if (instance !== this.readInstance) {
+      start = Math.min(start, final);
+    } else {
+      const at = Number(n);
+      const oldest = this.rewrites[0]?.epoch ?? this.readEpoch + 1;
+      // Rewrites older than those remembered: everything.
+      if (at + 1 < oldest && at < this.readEpoch) start = 0;
+      for (const r of this.rewrites) if (r.epoch > at) start = Math.min(start, r.from);
+    }
+    const entries: EntriesSince['entries'] = [];
+    let unreadable = 0;
+    for (let i = start; i < held; i++) {
+      const read = this.readCache[i]!;
+      if (read.bytes === null) unreadable++;
+      else entries.push({ i, bytes: read.bytes, ...(read.by === undefined ? {} : { by: read.by }) });
+    }
+    return { from: start, epoch: `${this.readInstance}:${this.readEpoch}`, length: held, final, entries, ...(unreadable > 0 ? { unreadable } : {}) };
+  }
+
+  /** Decrypted entries by view block, as far as read: `bytes` null for one sealed under a key this device doesn't hold. */
+  private readCache: Array<{ sealed: Uint8Array; bytes: Uint8Array | null; by?: LogKey }> = [];
+  /** The keyring the cache was opened with: a new one may open more, or fewer. */
+  private readRing: Keyring | null = null;
+  /** This engine's run, so an epoch from another run is never mistaken for one of this. */
+  private readonly readInstance = b4a.toString(randomBytes32().subarray(0, 6), 'hex');
+  /** Moves on every rewrite of what a reader may hold; `rewrites` says where each began. */
+  private readEpoch = 0;
+  private readonly rewrites: Array<{ epoch: number; from: number }> = [];
+  private reading: Promise<void> = Promise.resolve();
+
+  /** What a reader holds from block `from` on is no longer so. */
+  private rewritten(from: number): void {
+    if (this.readCache.length > from) this.readCache.length = from;
+    this.readEpoch++;
+    this.rewrites.push({ epoch: this.readEpoch, from });
+    if (this.rewrites.length > 256) this.rewrites.shift();
+  }
+
+  /** Where nothing before can change: the signed prefix, and before the first entry this device can't open yet. */
+  private finalLength(): number {
+    let final = Math.min(this.base.signedLength ?? 0, this.readCache.length);
+    for (let i = 0; i < final; i++) {
+      if (this.readCache[i]!.bytes === null) {
+        final = i;
+        break;
+      }
+    }
+    return final;
+  }
+
+  /** The cache brought up to the view, one read at a time: only blocks not read before are decrypted. */
+  private readThrough(): Promise<void> {
+    const next = this.reading.then(() => this.readThroughNow());
+    this.reading = next.catch(() => {});
+    return next;
+  }
+
+  private async readThroughNow(): Promise<void> {
+    // How far to read depends on whether a block could still arrive.
+    //
+    // A replicating peer MUST wait: hypercore cores are sparse, so a freshly
+    // announced block is known-of before it is held, and `get()` fetching it
+    // is the whole mechanism by which sync delivers anything. Stopping at the
+    // downloaded prefix there would report an empty workspace whenever the
+    // read raced the transfer.
+    //
+    // A local-only log must NOT wait: nobody can ever supply the block, so
+    // `get()` past the verified prefix never returns. That is the shape a
+    // folder with a corrupt or missing transport message hydrates into, and
+    // stopping is also the right ANSWER, since a tail that failed
+    // verification must not fold in.
     // The view is built by applying what has arrived; apply it first.
     await this.base.update();
     const canReceive = this.runtime.replicates !== false;
-    const readable = canReceive
-      ? this.dataLog.length
-      : (this.dataLog.contiguousLength ?? this.dataLog.length);
-    const out: Array<{ bytes: Uint8Array; by?: LogKey }> = [];
+    const readable = canReceive ? this.dataLog.length : (this.dataLog.contiguousLength ?? this.dataLog.length);
+    if (readable < this.readCache.length) this.rewritten(readable);
     const ring = await this.keyring();
     const selves = this.selves();
-    // An entry sealed under a key this device doesn't hold is left out and counted, never handed on as bytes.
-    let unreadable = 0;
-    for (let i = 0; i < readable; i++) {
-      const { bytes, by } = unwrapData(await this.base.get(i));
-      const entry = openBlock(bytes, ring, selves);
-      if (entry === null) unreadable++;
-      else out.push({ bytes: entry, ...(by === undefined ? {} : { by }) });
+    if (this.readRing !== null && ring !== this.readRing) {
+      // New keys may open what couldn't be read, and a share taken back may close what could: the first that differs is a rewrite.
+      for (let i = 0; i < this.readCache.length; i++) {
+        const read = this.readCache[i]!;
+        const now = openBlock(read.sealed, ring, selves);
+        if ((now === null) !== (read.bytes === null)) {
+          this.rewritten(i);
+          break;
+        }
+        read.bytes = now;
+      }
     }
-    return { entries: out, writerKey: this.base.localWriterKey, ...(unreadable > 0 ? { unreadable } : {}) };
+    this.readRing = ring;
+    for (let i = this.readCache.length; i < readable; i++) {
+      const { bytes: sealed, by } = unwrapData(await this.base.get(i));
+      this.readCache.push({ sealed, bytes: openBlock(sealed, ring, selves), ...(by === undefined ? {} : { by }) });
+    }
   }
 
   /** This device's writer key: what its changes are attributed to. */
@@ -4346,6 +4469,7 @@ export class Workspace {
   }
 
   private offDelivery: (() => void) | null = null;
+  private offTruncate: (() => void) | null = null;
   /** Aborted as the workspace closes: work started for it stops. */
   readonly closing = new AbortController();
 
@@ -4354,6 +4478,8 @@ export class Workspace {
     this.stopAnswering?.();
     this.stopAnswering = null;
     this.offDelivery?.();
+    this.offTruncate?.();
+    this.offTruncate = null;
     if (this.requestHolder?.on) {
       this.requestHolder.on = false;
       this.requestHolder.inbox?.clear();

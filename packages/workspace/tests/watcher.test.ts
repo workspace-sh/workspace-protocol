@@ -390,6 +390,22 @@ test('listWorkingTree only reads what the caller asked for', async () => {
   }
 });
 
+test('listWorkingTree leaves out the paths the caller already has: not read, not returned', async () => {
+  // Looking for files it has never had, the app sends what the log knows; only the rest cross the bridge.
+  const dir = await mkdtemp(join(tmpdir(), 'ws-list-'));
+  try {
+    await mkdir(join(dir, 'notes'), { recursive: true });
+    await writeFile(join(dir, 'known.md'), 'the log has this');
+    await writeFile(join(dir, 'notes', 'known.md'), 'and this');
+    await writeFile(join(dir, 'notes', 'new.md'), 'put here by another app');
+
+    const found = await listWorkingTree(dir, { extensions: ['.md'], except: ['known.md', 'notes/known.md'] });
+    assert.deepEqual(found.map(f => f.path), ['notes/new.md']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('listWorkingTree matches extensions case-insensitively', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'ws-list-'));
   try {

@@ -38,6 +38,7 @@ class FakeBase implements MultiLog {
   private writers = new Set<LogKey>();
   private readonly updateListeners = new Set<() => void>();
   private readonly writableListeners = new Set<() => void>();
+  private readonly truncateListeners = new Set<(to: number) => void>();
   private readonly s: Shared;
   private readonly opts: BaseOptions;
 
@@ -87,9 +88,14 @@ class FakeBase implements MultiLog {
       const node: BaseNode = { value: n.value, from: n.from, length: n.length, heads: [], optimistic: n.optimistic && !isWriter };
       await this.opts.apply([node], { data, system }, host);
     }
+    // Where the replay differs from the view it replaces is a reorder, as Autobase reports one: the view truncated there.
+    const before = this.data.blocks;
+    let same = 0;
+    while (same < before.length && same < data.blocks.length && Buffer.compare(before[same]!, data.blocks[same]!) === 0) same++;
     this.data = data;
     this.system = system;
     this.writers = writers;
+    if (same < before.length) for (const cb of this.truncateListeners) cb(same);
     for (const cb of this.updateListeners) cb();
     if (wasWritable !== this.writable) for (const cb of this.writableListeners) cb();
   }
@@ -105,11 +111,21 @@ class FakeBase implements MultiLog {
     await this.recompute();
   }
 
-  on(event: 'update' | 'writable', cb: () => void) {
+  on(event: 'update' | 'writable', cb: () => void): () => void;
+  on(event: 'truncate', cb: (to: number) => void): () => void;
+  on(event: 'update' | 'writable' | 'truncate', cb: (() => void) | ((to: number) => void)): () => void {
+    if (event === 'truncate') {
+      const listener = cb as (to: number) => void;
+      this.truncateListeners.add(listener);
+      return () => {
+        this.truncateListeners.delete(listener);
+      };
+    }
     const set = event === 'update' ? this.updateListeners : this.writableListeners;
-    set.add(cb);
+    const listener = cb as () => void;
+    set.add(listener);
     return () => {
-      set.delete(cb);
+      set.delete(listener);
     };
   }
 
@@ -162,4 +178,17 @@ export function cutOff(device: string): void {
 export async function reconnect(device: string): Promise<void> {
   cutOffAt.delete(device);
   for (const s of shared.values()) for (const b of s.instances) if (b.device === device) await b.recompute();
+}
+
+/**
+ * Reorder two blocks in every base, as Autobase does when it merges writers'
+ * blocks that were made concurrently, and replay every device: views that held
+ * them report the rewrite.
+ */
+export async function swapBlocks(a: number, b: number): Promise<void> {
+  for (const s of shared.values()) {
+    if (Math.max(a, b) >= s.nodes.length) continue;
+    [s.nodes[a], s.nodes[b]] = [s.nodes[b]!, s.nodes[a]!];
+    for (const base of s.instances) await base.recompute();
+  }
 }

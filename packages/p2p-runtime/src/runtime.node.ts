@@ -596,6 +596,7 @@ class NodeBase implements MultiLog {
   private readonly base: any;
   private readonly updateListeners = new Set<() => void>();
   private readonly writableListeners = new Set<() => void>();
+  private readonly truncateListeners = new Set<(to: number) => void>();
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   constructor(store: any, bootstrap: Uint8Array | null, opts: BaseOptions, wakeup: any) {
@@ -665,6 +666,10 @@ class NodeBase implements MultiLog {
   async ready(): Promise<void> {
     await this.base.ready();
     if (this.sharedFrom !== null) return;
+    // A reorder rewrites the view from a block on; readers holding blocks past it read them again.
+    this.base.view.data.on('truncate', (to: number) => {
+      for (const cb of this.truncateListeners) cb(to);
+    });
     this.sharedFrom = this.base.local.length as number;
     this.base.local.on('upload', (index: number) => this.sentBlocks.add(index));
   }
@@ -684,6 +689,10 @@ class NodeBase implements MultiLog {
   }
   get length(): number {
     return this.base.view.data.length as number;
+  }
+  get signedLength(): number | undefined {
+    const signed = this.base.view.data.signedLength as number | undefined;
+    return typeof signed === 'number' ? Math.min(signed, this.length) : undefined;
   }
 
   async get(index: number): Promise<Uint8Array> {
@@ -729,13 +738,23 @@ class NodeBase implements MultiLog {
     }
   }
 
-  on(event: 'update' | 'writable', cb: () => void): () => void {
+  on(event: 'update' | 'writable', cb: () => void): () => void;
+  on(event: 'truncate', cb: (to: number) => void): () => void;
+  on(event: 'update' | 'writable' | 'truncate', cb: ((to: number) => void) | (() => void)): () => void {
+    if (event === 'truncate') {
+      const listener = cb as (to: number) => void;
+      this.truncateListeners.add(listener);
+      return () => {
+        this.truncateListeners.delete(listener);
+      };
+    }
     const set =
       event === 'update' ? this.updateListeners : event === 'writable' ? this.writableListeners : null;
     if (set === null) throw new Error(`unknown event: ${String(event)}`);
-    set.add(cb);
+    const listener = cb as () => void;
+    set.add(listener);
     return () => {
-      set.delete(cb);
+      set.delete(listener);
     };
   }
 

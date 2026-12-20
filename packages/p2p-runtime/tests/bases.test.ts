@@ -144,6 +144,35 @@ test('blocks written offline land when the writers meet again', async t => {
   assert.deepEqual(await view(a), await view(b));
 });
 
+test('a writer whose view is reordered as it meets another is told where, and what is signed is final', async t => {
+  const { ra, rb, a, b } = await pair(t);
+  let stop = ra.__pipeReplicate(rb);
+  await a.append(enc({ t: 'add', key: b.localWriterKey }));
+  await until(() => b.writable, [a, b], 8000, 'b writable');
+  await stop();
+
+  // Written apart: each view holds its own block where the merged log may put the other's.
+  await a.append(enc({ t: 'put', path: 'a.md' }));
+  await b.append(enc({ t: 'put', path: 'b.md' }));
+  const rewrites: number[] = [];
+  const held = b.length;
+  b.on('truncate', to => rewrites.push(to));
+
+  stop = ra.__pipeReplicate(rb);
+  t.after(stop);
+  await until(async () => a.length === 2 && b.length === 2, [a, b], 10000, 'converged');
+  await new Promise(r => setTimeout(r, 300));
+  for (const x of [a, b]) await x.update();
+  assert.deepEqual(await view(a), await view(b));
+  // The merge put a's block first: b's view changed under what it held, and said from where.
+  assert.notDeepEqual((await view(b)).slice(0, held), [{ t: 'put', path: 'b.md', from: b.localWriterKey }]);
+  assert.ok(rewrites.length > 0 && Math.min(...rewrites) < held, `b was told where its view was rewritten (${rewrites})`);
+  for (const x of [a, b]) {
+    assert.equal(typeof x.signedLength, 'number');
+    assert.ok(x.signedLength! <= x.length);
+  }
+});
+
 test('a base replicates over the swarm, writers announced', async t => {
   const createTestnet = require('hyperdht/testnet.js');
   const testnet = await createTestnet(3);

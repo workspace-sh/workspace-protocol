@@ -42,6 +42,7 @@ import type {
   FormLinkResult,
   WsCloseResult,
   WsEntriesResult,
+  WsEntriesSinceResult,
   WsFlushResult,
   WsSyncResult,
   WsWatchResult,
@@ -903,6 +904,18 @@ export class WorkspaceChild {
         const entries = await ws.entries();
         return { entriesHex: entries.map(bytesToHex) } satisfies WsEntriesResult;
       }
+      case 'wsEntriesSince': {
+        const ws = this.require(params.handle);
+        const since = await ws.entriesSince(params.from, params.epoch);
+        return {
+          from: since.from,
+          epoch: since.epoch,
+          length: since.length,
+          final: since.final,
+          entries: since.entries.map((e) => ({ i: e.i, b64: b4a.toString(e.bytes, 'base64'), ...(e.by ? { by: e.by } : {}) })),
+          ...(since.unreadable ? { unreadable: since.unreadable } : {}),
+        } satisfies WsEntriesSinceResult;
+      }
       case 'wsAuthoredEntries': {
         const ws = this.require(params.handle);
         const { entries, writerKey } = await ws.authoredEntries();
@@ -1008,9 +1021,10 @@ export class WorkspaceChild {
       }
       case 'wsList': {
         const ws = this.require(params.handle);
-        const files = await ws.listWorkingTree(
-          params.extensions ? { extensions: params.extensions } : undefined,
-        );
+        const files = await ws.listWorkingTree({
+          ...(params.extensions ? { extensions: params.extensions } : {}),
+          ...(params.except ? { except: params.except } : {}),
+        });
         return {
           files: files.map(f => ({ path: f.path, bytesHex: bytesToHex(f.bytes) })),
         } satisfies WsListResult;

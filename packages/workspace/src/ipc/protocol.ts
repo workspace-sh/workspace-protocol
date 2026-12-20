@@ -225,6 +225,7 @@ export type Method =
   | 'wsForm'
   | 'wsWrite'
   | 'wsEntries'
+  | 'wsEntriesSince'
   | 'wsAuthoredEntries'
   | 'wsDeviceNames'
   | 'wsSetDeviceName'
@@ -440,6 +441,7 @@ export type Params =
   /** `group`: sealed under that group's key, which only its members hold; the writer must be one. */
   | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string }
   | { method: 'wsEntries'; handle: string }
+  | { method: 'wsEntriesSince'; handle: string; from: number; epoch?: string }
   /** Every entry with the writer key it came from, and this device's own writer key. */
   | { method: 'wsAuthoredEntries'; handle: string }
   /** What each writer's device calls itself, by writer key. */
@@ -463,7 +465,7 @@ export type Params =
   /** Sync once with whoever is online, then report. See `Workspace.syncOnce`. */
   | { method: 'wsSync'; handle: string; timeoutMs: number }
   | { method: 'wsWatch'; handle: string; enabled: boolean; textExtensions?: string[] }
-  | { method: 'wsList'; handle: string; extensions?: string[] }
+  | { method: 'wsList'; handle: string; extensions?: string[]; except?: string[] }
   | ({ method: 'wsSyncFiles'; handle: string } & SyncFilesInput)
   | { method: 'wsWriteBlob'; handle: string; bytesHex: string; paths?: string[] }
   | { method: 'wsReadBlob'; handle: string; ref: TrackedFile['ref'] }
@@ -721,6 +723,19 @@ export interface WsWriteResult {
 }
 export interface WsEntriesResult {
   entriesHex: Hex[];
+}
+/**
+ * The log from a reader's place on (Workspace.entriesSince): only what it
+ * doesn't hold. Entries as base64, which crosses the bridge at 4/3 of their
+ * size where hex took twice.
+ */
+export interface WsEntriesSinceResult {
+  from: number;
+  epoch: string;
+  length: number;
+  final: number;
+  entries: Array<{ i: number; b64: string; by?: string }>;
+  unreadable?: number;
 }
 export interface WsAuthoredEntriesResult {
   entries: Array<{ hex: Hex; by?: string }>;
