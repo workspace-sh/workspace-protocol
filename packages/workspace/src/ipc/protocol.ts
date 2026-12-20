@@ -465,7 +465,7 @@ export type Params =
   /** Sync once with whoever is online, then report. See `Workspace.syncOnce`. */
   | { method: 'wsSync'; handle: string; timeoutMs: number }
   | { method: 'wsWatch'; handle: string; enabled: boolean; textExtensions?: string[] }
-  | { method: 'wsList'; handle: string; extensions?: string[] }
+  | { method: 'wsList'; handle: string; extensions?: string[]; except?: string[] }
   | ({ method: 'wsSyncFiles'; handle: string } & SyncFilesInput)
   | { method: 'wsWriteBlob'; handle: string; bytesHex: string; paths?: string[] }
   | { method: 'wsReadBlob'; handle: string; ref: TrackedFile['ref'] }

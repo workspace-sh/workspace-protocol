@@ -1021,9 +1021,10 @@ export class WorkspaceChild {
       }
       case 'wsList': {
         const ws = this.require(params.handle);
-        const files = await ws.listWorkingTree(
-          params.extensions ? { extensions: params.extensions } : undefined,
-        );
+        const files = await ws.listWorkingTree({
+          ...(params.extensions ? { extensions: params.extensions } : {}),
+          ...(params.except ? { except: params.except } : {}),
+        });
         return {
           files: files.map(f => ({ path: f.path, bytesHex: bytesToHex(f.bytes) })),
         } satisfies WsListResult;

@@ -654,11 +654,14 @@ export class RemoteWorkspace {
    */
   async listWorkingTree(options?: {
     extensions?: string[];
+    /** Paths the caller already has: not read, not sent. */
+    except?: readonly string[];
   }): Promise<{ path: string; bytes: Uint8Array }[]> {
     const res = (await this.rpc({
       method: 'wsList',
       handle: this.handle,
       ...(options?.extensions ? { extensions: options.extensions } : {}),
+      ...(options?.except ? { except: [...options.except] } : {}),
     })) as WsListResult;
     return res.files.map(f => ({ path: f.path, bytes: hexToBytes(f.bytesHex) }));
   }
