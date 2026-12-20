@@ -1,0 +1,179 @@
+// Reading the log from where a reader left off (Workspace.entriesSince):
+// only what it doesn't hold, and from lower where what it held was rewritten,
+// so what a reader holds is always the log as `entries()` reads it.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { didFromSeed, publicKeyFromDid, type ConnectionAuth, type CreateRuntimeOptions, type Did, type Log, type LogKey, type P2PRuntime } from '@workspace.sh/p2p-runtime';
+
+import { Workspace } from '../src/index.ts';
+import { fakeBases, swapBlocks } from './fake-base.ts';
+import { ROOT } from './signers.ts';
+
+interface Backing {
+  blocks: Uint8Array[];
+  listeners: Set<() => void>;
+}
+
+/** In-memory runtimes sharing their logs (as manager-delivery.test.ts). */
+function runtimes() {
+  const store = new Map<string, Backing>();
+  const gates = new Map<Did, ConnectionAuth>();
+  let counter = 0;
+  const viewOf = (key: string, writable: boolean): Log => {
+    const backing = store.get(key)!;
+    return {
+      key: key as LogKey,
+      writable,
+      get length() {
+        return backing.blocks.length;
+      },
+      async append(b: Uint8Array) {
+        backing.blocks.push(b);
+        for (const cb of backing.listeners) cb();
+        return backing.blocks.length;
+      },
+      async get(i: number) {
+        return backing.blocks[i]!;
+      },
+      on(_event: 'append', cb: () => void) {
+        backing.listeners.add(cb);
+        return () => backing.listeners.delete(cb);
+      },
+      async close() {},
+    };
+  };
+  const createRuntime = async (opts: CreateRuntimeOptions): Promise<P2PRuntime> => {
+    const self = didFromSeed(opts.identitySeed!);
+    if (opts.auth) gates.set(self, opts.auth);
+    return {
+      ...fakeBases(self),
+      async ready() {},
+      did: () => self,
+      async createLog(name?: string) {
+        const key = name === undefined ? `log${counter++}`.padEnd(8, '0') : `named-${self}-${name}`;
+        if (!store.has(key)) store.set(key, { blocks: [], listeners: new Set() });
+        return viewOf(key, true);
+      },
+      async openLog(key: LogKey) {
+        if (!store.has(key)) store.set(key, { blocks: [], listeners: new Set() });
+        return viewOf(key, false);
+      },
+      async joinTopic() {},
+      async leaveTopic() {},
+      async close() {},
+    } as P2PRuntime;
+  };
+  /** Whether `to`'s gate admits `from` now; `refused` gets what it sends `from` when it doesn't. */
+  const meet = async (to: Did, from: Did, refused?: (why: Uint8Array[]) => void) => {
+    const gate = gates.get(to)!;
+    const ok = await gate.verify(publicKeyFromDid(from), await gates.get(from)!.present(publicKeyFromDid(to)));
+    if (!ok) refused?.(gate.refusal?.(publicKeyFromDid(from)) ?? []);
+    return ok;
+  };
+  return { createRuntime, gates, meet, keyLog: (key: string) => viewOf(key, true) };
+}
+
+
+const text = (s: string) => new TextEncoder().encode(s);
+const words = (list: Uint8Array[]) => list.map((b) => new TextDecoder().decode(b));
+
+/** A reader as an app keeps one: what it holds by block, its place, and the epoch to pass back. */
+function reader(ws: Workspace) {
+  const held: Array<Uint8Array | null> = [];
+  let epoch: string | undefined;
+  return {
+    held,
+    async read() {
+      const r = await ws.entriesSince(held.length, epoch);
+      held.length = r.from;
+      for (let i = r.from; i < r.length; i++) held[i] = null;
+      for (const e of r.entries) held[e.i] = e.bytes;
+      epoch = r.epoch;
+      return r;
+    },
+    /** What it holds, as entries() lists it: the entries it can open, in order. */
+    get list() {
+      return held.filter((b): b is Uint8Array => b !== null);
+    },
+    forgetEpoch() {
+      epoch = undefined;
+    },
+  };
+}
+
+async function inFolder(fn: (folder: string) => Promise<void>): Promise<void> {
+  const base = await mkdtemp(join(tmpdir(), 'ws-since-'));
+  try {
+    await fn(join(base, 'Acme.workspace'));
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+}
+
+test('a reader is given only what it doesn’t hold, and holds the log as entries() reads it', async () => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const owner = await Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT });
+    const r = reader(owner);
+    await owner.write(text('{"v":"one"}'));
+    await owner.write(text('{"v":"two"}'));
+    const first = await r.read();
+    assert.equal(first.from, 0);
+    assert.deepEqual(words(r.list), words(await owner.entries()));
+    const place = first.length;
+
+    await owner.write(text('{"v":"three"}'));
+    const next = await r.read();
+    assert.equal(next.from, place, 'read from where it left off');
+    assert.deepEqual(words(next.entries.map((e) => e.bytes)), ['{"v":"three"}']);
+    assert.deepEqual(words(r.list), words(await owner.entries()));
+
+    const again = await r.read();
+    assert.equal(again.entries.length, 0, 'nothing new, nothing sent');
+    await owner.close();
+  });
+});
+
+test('a reorder below a reader’s place sends it from the first block rewritten, and it holds the log as reordered', async () => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const owner = await Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT });
+    for (const v of ['a', 'b', 'c', 'd']) await owner.write(text(`{"v":"${v}"}`));
+    const r = reader(owner);
+    await r.read();
+    const before = words(r.list);
+    const total = r.held.length;
+    // The last two blocks change places, as concurrent writers' blocks do when merged.
+    await swapBlocks(total - 2, total - 1);
+    const after = await r.read();
+    assert.ok(after.from <= total - 2, `read again from the rewrite (from ${after.from})`);
+    assert.deepEqual(words(r.list), words(await owner.entries()));
+    // The same entries in a new order: what it held was replaced, not kept.
+    assert.notDeepEqual(words(r.list), before, 'the order it holds changed with the log');
+    assert.deepEqual([...words(r.list)].sort(), [...before].sort());
+    await owner.close();
+  });
+});
+
+test('a reader from before this engine started is trusted only up to what can’t have changed', async () => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const owner = await Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT });
+    for (const v of ['a', 'b', 'c']) await owner.write(text(`{"v":"${v}"}`));
+    const r = reader(owner);
+    const first = await r.read();
+    // Kept across a restart: an epoch of another run, or none at all.
+    r.forgetEpoch();
+    const cold = await r.read();
+    assert.ok(cold.from <= first.final, `from (${cold.from}) is within what was final (${first.final})`);
+    assert.deepEqual(words(r.list), words(await owner.entries()));
+    const other = await owner.entriesSince(first.length, 'another-run:0');
+    assert.ok(other.from <= first.final);
+    await owner.close();
+  });
+});

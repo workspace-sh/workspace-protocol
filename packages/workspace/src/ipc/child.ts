@@ -42,6 +42,7 @@ import type {
   FormLinkResult,
   WsCloseResult,
   WsEntriesResult,
+  WsEntriesSinceResult,
   WsFlushResult,
   WsSyncResult,
   WsWatchResult,
@@ -902,6 +903,18 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         const entries = await ws.entries();
         return { entriesHex: entries.map(bytesToHex) } satisfies WsEntriesResult;
+      }
+      case 'wsEntriesSince': {
+        const ws = this.require(params.handle);
+        const since = await ws.entriesSince(params.from, params.epoch);
+        return {
+          from: since.from,
+          epoch: since.epoch,
+          length: since.length,
+          final: since.final,
+          entries: since.entries.map((e) => ({ i: e.i, b64: b4a.toString(e.bytes, 'base64'), ...(e.by ? { by: e.by } : {}) })),
+          ...(since.unreadable ? { unreadable: since.unreadable } : {}),
+        } satisfies WsEntriesSinceResult;
       }
       case 'wsAuthoredEntries': {
         const ws = this.require(params.handle);

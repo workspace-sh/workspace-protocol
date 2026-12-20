@@ -571,7 +571,19 @@ export interface MultiLog {
    * Optional: absent means there are no peers to ask, as for fakes.
    */
   catchUp?(): Promise<void>;
+  /**
+   * How much of the data view, from the first block, the indexers have
+   * signed: final, never reordered. Absent where it can't tell (fakes): then
+   * nothing is known to be final.
+   */
+  readonly signedLength?: number;
   /** `update`: the view changed. `writable`: this device became, or stopped being, a writer. */
   on(event: 'update' | 'writable', cb: () => void): () => void;
+  /**
+   * `truncate`: the data view was rewritten from block `to` on, as writers'
+   * blocks were reordered while being merged. A reader holding blocks from
+   * `to` on reads them again.
+   */
+  on(event: 'truncate', cb: (to: number) => void): () => void;
   close(): Promise<void>;
 }

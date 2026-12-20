@@ -48,6 +48,7 @@ import type {
   Params,
   Request,
   WsEntriesResult,
+  WsEntriesSinceResult,
   WsInfoResult,
   WsListResult,
   WsRequestListResult,
@@ -328,6 +329,24 @@ export class RemoteWorkspace {
   async entries(): Promise<Uint8Array[]> {
     const r = (await this.rpc({ method: 'wsEntries', handle: this.handle })) as WsEntriesResult;
     return r.entriesHex.map(hexToBytes);
+  }
+
+  /**
+   * The log from a reader's place on: only the entries it doesn't hold
+   * (Workspace.entriesSince). Pass back the `epoch` this returned; `from` in
+   * the reply may be lower than asked, where what the reader held was
+   * rewritten, and the reader drops what it holds from there.
+   */
+  async entriesSince(from: number, epoch?: string): Promise<{ from: number; epoch: string; length: number; final: number; entries: Array<{ i: number; bytes: Uint8Array; by?: string }>; unreadable?: number }> {
+    const r = (await this.rpc({ method: 'wsEntriesSince', handle: this.handle, from, ...(epoch === undefined ? {} : { epoch }) })) as WsEntriesSinceResult;
+    return {
+      from: r.from,
+      epoch: r.epoch,
+      length: r.length,
+      final: r.final,
+      entries: r.entries.map((e) => ({ i: e.i, bytes: base64ToBytes(e.b64), ...(e.by ? { by: e.by } : {}) })),
+      ...(r.unreadable ? { unreadable: r.unreadable } : {}),
+    };
   }
 
   /** Every entry with the writer key it came from, and this device's own writer key. */
@@ -951,4 +970,32 @@ function bytesToHex(b: Uint8Array): Hex {
     s += b[i]!.toString(16).padStart(2, '0');
   }
   return s;
+}
+
+const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_VALUE = (() => {
+  const table = new Uint8Array(128).fill(255);
+  for (let i = 0; i < BASE64.length; i++) table[BASE64.charCodeAt(i)] = i;
+  return table;
+})();
+
+/** Base64 to bytes, straight into the array: no string per byte, as hex decoding made. */
+export function base64ToBytes(text: string): Uint8Array {
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 61) end--; // '='
+  const out = new Uint8Array(Math.floor((end * 3) / 4));
+  let at = 0;
+  let bits = 0;
+  let held = 0;
+  for (let i = 0; i < end; i++) {
+    const v = BASE64_VALUE[text.charCodeAt(i)] ?? 255;
+    if (v === 255) throw new Error('not base64');
+    bits = (bits << 6) | v;
+    held += 6;
+    if (held >= 8) {
+      held -= 8;
+      out[at++] = (bits >> held) & 0xff;
+    }
+  }
+  return at === out.length ? out : out.subarray(0, at);
 }
