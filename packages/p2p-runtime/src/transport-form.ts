@@ -89,10 +89,10 @@ async function listSeqFiles(dir: string): Promise<string[]> {
 }
 
 /** Replay message files into `core`, one verify per file, tolerant per-file. */
-async function replayInto(core: Core, dir: string): Promise<HydrateResult> {
+async function replayInto(core: Core, dir: string, names?: string[]): Promise<HydrateResult> {
   let applied = 0;
   let skipped = 0;
-  for (const name of await listSeqFiles(dir)) {
+  for (const name of names ?? (await listSeqFiles(dir))) {
     try {
       const bytes = await readFile(join(dir, name));
       const proof = c.decode(wire.data, bytes);
@@ -210,11 +210,40 @@ export async function hydrateLogFromDir(
   const core: Core = store.get({ key: b4a.from(key) });
   await core.ready();
   try {
-    if ((await listSeqFiles(dir)).length === 0) {
+    const names = await listSeqFiles(dir);
+    if (names.length === 0) {
       return { applied: 0, skipped: 0, length: core.length as number };
     }
-    return await replayInto(core, dir);
+    // Files are never rewritten: a flush only adds higher names. So the
+    // files this store has already replayed add nothing the second time, and
+    // replaying them all again on every open cost seconds on a phone for a
+    // log of a thousand blocks. Only names above the last replay are read,
+    // unless the folder now holds a different set below it (a sync engine
+    // can deliver files out of order), when all of them are.
+    const done = await replayed(core);
+    const highest = names[names.length - 1]!;
+    const below = done === null ? 0 : names.filter(n => n <= done.highest).length;
+    const fresh = done !== null && below === done.count && core.length > 0 ? names.filter(n => n > done.highest) : names;
+    const result = fresh.length === 0 ? { applied: 0, skipped: 0, length: core.length as number } : await replayInto(core, dir, fresh);
+    if (done?.highest !== highest || done.count !== names.length) {
+      await core.setUserData(REPLAYED, b4a.from(JSON.stringify({ highest, count: names.length })));
+    }
+    return result;
   } finally {
     await core.close();
+  }
+}
+
+/** Where a store notes the transport files it has replayed: the highest name, and how many there were. */
+const REPLAYED = 'workspace/transport-replayed';
+
+async function replayed(core: Core): Promise<{ highest: string; count: number } | null> {
+  try {
+    const raw = await core.getUserData(REPLAYED);
+    if (!raw) return null;
+    const value = JSON.parse(b4a.toString(raw, 'utf8')) as { highest?: unknown; count?: unknown };
+    return typeof value.highest === 'string' && SEQ_RE.test(value.highest) && typeof value.count === 'number' ? { highest: value.highest, count: value.count } : null;
+  } catch {
+    return null;
   }
 }

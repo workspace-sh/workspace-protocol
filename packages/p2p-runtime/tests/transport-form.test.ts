@@ -192,3 +192,48 @@ test('hydrate ignores names that are not bare sequence numbers', async () => {
     assert.equal(h.length, 2);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Opening again reads only what is new
+// ---------------------------------------------------------------------------
+
+test('a store hydrated before replays only the files added since', async () => {
+  await withBase(async (base, store) => {
+    const a = store('a');
+    const core = a.get({ name: 'data' });
+    await core.ready();
+    await core.append(['one', 'two'].map(t => b4a.from(t)));
+    const key = core.key as Uint8Array;
+    const dir = join(base, 'store', 'v1', b4a.toString(key, 'hex'));
+    const cap = store('a-cap');
+    await flushLogToDir(a, cap, key, dir);
+
+    const b = store('b');
+    const first = await hydrateLogFromDir(b, key, dir);
+    assert.ok(first.applied > 0);
+    const again = await hydrateLogFromDir(b, key, dir);
+    assert.equal(again.applied, 0, 'nothing new: no file read');
+    assert.equal(again.length, 2);
+
+    await core.append(b4a.from('three'));
+    await flushLogToDir(a, cap, key, dir);
+    const later = await hydrateLogFromDir(b, key, dir);
+    assert.ok(later.applied > 0 && later.applied < first.applied + 3, 'only the new files');
+    assert.equal(later.length, 3);
+  });
+});
+
+test('a cold store replays every file, whatever another store has noted', async () => {
+  await withBase(async (base, store) => {
+    const a = store('a');
+    const core = a.get({ name: 'data' });
+    await core.ready();
+    await core.append(['one', 'two'].map(t => b4a.from(t)));
+    const key = core.key as Uint8Array;
+    const dir = join(base, 'store', 'v1', b4a.toString(key, 'hex'));
+    await flushLogToDir(a, store('a-cap'), key, dir);
+    await hydrateLogFromDir(store('b'), key, dir);
+    const c2 = await hydrateLogFromDir(store('c'), key, dir);
+    assert.equal(c2.length, 2);
+  });
+});
