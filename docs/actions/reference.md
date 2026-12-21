@@ -156,8 +156,6 @@ app in its own way. The format names no gestures. Proposed 21 Dec 2026.
   action and 40 characters each. An app may shorten or leave out more.
 - **They're part of the action,** so of its hash: changing one asks for
   the grant again.
-- An app that doesn't know `:commands` ignores it, and a tap runs the
-  action as it always has.
 
 ## Asking
 
