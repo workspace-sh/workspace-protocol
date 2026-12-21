@@ -223,3 +223,35 @@ test('the creator is still a writer after its runtime restarts', async t => {
   await again.update();
   assert.deepEqual((await view(again)).map(r => r.path), ['before.md', 'after.md']);
 });
+
+test('a newcomer gets the whole record from a member that never read it, with the creator gone', async t => {
+  const { ra, rb, a, b } = await pair(t);
+  const N = 400;
+  for (let i = 0; i < N; i++) await a.append(enc({ t: 'put', path: `${i}.md` }));
+  await until(() => a.length === N && a.signedLength === N, [a], 8000, 'the creator to sign its view');
+
+  // Replicating starts after B opened, so B jumps to the signed view: it learns the length and holds almost none of it.
+  const stopAB = ra.__pipeReplicate(rb);
+  t.after(stopAB);
+  await until(() => b.length === N, [b], 8000, 'B to learn the record');
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const base = (b as any).base;
+  const missing = async () => {
+    let n = 0;
+    for (const core of [base.view.data, base.view.system, base.system.core]) for (let i = 0; i < core.length; i++) if (!(await core.has(i))) n++;
+    return n;
+  };
+  const end = Date.now() + 5000;
+  while ((await missing()) > 0 && Date.now() < end) await new Promise(r => setTimeout(r, 50));
+  assert.equal(await missing(), 0, 'B holds every block without anyone reading it');
+  await stopAB();
+  await ra.close();
+
+  const rc = await fresh();
+  t.after(() => rc.close());
+  const c = await rc.openBase(a.key, options());
+  t.after(rb.__pipeReplicate(rc));
+  await until(() => c.length === N, [c], 8000, 'C to learn the record');
+  const all = await Promise.race([view(c), new Promise<null>(r => setTimeout(() => r(null), 8000))]);
+  assert.equal(all?.length, N, 'C reads all of it from B');
+});

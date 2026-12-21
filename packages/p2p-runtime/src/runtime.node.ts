@@ -672,6 +672,39 @@ class NodeBase implements MultiLog {
     });
     this.sharedFrom = this.base.local.length as number;
     this.base.local.on('upload', (index: number) => this.sentBlocks.add(index));
+    this.keepWhole();
+    // After a jump to the signed state the views can be other cores; ask for those.
+    for (const event of ['fast-forward', 'reboot', 'update']) this.base.on(event, () => this.keepWhole());
+  }
+
+  /** This engine's own sessions on the record's cores, by key: Autobase closes the ones it hands out, and a request goes with its session. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly whole = new Map<string, any>();
+  private closing = false;
+
+  /**
+   * Ask for every block of the record, now and as it grows, so any member
+   * online can bring a newcomer up to date. Hypercore is sparse: a block comes
+   * only when asked for. A member that joins or falls behind jumps to the signed
+   * state, knowing the record's length and holding almost none of it, and
+   * would hand those holes on to whoever joins through it.
+   */
+  private keepWhole(): void {
+    if (this.closing) return;
+    // The views the app reads, and Autobase's own log of who writes, which a newcomer needs first.
+    const cores = [this.base.view.data, this.base.view.system, this.base.core].filter(c => c?.key);
+    const keys = new Set(cores.map(c => hex(c.key)));
+    for (const [key, session] of this.whole) {
+      if (keys.has(key)) continue;
+      this.whole.delete(key);
+      void session.close().catch(() => {});
+    }
+    for (const key of keys) {
+      if (this.whole.has(key)) continue;
+      const session = this.base.store.get({ key: b4a.from(key, 'hex') });
+      session.download({ start: 0, end: -1 });
+      this.whole.set(key, session);
+    }
   }
 
   get key(): LogKey {
@@ -759,6 +792,9 @@ class NodeBase implements MultiLog {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
+    await Promise.all([...this.whole.values()].map(session => session.close()));
+    this.whole.clear();
     await this.base.close();
   }
 }
