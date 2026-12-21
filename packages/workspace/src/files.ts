@@ -64,6 +64,8 @@ export interface FileMemory {
   state: FileState | null;
   /** When each held file was first found missing. */
   absentSince: Map<string, number>;
+  /** The file fingerprints as last saved, to save them only when they change. */
+  savedHashes?: string;
 }
 
 export function newFileMemory(path: string | null): FileMemory {
@@ -249,14 +251,21 @@ async function put(folder: string, path: string, chunks: AsyncIterable<Uint8Arra
   }
 }
 
-async function loadState(memory: FileMemory): Promise<FileState> {
+async function loadState(memory: FileMemory, hashes: FilesHost['hashes']): Promise<FileState> {
   if (memory.state !== null) return memory.state;
   let state: FileState = { held: {}, released: {} };
   if (memory.path !== null) {
     try {
-      const saved = JSON.parse(await readFile(memory.path, 'utf8')) as Partial<FileState> & { v?: number };
+      const saved = JSON.parse(await readFile(memory.path, 'utf8')) as Partial<FileState> & { v?: number; hashes?: Record<string, FileHash> };
       if (saved.v === 1 && typeof saved.held === 'object' && saved.held !== null) {
         state = { held: saved.held, released: saved.released ?? {} };
+      }
+      // What each file was the last time it was read, so a launch reads only the files that changed while closed.
+      if (saved.v === 1 && typeof saved.hashes === 'object' && saved.hashes !== null) {
+        for (const [path, h] of Object.entries(saved.hashes)) {
+          if (!hashes.has(path) && isFileHash(h)) hashes.set(path, h);
+        }
+        memory.savedHashes = JSON.stringify(hashesOf(hashes, Object.keys(saved.hashes)));
       }
     } catch {
       // None yet, or unreadable. Knowing nothing means fetching, the safe way round.
@@ -266,12 +275,29 @@ async function loadState(memory: FileMemory): Promise<FileState> {
   return state;
 }
 
-async function saveState(memory: FileMemory, state: FileState): Promise<void> {
+type FileHash = { size: number; mtimeMs: number; id: string };
+
+function isFileHash(h: unknown): h is FileHash {
+  const o = h as Partial<FileHash> | null;
+  return typeof o === 'object' && o !== null && typeof o.size === 'number' && typeof o.mtimeMs === 'number' && typeof o.id === 'string';
+}
+
+/** The fingerprints of files still in the folder, as they'll be saved. */
+function hashesOf(hashes: FilesHost['hashes'], paths: Iterable<string>): Record<string, FileHash> {
+  const out: Record<string, FileHash> = {};
+  for (const path of [...new Set(paths)].sort()) {
+    const h = hashes.get(path);
+    if (h !== undefined) out[path] = h;
+  }
+  return out;
+}
+
+async function saveState(memory: FileMemory, state: FileState, hashes: Record<string, FileHash>): Promise<void> {
   if (memory.path === null) return;
   const dir = memory.path.slice(0, memory.path.lastIndexOf('/'));
   await mkdir(dir, { recursive: true });
   const temporary = `${memory.path}.tmp`;
-  await writeFile(temporary, JSON.stringify({ v: 1, ...state }));
+  await writeFile(temporary, JSON.stringify({ v: 1, ...state, hashes }));
   await rename(temporary, memory.path);
 }
 
@@ -291,8 +317,10 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
   }
   const now = (host.now ?? Date.now)();
   const memory = host.memory;
-  const state = await loadState(memory);
+  const state = await loadState(memory, host.hashes);
   const before = JSON.stringify(state);
+  // Saved only when they change: a launch then stats each file and reads none it has read before.
+  const hashesBefore = memory.savedHashes ?? '';
 
   // Interrupted fetches. Passes over a workspace run one at a time, and the age
   // spares one that another device is writing into a folder they both sync.
@@ -497,10 +525,19 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     result.removed++;
   }
 
-  if (JSON.stringify(state) !== before) {
-    await saveState(memory, state).catch(() => {
+  // Fingerprints of the files on disk now: what was fetched or renamed is on disk too.
+  const onDisk = new Set(present.keys());
+  for (const path of Object.keys(state.held)) onDisk.add(path);
+  for (const path of leftovers.keys()) onDisk.delete(path);
+  const hashes = hashesOf(host.hashes, onDisk);
+  const hashesNow = JSON.stringify(hashes);
+  if (JSON.stringify(state) !== before || hashesNow !== hashesBefore) {
+    try {
+      await saveState(memory, state, hashes);
+      memory.savedHashes = hashesNow;
+    } catch {
       /* in memory still, and saved by the next pass that changes anything */
-    });
+    }
   }
   return result;
 }

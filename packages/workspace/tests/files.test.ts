@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
@@ -142,6 +142,39 @@ test('what a device has held survives a restart', async () => {
   await syncWorkingFiles(after, input);
   h.clock.at += CONFIRM_MS;
   assert.deepEqual((await syncWorkingFiles(after, input)).deleted, ['p.jpg']);
+});
+test('after a restart, only the files that changed while closed are read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'files-state-'));
+  const path = join(dir, 'files/w.json');
+  const h = host(new Map(), true, path);
+  writeFileSync(join(h.folder, 'same.jpg'), 'one');
+  writeFileSync(join(h.folder, 'edited.jpg'), 'two');
+  const at = 1_700_000_000;
+  utimesSync(join(h.folder, 'same.jpg'), at, at);
+  const input = {live: [{path: 'same.jpg', ref: refOf('one')}, {path: 'edited.jpg', ref: refOf('two')}], seen: {'same.jpg': [refOf('one').id], 'edited.jpg': [refOf('two').id]}, textExtensions: TEXT};
+  assert.deepEqual((await syncWorkingFiles(h, input)).added, []);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(path, 'utf8')).hashes).sort(), ['edited.jpg', 'same.jpg']);
+  // Rewritten with the same size and time, so only a read could tell: the saved fingerprint says unchanged, and nothing is read.
+  writeFileSync(join(h.folder, 'same.jpg'), 'ONE');
+  utimesSync(join(h.folder, 'same.jpg'), at, at);
+  writeFileSync(join(h.folder, 'edited.jpg'), 'three');
+  const after = {...h, memory: newFileMemory(path), hashes: new Map()};
+  const r = await syncWorkingFiles(after, input);
+  assert.deepEqual(r.added.map(f => f.path), ['edited.jpg']);
+  assert.equal(after.hashes.get('same.jpg')?.id, refOf('one').id);
+});
+test('a fingerprint of a file gone from the folder is not kept', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'files-state-'));
+  const path = join(dir, 'w.json');
+  const h = host(new Map(), true, path);
+  writeFileSync(join(h.folder, 'a.jpg'), 'a');
+  writeFileSync(join(h.folder, 'b.jpg'), 'b');
+  await syncWorkingFiles(h, {live: [], seen: {}, textExtensions: TEXT});
+  rmSync(join(h.folder, 'b.jpg'));
+  await syncWorkingFiles(h, {live: [{path: 'a.jpg', ref: refOf('a')}, {path: 'b.jpg', ref: refOf('b')}], seen: {}, textExtensions: TEXT});
+  h.hashes.delete('b.jpg');
+  await syncWorkingFiles(h, {live: [{path: 'a.jpg', ref: refOf('a')}], seen: {}, textExtensions: TEXT});
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(path, 'utf8')).hashes), ['a.jpg']);
 });
 test('a state file that cannot be read means fetching, not deleting', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'files-state-'));
