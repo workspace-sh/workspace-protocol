@@ -39,7 +39,7 @@ wrote.
   also in scope.
 - The language is the actions' own ([Reference](./reference.md#the-language)),
   with `(for [item items] …)`.
-- There is no `env`: a template can't fetch, read or ask. It has a fixed
+- There is no `env`: a template can't fetch, read, ask or draw a random number. It has a fixed
   amount of work and memory.
 
 ## Tags
