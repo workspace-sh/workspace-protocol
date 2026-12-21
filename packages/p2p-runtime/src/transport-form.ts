@@ -154,9 +154,15 @@ export async function flushLogToDir(
     // Tap the capture replica's verify: every message it accepts from the
     // live replication below is persisted, in acceptance order, atomically.
     const written: number[] = [];
+    // Every proof being persisted. The capture replica takes a block in
+    // inside `verify`, so `download().done()` can resolve while the last
+    // proofs are still being written; the flush waits for these before it
+    // returns, or a folder read right after it lacks its newest blocks and
+    // the next flush numbers its files without counting them.
+    const persisting = new Set<Promise<unknown>>();
     const origVerify = cap.core.verify.bind(cap.core);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    cap.core.verify = async (proof: any, from: any) => {
+    const persist = async (proof: any, from: any) => {
       const result = await origVerify(proof, from);
 
       // Allocate the sequence number SYNCHRONOUSLY, before any await.
@@ -175,12 +181,23 @@ export async function flushLogToDir(
       written.push(mySeq);
       return result;
     };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    cap.core.verify = (proof: any, from: any) => {
+      const p = persist(proof, from);
+      persisting.add(p);
+      p.then(
+        () => persisting.delete(p),
+        () => persisting.delete(p),
+      );
+      return p;
+    };
 
     const s1 = main.replicate(true);
     const s2 = cap.replicate(false);
     s1.pipe(s2).pipe(s1);
     try {
       await cap.download({ start: 0, end }).done();
+      while (persisting.size > 0) await Promise.allSettled([...persisting]);
     } finally {
       cap.core.verify = origVerify;
       s1.destroy();

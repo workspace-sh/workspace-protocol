@@ -220,6 +220,40 @@ test('a store hydrated before replays only the files added since', async () => {
     const later = await hydrateLogFromDir(b, key, dir);
     assert.ok(later.applied > 0 && later.applied < first.applied + 3, 'only the new files');
     assert.equal(later.length, 3);
+    const bCore = b.get({ key: b4a.from(key) });
+    await bCore.ready();
+    assert.equal(b4a.toString(await bCore.get(2, { wait: false })), 'three', 'the new block came with its length');
+  });
+});
+
+test('a flush returns once every block it took is in the folder', async () => {
+  await withBase(async (base, store) => {
+    const a = store('a');
+    const cap = store('a-cap');
+    const core = a.get({ name: 'data' });
+    await core.ready();
+    await core.append(['one', 'two'].map(t => b4a.from(t)));
+    const key = core.key as Uint8Array;
+    const dir = join(base, 'store', 'v1', b4a.toString(key, 'hex'));
+    const files = async () => (await readdir(dir)).filter(n => /^\d{6}$/.test(n)).length;
+
+    const first = await flushLogToDir(a, cap, key, dir);
+    assert.equal(first.written, 3, 'an upgrade and both blocks');
+    assert.equal(await files(), 3, 'all on disk when the flush returns');
+
+    await core.append(b4a.from('three'));
+    const second = await flushLogToDir(a, cap, key, dir);
+    assert.equal(second.written, 2, 'the upgrade and the new block');
+    assert.equal(await files(), 5);
+
+    // Read at once, as a copy of the folder would be: every block is there.
+    const cold = store('cold');
+    await hydrateLogFromDir(cold, key, dir);
+    const copy = cold.get({ key: b4a.from(key) });
+    await copy.ready();
+    for (const [i, text] of ['one', 'two', 'three'].entries()) {
+      assert.equal(b4a.toString(await copy.get(i, { wait: false })), text, `block ${i}`);
+    }
   });
 });
 
