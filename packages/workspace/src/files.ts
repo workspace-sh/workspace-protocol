@@ -90,6 +90,12 @@ interface FilesHost {
   /** Whether a blob's chunks are all on this device: those files are written first. Absent, they are taken in order. */
   holds?(ref: BlobRef): Promise<boolean>;
   sealsAs?(path: string): Promise<string | null>;
+  /**
+   * Whether to store a file again that is in the folder, its stored copy not on
+   * this device: true for now, a number to look again after that many
+   * milliseconds, false for no. Absent, never.
+   */
+  storeAgain?(ref: BlobRef, path: string): Promise<boolean | number>;
   /** What was hashed, so an unchanged file isn't read again. */
   hashes: Map<string, { size: number; mtimeMs: number; id: string }>;
   memory: FileMemory;
@@ -309,7 +315,7 @@ function release(state: FileState, path: string, id: string): void {
 }
 
 export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): Promise<SyncFilesResult> {
-  const result: SyncFilesResult = { added: [], moved: [], deleted: [], fetched: 0, removed: 0, pending: 0, tooLarge: [] };
+  const result: SyncFilesResult = { added: [], storedAgain: [], moved: [], deleted: [], fetched: 0, removed: 0, pending: 0, tooLarge: [] };
   const live = new Map(input.live.map(file => [file.path, file.ref]));
   const scan = await scanFolder(host.folder);
   // Not there, or not readable: every tracked file would look deleted.
@@ -438,11 +444,15 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
   /** Old content the log has dropped from its path, kept until a new path has had the chance to use it. */
   const leftovers = new Map<string, string>();
 
+  /** Files here as the log has them: any whose stored copy is on no device online is stored again. */
+  const unchanged: Array<[string, BlobRef]> = [];
+
   for (const [path, id] of present) {
     const ref = live.get(path);
     if (ref?.id === id) {
       state.held[path] = id;
       delete state.released[path];
+      if (host.canWrite && host.storeAgain !== undefined) unchanged.push([path, ref]);
       continue;
     }
     if (input.seen[path]?.includes(id)) {
@@ -529,6 +539,18 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     const next = waiting.shift();
     if (next !== undefined) await fetchInto(...next);
     toFetch.push(...waiting);
+  }
+
+  for (const [path, ref] of unchanged) {
+    try {
+      const now = await host.storeAgain!(ref, path);
+      if (typeof now === 'number') result.againInMs = Math.min(result.againInMs ?? now, now);
+      if (now !== true) continue;
+      const stored = await host.writeChunks(fileChunks(`${host.folder}/${path}`, false), { id: ref.id, size: ref.size }, path);
+      result.storedAgain.push({ path, ref: ref.contentType === undefined ? stored : { ...stored, contentType: ref.contentType } });
+    } catch {
+      /* changed while it was read, or no key yet: a later pass */
+    }
   }
 
   // What the log has dropped, now that nothing wants its content.

@@ -783,6 +783,8 @@ const GRANT_REFRESH_MS = 6 * 60 * 60 * 1000;
 
 /** How long each device after the first waits, in turn, before giving a key a box it still lacks. */
 const KEY_GIVE_WAIT_MS = 3_000;
+/** How long a file's stored copy may show no progress arriving before the first device in turn stores the file again; each other waits as long again for its place. */
+const STORE_AGAIN_WAIT_MS = 15_000;
 
 /** Transport-form directory for one log (workspace-format.md § store/). */
 function transportDir(folder: string, key: string): string {
@@ -4370,10 +4372,58 @@ export class Workspace {
     }
   }
 
+  /** Stored copies of files in the folder that aren't all here: how many chunks are, and since when. */
+  private readonly partCopies = new Map<string, { here: number; since: number }>();
+  /** Files this device has stored again this session, by path and copy: once each, whatever becomes of the record. */
+  private readonly storedAgain = new Set<string>();
+
+  /**
+   * Whether to store a file again that this device has in its folder, when its
+   * stored copy isn't here and has stopped arriving: whichever device wrote it
+   * is away, perhaps for good, and until someone stores it again no new member
+   * can have it. The writers take turns, so it is stored again once.
+   */
+  private async storeAgain(ref: BlobRef, path: string, turn: () => Promise<number>): Promise<boolean | number> {
+    const key = ref.log ?? this.manifestBlobKey;
+    if (key === null || ref.chunks.length === 0 || this.blobLog?.key === key) return false;
+    const copy = `${key}:${ref.chunks.join()}`;
+    if (this.storedAgain.has(`${path}\n${copy}`)) return false;
+    const log = await this.rawBlobLog(key);
+    if (log.hasBlocks === undefined) return false;
+    let here = 0;
+    for (const chunk of ref.chunks) if (await log.hasBlocks([chunk])) here++;
+    if (here === ref.chunks.length) {
+      this.partCopies.delete(copy);
+      return false;
+    }
+    // Alone, nothing could arrive and nobody is waiting: a pass runs when a device connects.
+    if (this.status().peerKeys.length === 0) {
+      this.partCopies.delete(copy);
+      return false;
+    }
+    let part = this.partCopies.get(copy);
+    if (part === undefined || part.here !== here) this.partCopies.set(copy, (part = { here, since: Date.now() }));
+    const place = await turn();
+    if (place < 0) return false;
+    const left = part.since + (place + 1) * STORE_AGAIN_WAIT_MS - Date.now();
+    if (left > 0) return left;
+    this.storedAgain.add(`${path}\n${copy}`);
+    return true;
+  }
+
+  /** This device's place among those that write the whole workspace, for `storeAgain`; -1 when it isn't one. */
+  private async placeAmongWriters(): Promise<number> {
+    const state = membership(await systemRecords(this.base));
+    const whole = (d: Did) => !state.scoped.has(state.via.get(d) ?? d);
+    return [...new Set<Did>([this.rootDid, ...state.writers.keys()])].filter(whole).sort().indexOf(this.root ? this.rootDid : this.did);
+  }
+
   /** Bring the folder's images and other files level with the log. See ./files.ts. */
   async syncFiles(input: SyncFilesInput): Promise<SyncFilesResult> {
     const logFor = (ref: BlobRef) => this.blobLogFor(ref);
     await this.keepFiles(input.live.map((f) => f.ref));
+    let place: Promise<number> | null = null;
+    const turn = () => (place ??= this.placeAmongWriters());
     return syncWorkingFiles(
       {
         folder: this.folder,
@@ -4395,6 +4445,7 @@ export class Workspace {
           return key !== null && ((await (await this.rawBlobLog(key)).hasBlocks?.(ref.chunks)) ?? true);
         },
         sealsAs: (path) => this.sealsAs(path),
+        storeAgain: (ref, path) => this.storeAgain(ref, path, turn),
         hashes: this.fileHashes,
         memory: this.fileMemory,
       },
