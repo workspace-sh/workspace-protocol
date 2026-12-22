@@ -3896,6 +3896,8 @@ export class Workspace {
    * (a form's answer), and its writer needs only to add on its paths.
    */
   async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string } = {}): Promise<void> {
+    // What this device writes is in the next read, even the first.
+    this.hasRead = true;
     const paths = opts.paths ?? [];
     if (!paths.every(isWorkspacePath)) throw new Error('a document entry names a path that isn’t one in a workspace');
     if (opts.group !== undefined) {
@@ -4032,6 +4034,8 @@ export class Workspace {
   private readEpoch = 0;
   private readonly rewrites: Array<{ epoch: number; from: number }> = [];
   private reading: Promise<void> = Promise.resolve();
+  /** Whether the log has been read since this workspace was opened. */
+  private hasRead = false;
 
   /** What a reader holds from block `from` on is no longer so. */
   private rewritten(from: number): void {
@@ -4074,8 +4078,13 @@ export class Workspace {
     // folder with a corrupt or missing transport message hydrates into, and
     // stopping is also the right ANSWER, since a tail that failed
     // verification must not fold in.
-    // The view is built by applying what has arrived; apply it first.
-    await this.base.update();
+    // The view is built by applying what has arrived; apply it first. Not for
+    // the first read of a log this device holds: opening applied what was here
+    // (`openWorkspaceLogs`), and with a peer connected this waits until all that
+    // was missed while closed has arrived, so a workspace would open only then.
+    // It opens as it was last known, and 'change' brings the rest.
+    if (this.hasRead || this.dataLog.length === 0) await this.base.update();
+    this.hasRead = true;
     const canReceive = this.runtime.replicates !== false;
     const readable = canReceive ? this.dataLog.length : (this.dataLog.contiguousLength ?? this.dataLog.length);
     if (readable < this.readCache.length) this.rewritten(readable);

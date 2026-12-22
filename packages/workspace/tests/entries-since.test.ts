@@ -177,3 +177,31 @@ test('a reader from before this engine started is trusted only up to what can’
     await owner.close();
   });
 });
+
+test('the first read after opening gives what is held, without waiting for what was missed', async () => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const made = await Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT });
+    await made.write(text('{"v":"one"}'));
+    await made.close();
+    const ws = await Workspace.open({ createRuntime: net.createRuntime, folder, identitySeed: ROOT });
+    // A peer is sending what was missed: Autobase's update ends once it has all arrived.
+    const { base } = ws as unknown as { base: { update(): Promise<void> } };
+    const update = base.update.bind(base);
+    let arrived = () => {};
+    const arriving = new Promise<void>((r) => (arrived = r));
+    base.update = () => arriving.then(update);
+
+    const first = await Promise.race([ws.entriesSince(0), new Promise<null>((r) => setTimeout(() => r(null), 1_000))]);
+    assert.ok(first !== null, 'the first read does not wait');
+    assert.deepEqual(words(first.entries.map((e) => e.bytes)), ['{"v":"one"}']);
+
+    let read = false;
+    const next = ws.entriesSince(0).then(() => (read = true));
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(read, false, 'a later one takes in what has arrived first');
+    arrived();
+    await next;
+    await ws.close();
+  });
+});
