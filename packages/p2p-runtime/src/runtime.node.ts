@@ -168,6 +168,7 @@ class RelayManager {
     this.wake(2_000);
   };
   private stopped = false;
+  private suspended = false;
   private readonly made: SharedSwarm;
   private readonly keyPair: { publicKey: Uint8Array; secretKey: Uint8Array };
 
@@ -207,7 +208,7 @@ class RelayManager {
    * to a beat late, so a 20 s grace measured 25 to 30 s.
    */
   wake(delayMs = 0): void {
-    if (this.stopped) return;
+    if (this.stopped || this.suspended) return;
     const at = Date.now() + delayMs;
     if (this.soon !== null && this.soonAt <= at) return;
     if (this.soon !== null) clearTimeout(this.soon);
@@ -246,7 +247,7 @@ class RelayManager {
   }
 
   private tick(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.suspended) return;
     const now = Date.now();
     this.retryDirect(now);
     let next = Infinity;
@@ -288,7 +289,7 @@ class RelayManager {
     this.inFlight.add(hex);
     try {
       for (const url of opts.urls) {
-        if (this.stopped || this.connected(hex)) return;
+        if (this.stopped || this.suspended || this.connected(hex)) return;
         const conn = await meet({
           url,
           keyPair: this.keyPair,
@@ -296,7 +297,7 @@ class RelayManager {
           ...(opts.socket ? { socket: opts.socket as RelaySocketFactory } : {}),
         });
         if (conn === null) continue;
-        if (this.stopped || this.connected(hex)) {
+        if (this.stopped || this.suspended || this.connected(hex)) {
           conn.destroy();
           return;
         }
@@ -329,6 +330,25 @@ class RelayManager {
     }
   }
 
+  /** No device is met until `resume`, and those met through a relay are let go: the process is about to stop running. */
+  suspend(): void {
+    this.suspended = true;
+    if (this.soon !== null) clearTimeout(this.soon);
+    this.soon = null;
+    this.soonAt = Infinity;
+    this.letGo();
+  }
+
+  resume(): void {
+    if (!this.suspended) return;
+    this.suspended = false;
+    // What was learnt before says nothing of the network it wakes on.
+    this.failures.clear();
+    this.notBefore.clear();
+    this.firstWanted.clear();
+    this.wake();
+  }
+
   stop(): void {
     this.stopped = true;
     this.made.swarm?.dht?.off?.('network-change', this.onNetworkChange);
@@ -336,6 +356,10 @@ class RelayManager {
     if (this.soon !== null) clearTimeout(this.soon);
     this.soon = null;
     this.made.swarm?.off?.('update', this.onSwarmUpdate);
+    this.letGo();
+  }
+
+  private letGo(): void {
     for (const conn of this.relayed) {
       try {
         conn.destroy();
@@ -369,6 +393,29 @@ export function supersedeRelayed(made: Pick<SharedSwarm, 'connections'>, conn: a
 }
 
 const sharedSwarms = new Map<string, SharedSwarm>();
+
+/** The stores of every runtime open in this process. */
+const openStores = new Set<{ suspend(): Promise<void>; resume(): Promise<void> }>();
+
+/**
+ * Let go of the network, then of the stores' files, for a process the system
+ * is about to stop running: a phone's app left for another. iOS ends an app
+ * that goes to the background and doesn't stop. In that order, as closing a
+ * connection still writes. Nothing opened is closed: `resumeRuntimes` carries
+ * on with all of it, and what is asked of a store meanwhile waits until then.
+ */
+export async function suspendRuntimes(): Promise<void> {
+  for (const shared of sharedSwarms.values()) shared.relay?.suspend();
+  await Promise.allSettled([...sharedSwarms.values()].map((shared) => shared.swarm.suspend()));
+  await Promise.allSettled([...openStores].map((store) => store.suspend()));
+}
+
+/** Carry on after `suspendRuntimes`: the stores first, then the network that writes to them. */
+export async function resumeRuntimes(): Promise<void> {
+  await Promise.allSettled([...openStores].map((store) => store.resume()));
+  await Promise.allSettled([...sharedSwarms.values()].map((shared) => shared.swarm.resume()));
+  for (const shared of sharedSwarms.values()) shared.relay?.resume();
+}
 
 /** Where WORKSPACE_P2P_PORT asks the DHT to listen; see listenPort. */
 export const PORT_ENV = 'WORKSPACE_P2P_PORT';
@@ -926,6 +973,7 @@ export class NodeRuntime implements P2PRuntime {
         })
       : new Corestore(this.storagePath);
     await this.store.ready();
+    openStores.add(this.store);
 
     // Derive the swarm keypair from the corestore primaryKey so the peer's
     // Noise static identity IS its did:key identity — the same ed25519 key.
@@ -1573,6 +1621,7 @@ export class NodeRuntime implements P2PRuntime {
   private _captureStore(): unknown {
     if (this.captureStore === null) {
       this.captureStore = new Corestore(`${this.storagePath}-capture`);
+      openStores.add(this.captureStore);
     }
     return this.captureStore;
   }
@@ -1640,6 +1689,7 @@ export class NodeRuntime implements P2PRuntime {
       this.swarm = null;
     }
     if (this.captureStore) {
+      openStores.delete(this.captureStore);
       try {
         await this.captureStore.close();
       } catch {
@@ -1648,6 +1698,7 @@ export class NodeRuntime implements P2PRuntime {
       this.captureStore = null;
     }
     if (this.store) {
+      openStores.delete(this.store);
       try {
         await this.store.close();
       } catch {
