@@ -30,8 +30,11 @@ import b4a from 'b4a';
 import { WorkspaceChild } from './child.ts';
 import { bareRelaySocket } from './bare-relay-socket.ts';
 import { sharingHost } from './share-host.ts';
+import { suspendWithHost, type HostLifecycle } from './suspension.ts';
 import { WORKSPACE_RELAYS } from '../relays.ts';
+import { resumeRuntimes, suspendRuntimes } from '@workspace.sh/p2p-runtime/node';
 
+declare const Bare: HostLifecycle;
 declare const BareKit: {
   IPC: {
     write(data: Uint8Array | string): void;
@@ -52,6 +55,8 @@ const child = new WorkspaceChild(
   },
   { relays, relaySocket: bareRelaySocket, startSharing: sharingHost({ socket: bareRelaySocket, watch: false }) },
 );
+
+suspendWithHost(Bare, { suspend: suspendRuntimes, resume: resumeRuntimes });
 
 BareKit.IPC.on('data', (data) => {
   const chunk = typeof data === 'string' ? data : b4a.toString(data, 'utf8');

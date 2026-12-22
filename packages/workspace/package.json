@@ -97,7 +97,8 @@
     "bare-ws": "^3.3.0",
     "compact-encoding": "3.3.0",
     "protomux": "^3.11.0",
-    "sodium-universal": "^5.0.1"
+    "sodium-universal": "^5.0.1",
+    "suspendify": "^1.7.2"
   },
   "devDependencies": {
     "@types/node": "^22.9.0",
