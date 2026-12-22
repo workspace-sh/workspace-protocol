@@ -234,6 +234,10 @@ path's, or a group's.
   it opens hashes to the record's id, so a box can't plant another key.
 - **Which key a writer uses.** The lowest id at the highest epoch it holds,
   so devices that minted the same epoch at once agree. Readers keep every key.
+- **Who gets the root's keys.** Every member of the whole workspace, at every
+  epoch: with its grant when it joins, and from any member's device that sees
+  one it lacks. The newest alone would open nothing written before the last
+  removal.
 - **A block** is `[0xb1][header length][header JSON][sealed entry]`. The
   header names the `paths` its entry touches (a move lists both ends; none
   means the workspace as a whole) and the key it is sealed under, and may
