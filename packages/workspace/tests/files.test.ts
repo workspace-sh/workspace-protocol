@@ -381,3 +381,15 @@ test('content stored under one path’s key is reused only where a write would u
   assert.deepEqual(moved.added.map(f => f.path), ['Notes/p.jpg']);
   assert.equal(mWrites, 1);
 });
+
+test('files already here are written before waiting on one no device can supply', async () => {
+  const blobs = new Map([[refOf('one').id, bytes('one')], [refOf('two').id, bytes('two')]]);
+  const order: string[] = [];
+  const h = host(blobs);
+  const read = h.readChunks;
+  const asked = {...h, holds: async (r: BlobRef) => blobs.has(r.id), readChunks: (r: BlobRef) => { order.push(r.id); return read(r); }};
+  const live = [{path: 'lost.jpg', ref: refOf('lost')}, {path: '1.jpg', ref: refOf('one')}, {path: '2.jpg', ref: refOf('two')}];
+  const r = await syncWorkingFiles(asked, {live, seen: {}, textExtensions: TEXT});
+  assert.deepEqual([r.fetched, r.pending], [2, 1]);
+  assert.deepEqual(order, [refOf('one').id, refOf('two').id, refOf('lost').id]);
+});

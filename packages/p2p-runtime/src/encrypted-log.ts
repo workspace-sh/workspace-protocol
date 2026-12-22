@@ -73,5 +73,7 @@ export function encryptedLog(log: Log, key: Uint8Array): Log {
     // Lengths and downloads are the same sealed or not: passed straight through.
     ...(log.keepDownloaded ? { keepDownloaded: (cb: () => void) => log.keepDownloaded!(cb) } : {}),
     ...(log.catchUp ? { catchUp: () => log.catchUp!() } : {}),
+    ...(log.keepBlocks ? { keepBlocks: (blocks: readonly number[]) => log.keepBlocks!(blocks) } : {}),
+    ...(log.hasBlocks ? { hasBlocks: (blocks: readonly number[]) => log.hasBlocks!(blocks) } : {}),
   };
 }
