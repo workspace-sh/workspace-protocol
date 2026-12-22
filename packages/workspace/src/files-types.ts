@@ -13,6 +13,12 @@ export interface SyncFilesInput {
   seen: Record<string, string[]>;
   /** Extensions that are documents, and so not handled here. */
   textExtensions: string[];
+  /**
+   * The `.table`s in the folder kept as a single file, each with the absolute
+   * path of the folder the app has it unpacked into, attachments and all. One
+   * left out has its attachments let be: neither taken in, fetched nor deleted.
+   */
+  unpacked?: Record<string, string>;
 }
 
 export interface SyncFilesResult {
@@ -36,4 +42,8 @@ export interface SyncFilesResult {
   pending: number;
   /** Files too large to share. */
   tooLarge: string[];
+  /** Single-file `.table`s found with no folder given in `unpacked`: unpack each and run another pass. */
+  packedTables: string[];
+  /** Single-file `.table`s whose unpacked folder this pass wrote in or removed from: pack each again. */
+  changedTables: string[];
 }
