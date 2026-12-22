@@ -4334,9 +4334,46 @@ export class Workspace {
     return k === undefined ? null : `${scopeName(k.scope)}@${k.epoch}:${k.id}`;
   }
 
+  /** The standing requests for the files the log has now, by blob log, each with the chunks it asks for. */
+  private readonly keptFiles = new Map<LogKey, { asked: string; stop: () => void }>();
+
+  /**
+   * Hold the chunks of every file the log has now, not only of those this
+   * device had to write: a file already in its folder (the same content, stored
+   * again since) is never read from the log, and without this the device
+   * couldn't hand it to anyone. Chunks of files since replaced aren't asked for.
+   */
+  private async keepFiles(refs: readonly BlobRef[]): Promise<void> {
+    if (this.runtime.replicates === false) return;
+    const wanted = new Map<LogKey, Set<number>>();
+    for (const ref of refs) {
+      const key = ref.log ?? this.manifestBlobKey;
+      if (key === null) continue;
+      const chunks = wanted.get(key) ?? new Set<number>();
+      wanted.set(key, chunks);
+      for (const c of ref.chunks) chunks.add(c);
+    }
+    for (const [key, kept] of this.keptFiles) {
+      if (wanted.has(key)) continue;
+      kept.stop();
+      this.keptFiles.delete(key);
+    }
+    for (const [key, chunks] of wanted) {
+      const blocks = [...chunks].sort((a, b) => a - b);
+      const asked = blocks.join();
+      if (this.keptFiles.get(key)?.asked === asked) continue;
+      const log = await this.rawBlobLog(key);
+      if (this.closed) return;
+      const stop = log.keepBlocks?.(blocks) ?? (() => {});
+      this.keptFiles.get(key)?.stop();
+      this.keptFiles.set(key, { asked, stop });
+    }
+  }
+
   /** Bring the folder's images and other files level with the log. See ./files.ts. */
   async syncFiles(input: SyncFilesInput): Promise<SyncFilesResult> {
     const logFor = (ref: BlobRef) => this.blobLogFor(ref);
+    await this.keepFiles(input.live.map((f) => f.ref));
     return syncWorkingFiles(
       {
         folder: this.folder,
@@ -4353,6 +4390,10 @@ export class Workspace {
         },
         // Content stored under one path's key is reused for another only under the same key.
         sealedAs: (ref) => this.sealedAs(ref),
+        holds: async (ref) => {
+          const key = ref.log ?? this.manifestBlobKey;
+          return key !== null && ((await (await this.rawBlobLog(key)).hasBlocks?.(ref.chunks)) ?? true);
+        },
         sealsAs: (path) => this.sealsAs(path),
         hashes: this.fileHashes,
         memory: this.fileMemory,
@@ -4559,6 +4600,8 @@ export class Workspace {
       clearTimeout(this.regrantTimer);
       this.regrantTimer = null;
     }
+    for (const kept of this.keptFiles.values()) kept.stop();
+    this.keptFiles.clear();
     if (this.turnTimer !== null) {
       clearTimeout(this.turnTimer);
       this.turnTimer = null;

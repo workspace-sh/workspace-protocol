@@ -87,6 +87,8 @@ interface FilesHost {
    * for everything.
    */
   sealedAs?(ref: BlobRef): Promise<string | null>;
+  /** Whether a blob's chunks are all on this device: those files are written first. Absent, they are taken in order. */
+  holds?(ref: BlobRef): Promise<boolean>;
   sealsAs?(path: string): Promise<string | null>;
   /** What was hashed, so an unchanged file isn't read again. */
   hashes: Map<string, { size: number; mtimeMs: number; id: string }>;
@@ -381,6 +383,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
 
   // Held, still in the log, and not here: gone from this device on purpose.
   const missing = new Map<string, string>();
+  const toFetch: Array<[string, BlobRef]> = [];
   for (const [path, ref] of live) {
     if (present.has(path) || isUnsure(path, unsure) || !isSharedFilePath(path, input.textExtensions)) continue;
     if (!host.canWrite || !scan.hasEntries || state.held[path] !== ref.id) {
@@ -513,7 +516,19 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
         /* fetched instead */
       }
     }
-    await fetchInto(path, ref);
+    toFetch.push([path, ref]);
+  }
+  // What is here already first, looked for again after each wait: one file no
+  // device online can supply holds up none of the others.
+  while (toFetch.length > 0) {
+    const waiting: Array<[string, BlobRef]> = [];
+    for (const [path, ref] of toFetch.splice(0)) {
+      if (host.holds === undefined || (await host.holds(ref).catch(() => false))) await fetchInto(path, ref);
+      else waiting.push([path, ref]);
+    }
+    const next = waiting.shift();
+    if (next !== undefined) await fetchInto(...next);
+    toFetch.push(...waiting);
   }
 
   // What the log has dropped, now that nothing wants its content.

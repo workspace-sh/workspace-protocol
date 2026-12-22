@@ -558,6 +558,16 @@ class NodeLog implements Log {
     };
   }
 
+  keepBlocks(blocks: readonly number[]): () => void {
+    const range = this.core.download({ blocks: [...blocks] });
+    return () => range.destroy();
+  }
+
+  async hasBlocks(blocks: readonly number[]): Promise<boolean> {
+    for (const i of blocks) if (!(await this.core.has(i))) return false;
+    return true;
+  }
+
   async catchUp(): Promise<number> {
     await this.core.update({ wait: true });
     const length = this.core.length as number;

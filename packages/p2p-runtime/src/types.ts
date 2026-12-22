@@ -76,6 +76,16 @@ export interface Log {
    */
   catchUp?(): Promise<number>;
 
+  /**
+   * Download these blocks as connected peers can supply them, until all are
+   * here or the returned function is called. Optional: absent means every
+   * block is already local, as for fakes.
+   */
+  keepBlocks?(blocks: readonly number[]): () => void;
+
+  /** Whether all these blocks are on this device. Optional, as above. */
+  hasBlocks?(blocks: readonly number[]): Promise<boolean>;
+
   /** Release this log handle. */
   close(): Promise<void>;
 }
