@@ -207,6 +207,12 @@ export class Keyring {
     ids.set(ref.id, key);
   }
 
+  /** Every key held for `scope`, the oldest epoch first. */
+  all(scope: KeyScope): Array<{ ref: KeyRef; key: Uint8Array }> {
+    const epochs = [...(this.keys.get(scopeName(scope)) ?? [])].sort(([a], [b]) => a - b);
+    return epochs.flatMap(([epoch, ids]) => [...ids].map(([id, key]) => ({ ref: { scope, epoch, id }, key })));
+  }
+
   /** The key new writes under `scope` use: the lowest id at the highest epoch held. Null when none is held. */
   current(scope: KeyScope): { ref: KeyRef; key: Uint8Array } | null {
     const epochs = this.keys.get(scopeName(scope));

@@ -2542,19 +2542,43 @@ export class Workspace {
     this.ring = null;
   }
 
-  /** Give `to` the workspace root's current content key, when this device holds it and `to` has no box for it yet. */
+  /**
+   * Give `to` every content key of the workspace root this device holds and
+   * `to` has no box for yet. Every one, not the current one alone: a removal
+   * makes a new key, and what was written before it opens only with the
+   * earlier ones.
+   */
   private async giveRootKey(to: Did): Promise<void> {
     if (to === this.did) return;
     await this.base.update();
-    if (membership(await systemRecords(this.base)).scoped.has(to)) return;
-    const current = (await this.keyring()).current(ROOT_SCOPE);
-    if (current === null) return;
-    const has = keyRecords(await systemRecords(this.base)).some(
-      (r) => r.id === current.ref.id && r.sealedBy.some((b) => 'to' in b && b.to === to),
-    );
-    if (has) return;
-    const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
-    await appendKey(this.base, signer, this.rootDid, current.ref, [boxTo(current.key, to)], false);
+    const records = await systemRecords(this.base);
+    if (membership(records).scoped.has(to)) return;
+    const boxed = rootKeysBoxed(records);
+    for (const { ref, key } of (await this.keyring()).all(ROOT_SCOPE)) {
+      if (boxed.get(ref.id)?.has(to)) continue;
+      const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
+      await appendKey(this.base, signer, this.rootDid, ref, [boxTo(key, to)], false);
+    }
+  }
+
+  /**
+   * Give each content key of the workspace root this device holds to the
+   * members of the whole workspace that have no box for it: someone who
+   * joined after a removal and was given the newest key alone (as devices
+   * did before) can't open what was written before it.
+   */
+  private async giveRootKeys(state: Membership): Promise<void> {
+    if (state.scoped.has(state.via.get(this.did) ?? this.did) || state.removed.has(this.did)) return;
+    const records = await systemRecords(this.base);
+    const boxed = rootKeysBoxed(records);
+    const members = [...state.members].filter((d) => d !== this.did && !state.removed.has(d) && !state.scoped.has(state.via.get(d) ?? d));
+    for (const { ref, key } of (await this.keyring()).all(ROOT_SCOPE)) {
+      const to = members.filter((d) => !boxed.get(ref.id)?.has(d) && this.myTurnToGive(state, records, ref.id, `to:${d}`));
+      if (to.length === 0) continue;
+      if (this.closed) return;
+      const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
+      await appendKey(this.base, signer, this.rootDid, ref, to.map((d) => boxTo(key, d)), false);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -2686,7 +2710,23 @@ export class Workspace {
     const since = this.lackingSince.get(name) ?? Date.now();
     this.lackingSince.set(name, since);
     if (this.lackingSince.size > 4096) this.lackingSince.clear();
-    return Date.now() - since >= place * KEY_GIVE_WAIT_MS;
+    const left = since + place * KEY_GIVE_WAIT_MS - Date.now();
+    if (left <= 0) return true;
+    this.lookAgainIn(left);
+    return false;
+  }
+
+  private turnTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Read the log again once this device's turn comes: a quiet log has no event to say so. */
+  private lookAgainIn(ms: number): void {
+    if (this.closed || this.turnTimer !== null) return;
+    this.turnTimer = setTimeout(() => {
+      this.turnTimer = null;
+      this.logReadAt = -1;
+      this.readLogSoon();
+    }, ms);
+    (this.turnTimer as { unref?: () => void }).unref?.();
   }
 
   /** Give each group key this device holds at its group's current epoch to the group's devices that have no box for it yet. */
@@ -2777,6 +2817,7 @@ export class Workspace {
       this.publishGrantsInBackground();
     }
     // A group's key reaches members added since it was minted.
+    if (!this.closed) await this.giveRootKeys(state);
     if (!this.closed) await this.giveGroupKeys(state);
   }
 
@@ -4518,6 +4559,10 @@ export class Workspace {
       clearTimeout(this.regrantTimer);
       this.regrantTimer = null;
     }
+    if (this.turnTimer !== null) {
+      clearTimeout(this.turnTimer);
+      this.turnTimer = null;
+    }
     // A grant being taken up or delivered writes the folder: let it finish first.
     await Promise.all([this.regrantRun, this.logRun, this.takingUp.catch(() => false)]);
     if (this.flushTimer !== null) {
@@ -4538,6 +4583,18 @@ export class Workspace {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/** Who each content key of the workspace root is boxed to, by key id. */
+function rootKeysBoxed(records: readonly SystemRecord[]): Map<string, Set<Did>> {
+  const out = new Map<string, Set<Did>>();
+  for (const r of keyRecords(records)) {
+    if (r.scope.kind !== 'root') continue;
+    const to = out.get(r.id) ?? new Set<Did>();
+    out.set(r.id, to);
+    for (const b of r.sealedBy) if ('to' in b) to.add(b.to);
+  }
+  return out;
+}
 
 /**
  * This device's grant for the workspace whose root is `rootDid`, from the DHT.

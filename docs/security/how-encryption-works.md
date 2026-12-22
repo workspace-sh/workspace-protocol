@@ -196,7 +196,9 @@ then does replication start.
   any scope the removed device held first mints a new epoch of that key,
   boxed to those who remain (`workspace/src/access.ts` `needsNewEpoch`).
   What is written afterwards is sealed under keys the removed device never
-  receives. Older epochs stay readable to those who held them.
+  receives. Older epochs stay readable to those who held them, and a
+  member of the whole workspace who joins later is given every epoch of the
+  root's key, so it reads what was written before the removal too.
 
 **What it does not do:**
 
