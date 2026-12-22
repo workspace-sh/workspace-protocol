@@ -393,3 +393,74 @@ test('files already here are written before waiting on one no device can supply'
   assert.deepEqual([r.fetched, r.pending], [2, 1]);
   assert.deepEqual(order, [refOf('one').id, refOf('two').id, refOf('lost').id]);
 });
+
+/** A `.table` kept as a single file, and the folder the app has it unpacked into. */
+function singleTable(h: ReturnType<typeof host>, attachments: Record<string, string>) {
+  writeFileSync(join(h.folder, 'S.table'), 'zip');
+  const dir = join(mkdtempSync(join(tmpdir(), 'unpacked-')), 'S.table');
+  mkdirSync(join(dir, 'tables/tasks/attachments'), {recursive: true});
+  writeFileSync(join(dir, 'tables/tasks/schema.json'), '{}');
+  for (const [name, content] of Object.entries(attachments)) writeFileSync(join(dir, 'tables/tasks/attachments', name), content);
+  return {dir, unpacked: {'S.table': dir}, at: (name: string) => join(dir, 'tables/tasks/attachments', name)};
+}
+const inS = (name: string) => `S.table/tables/tasks/attachments/${name}`;
+
+test('the attachments in a single-file table are taken in from where it is unpacked, under its own path', async () => {
+  const h = host();
+  const {unpacked} = singleTable(h, {'p.jpg': 'img'});
+  const r = await syncWorkingFiles(h, {live: [], seen: {}, textExtensions: TEXT, unpacked});
+  assert.deepEqual(r.added.map(f => f.path), [inS('p.jpg')]);
+  assert.deepEqual([r.packedTables, r.changedTables], [[], []]);
+});
+test('one added elsewhere is fetched into the unpacked folder, and one deleted elsewhere leaves it: the table is to be packed again', async () => {
+  const h = host(new Map([[refOf('new').id, bytes('new')]]));
+  const {unpacked, at} = singleTable(h, {'old.jpg': 'old'});
+  const live = [{path: inS('new.jpg'), ref: refOf('new')}];
+  const r = await syncWorkingFiles(h, {live, seen: {[inS('new.jpg')]: [refOf('new').id], [inS('old.jpg')]: [refOf('old').id]}, textExtensions: TEXT, unpacked});
+  assert.equal(readFileSync(at('new.jpg'), 'utf8'), 'new');
+  assert.equal(existsSync(at('old.jpg')), false);
+  assert.deepEqual(r.changedTables, ['S.table']);
+  assert.equal(readFileSync(join(h.folder, 'S.table'), 'utf8'), 'zip', 'the file itself is the app’s to write');
+});
+test('a single-file table nobody unpacked is named, and its attachments are neither fetched nor deleted', async () => {
+  const h = host(new Map([[refOf('img').id, bytes('img')]]));
+  const {unpacked} = singleTable(h, {'p.jpg': 'img'});
+  const input = one(inS('p.jpg'), 'img');
+  await syncWorkingFiles(h, {...input, unpacked});
+  const r = await settle(h, input);
+  assert.deepEqual([r.packedTables, r.fetched, r.pending, r.deleted], [['S.table'], 0, 0, []]);
+});
+test('a single-file table whose unpacked folder is not there just now loses nothing', async () => {
+  const h = host();
+  const {unpacked, dir} = singleTable(h, {'p.jpg': 'img'});
+  const input = {...one(inS('p.jpg'), 'img'), unpacked};
+  await syncWorkingFiles(h, input);
+  rmSync(dir, {recursive: true});
+  const r = await settle(h, input);
+  assert.deepEqual([r.deleted, r.pending], [[], 0]);
+});
+test('a table turned from a folder into a single file keeps its attachments', async () => {
+  const h = host();
+  mkdirSync(join(h.folder, 'S.table/tables/tasks/attachments'), {recursive: true});
+  writeFileSync(join(h.folder, inS('p.jpg')), 'img');
+  const input = one(inS('p.jpg'), 'img');
+  await syncWorkingFiles(h, input);
+  rmSync(join(h.folder, 'S.table'), {recursive: true});
+  const {unpacked, at} = singleTable(h, {'p.jpg': 'img'});
+  const r = await settle(h, {...input, unpacked});
+  assert.deepEqual([r.deleted, r.added, r.changedTables], [[], [], []]);
+  assert.ok(existsSync(at('p.jpg')));
+});
+test('a picture still arriving is named as the .table library names files being written, so it is never packed', async () => {
+  const h = host();
+  const {unpacked, dir} = singleTable(h, {});
+  let during: string[] = [];
+  h.readChunks = async function* () {
+    yield bytes('im');
+    during = readdirSync(join(dir, 'tables/tasks/attachments'));
+    yield bytes('g');
+  };
+  await syncWorkingFiles(h, {...one(inS('p.jpg'), 'img'), unpacked});
+  assert.equal(during.length, 1);
+  assert.ok(during[0]!.endsWith('.tmp'), during[0]);
+});

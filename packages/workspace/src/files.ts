@@ -11,7 +11,9 @@
 // is old and is replaced (or removed, if the log has since dropped the path),
 // and one it has never held is taken in. Of a `.table`, only its attachments
 // are handled here: they are whole files, where the rest of the bundle is
-// meant to merge per field.
+// meant to merge per field. A `.table` kept as a single file holds its
+// attachments inside it: the app says where it has it unpacked, they are read
+// and written there under the same paths, and the app packs it again.
 //
 // ## A missing file: deleted here, or not arrived yet
 //
@@ -133,6 +135,10 @@ interface FolderScan {
   /** Paths and folders that may hold files this scan couldn't see. */
   unsure: Set<string>;
   temporaries: string[];
+  /** Single-file tables read in the folder the app unpacked each into: the table's path, then that folder. */
+  unpacked: Map<string, string>;
+  /** Single-file tables the app gave no folder for: what they hold can't be seen here. */
+  packed: string[];
 }
 
 /** The name iCloud gives the stand-in for an evicted file, or null. */
@@ -142,8 +148,14 @@ function evictedName(name: string): string | null {
     : null;
 }
 
-async function scanFolder(root: string): Promise<FolderScan> {
-  const scan: FolderScan = { readable: true, hasEntries: false, files: [], unsure: new Set(), temporaries: [] };
+/** Where the file at `path` is on this device: in the folder, or in the one its single-file table is unpacked into. */
+function placeIn(root: string, unpacked: ReadonlyMap<string, string>, path: string): string {
+  for (const [table, dir] of unpacked) if (path === table || path.startsWith(`${table}/`)) return `${dir}${path.slice(table.length)}`;
+  return `${root}/${path}`;
+}
+
+async function scanFolder(root: string, unpacked: Readonly<Record<string, string>>): Promise<FolderScan> {
+  const scan: FolderScan = { readable: true, hasEntries: false, files: [], unsure: new Set(), temporaries: [], unpacked: new Map(), packed: [] };
   try {
     if (!(await stat(`${root}/.workspace`)).isDirectory()) scan.readable = false;
   } catch {
@@ -151,10 +163,20 @@ async function scanFolder(root: string): Promise<FolderScan> {
   }
   if (!scan.readable) return scan;
 
+  // A folder that lists is walked; one that doesn't (being made again) says nothing of what the table holds.
+  const walkUnpacked = async (table: string): Promise<void> => {
+    try {
+      await readdir(`${scan.unpacked.get(table)!}/tables`);
+    } catch {
+      scan.unsure.add(table);
+      return;
+    }
+    await walk(table);
+  };
   const walk = async (at: string): Promise<void> => {
     let names: string[];
     try {
-      names = await readdir(at === '' ? root : `${root}/${at}`);
+      names = await readdir(at === '' ? root : placeIn(root, scan.unpacked, at));
     } catch {
       if (at === '') scan.readable = false;
       else scan.unsure.add(at);
@@ -174,9 +196,18 @@ async function scanFolder(root: string): Promise<FolderScan> {
       }
       if (at === '') scan.hasEntries = true;
       try {
-        const st = await stat(`${root}/${rel}`);
+        const st = await stat(placeIn(root, scan.unpacked, rel));
         if (st.isDirectory()) await walk(rel);
-        else if (st.isFile()) scan.files.push(rel);
+        else if (st.isFile() && name.toLowerCase().endsWith('.table')) {
+          const dir = unpacked[rel];
+          if (dir === undefined) {
+            scan.packed.push(rel);
+            scan.unsure.add(rel);
+          } else {
+            scan.unpacked.set(rel, dir);
+            await walkUnpacked(rel);
+          }
+        } else if (st.isFile()) scan.files.push(rel);
       } catch {
         // Gone since it was listed, perhaps mid-move: the next pass will know.
         scan.unsure.add(rel);
@@ -231,11 +262,11 @@ async function hashFile(abs: string): Promise<string> {
  * The source checks the hash as its last step, so content that fails it throws
  * here and never reaches the real path.
  */
-async function put(folder: string, path: string, chunks: AsyncIterable<Uint8Array>, id: string): Promise<void> {
-  const abs = `${folder}/${path}`;
+async function put(abs: string, chunks: AsyncIterable<Uint8Array>, id: string): Promise<void> {
   const dir = abs.slice(0, abs.lastIndexOf('/'));
   await mkdir(dir, { recursive: true });
-  const temporary = `${dir}/${TEMPORARY_PREFIX}${id.slice(0, 16)}`;
+  // Ends as the .table library's own do, which it leaves out when it packs a table's folder into a single file.
+  const temporary = `${dir}/${TEMPORARY_PREFIX}${id.slice(0, 16)}.tmp`;
   try {
     const handle = await open(temporary, 'w');
     try {
@@ -315,9 +346,17 @@ function release(state: FileState, path: string, id: string): void {
 }
 
 export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): Promise<SyncFilesResult> {
-  const result: SyncFilesResult = { added: [], storedAgain: [], moved: [], deleted: [], fetched: 0, removed: 0, pending: 0, tooLarge: [] };
+  const result: SyncFilesResult = { added: [], storedAgain: [], moved: [], deleted: [], fetched: 0, removed: 0, pending: 0, tooLarge: [], packedTables: [], changedTables: [] };
   const live = new Map(input.live.map(file => [file.path, file.ref]));
-  const scan = await scanFolder(host.folder);
+  const scan = await scanFolder(host.folder, input.unpacked ?? {});
+  result.packedTables = scan.packed;
+  const placeOf = (path: string): string => placeIn(host.folder, scan.unpacked, path);
+  /** A file written or removed at `path`: the single-file table it's in, if any, needs packing again. */
+  const changedAt = (path: string): void => {
+    for (const table of scan.unpacked.keys()) {
+      if (path.startsWith(`${table}/`) && !result.changedTables.includes(table)) result.changedTables.push(table);
+    }
+  };
   // Not there, or not readable: every tracked file would look deleted.
   if (!scan.readable) {
     result.pending = live.size;
@@ -334,7 +373,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
   // spares one that another device is writing into a folder they both sync.
   for (const temporary of scan.temporaries) {
     try {
-      const abs = `${host.folder}/${temporary}`;
+      const abs = placeOf(temporary);
       if (now - (await stat(abs)).mtimeMs > STALE_TEMPORARY_MS) await unlink(abs);
     } catch {
       /* gone already */
@@ -346,7 +385,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
   const unsure = new Set(scan.unsure);
   for (const path of scan.files) {
     if (!isSharedFilePath(path, input.textExtensions)) continue;
-    const abs = `${host.folder}/${path}`;
+    const abs = placeOf(path);
     try {
       const st = await stat(abs);
       if (st.size > MAX_BLOB_BYTES) {
@@ -427,12 +466,13 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
       return;
     }
     try {
-      await put(host.folder, path, host.readChunks(ref, CHUNK_STALL_MS), ref.id);
-      const st = await stat(`${host.folder}/${path}`);
+      await put(placeOf(path), host.readChunks(ref, CHUNK_STALL_MS), ref.id);
+      const st = await stat(placeOf(path));
       host.hashes.set(path, { size: st.size, mtimeMs: st.mtimeMs, id: ref.id });
       state.held[path] = ref.id;
       delete state.released[path];
       result.fetched++;
+      changedAt(path);
     } catch {
       result.pending++;
     }
@@ -484,7 +524,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
         same = ref;
         break;
       }
-      const stored = same ?? await host.writeChunks(fileChunks(`${host.folder}/${path}`, false), { id, size }, path);
+      const stored = same ?? await host.writeChunks(fileChunks(placeOf(path), false), { id, size }, path);
       result.added.push({ path, ref: stored });
       state.held[path] = id;
     } catch {
@@ -509,9 +549,9 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     const source = [...leftovers].find(([, id]) => id === ref.id)?.[0];
     if (source !== undefined) {
       try {
-        const abs = `${host.folder}/${path}`;
+        const abs = placeOf(path);
         await mkdir(abs.slice(0, abs.lastIndexOf('/')), { recursive: true });
-        await rename(`${host.folder}/${source}`, abs);
+        await rename(placeOf(source), abs);
         leftovers.delete(source);
         host.hashes.delete(source);
         const st = await stat(abs);
@@ -521,6 +561,8 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
         state.held[path] = ref.id;
         delete state.released[path];
         result.fetched++;
+        changedAt(source);
+        changedAt(path);
         continue;
       } catch {
         /* fetched instead */
@@ -546,7 +588,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
       const now = await host.storeAgain!(ref, path);
       if (typeof now === 'number') result.againInMs = Math.min(result.againInMs ?? now, now);
       if (now !== true) continue;
-      const stored = await host.writeChunks(fileChunks(`${host.folder}/${path}`, false), { id: ref.id, size: ref.size }, path);
+      const stored = await host.writeChunks(fileChunks(placeOf(path), false), { id: ref.id, size: ref.size }, path);
       result.storedAgain.push({ path, ref: ref.contentType === undefined ? stored : { ...stored, contentType: ref.contentType } });
     } catch {
       /* changed while it was read, or no key yet: a later pass */
@@ -555,10 +597,11 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
 
   // What the log has dropped, now that nothing wants its content.
   for (const [path, id] of leftovers) {
-    await unlink(`${host.folder}/${path}`).catch(() => {});
+    await unlink(placeOf(path)).catch(() => {});
     host.hashes.delete(path);
     delete state.held[path];
     release(state, path, id);
+    changedAt(path);
     result.removed++;
   }
 
