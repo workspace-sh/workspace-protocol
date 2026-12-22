@@ -308,8 +308,11 @@ export async function shareWithMember(
   const scope = pathScope(opts.path);
   const current = ring.current(scope);
   if (current !== null) {
-    const has = keyRecords(records).some((r) => r.id === current.ref.id && scopeName(r.scope) === scopeName(scope) && r.sealedBy.some((b) => 'to' in b && b.to === opts.did));
-    if (!has) await appendKey(actor.base, actor.signer, actor.rootDid, current.ref, [boxTo(current.key, opts.did)], false);
+    // Every key the path has had, not the newest alone: what was written there before someone was removed opens only with the earlier ones.
+    for (const { ref, key } of ring.all(scope)) {
+      const has = keyRecords(records).some((r) => r.id === ref.id && scopeName(r.scope) === scopeName(scope) && r.sealedBy.some((b) => 'to' in b && b.to === opts.did));
+      if (!has) await appendKey(actor.base, actor.signer, actor.rootDid, ref, [boxTo(key, opts.did)], false);
+    }
     return;
   }
   if (epochOf(records, scope) >= 0) throw new Error('that path has a key this device doesn’t hold');
@@ -418,13 +421,13 @@ export function linkedKeysToGive(state: Membership, records: readonly SystemReco
   if (state.via.size === 0) return out;
   for (const scope of ring.scopes()) {
     if (scope.kind !== 'path') continue;
-    const held = ring.current(scope);
-    if (held === null) continue;
-    const boxed = new Set<Did>();
-    for (const r of records) if (r.t === 'key' && r.id === held.ref.id && scopeName(r.scope) === scopeName(scope)) for (const b of r.sealedBy) if ('to' in b) boxed.add(b.to);
-    for (const [device, member] of state.via) {
-      if (state.removed.has(member) || !state.members.has(device) || boxed.has(device) || !boxed.has(member)) continue;
-      out.push({ ref: held.ref, box: boxTo(held.key, device) });
+    for (const { ref, key } of ring.all(scope)) {
+      const boxed = new Set<Did>();
+      for (const r of records) if (r.t === 'key' && r.id === ref.id && scopeName(r.scope) === scopeName(scope)) for (const b of r.sealedBy) if ('to' in b) boxed.add(b.to);
+      for (const [device, member] of state.via) {
+        if (state.removed.has(member) || !state.members.has(device) || boxed.has(device) || !boxed.has(member)) continue;
+        out.push({ ref, box: boxTo(key, device) });
+      }
     }
   }
   return out;

@@ -13,7 +13,7 @@ import { decodeDelivery } from '@workspace.sh/portable-bootstrap';
 import { ROOT, ROOT_DID, asRoot, member } from './signers.ts';
 
 import { admitMember, appendKey, askToWrite, baseDataLog, keyRecords, membership, recordGrant, removeMember, setRole, systemRecords, unwrapData, workspaceApply, type Signer } from '../src/base.ts';
-import { holdersOf, keyForWrite, moveShared, pathGrantEnvelope, shareWithMember, type Actor } from '../src/access.ts';
+import { holdersOf, keyForWrite, linkedKeysToGive, moveShared, pathGrantEnvelope, shareWithMember, type Actor } from '../src/access.ts';
 import { boxTo, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock } from '../src/keys.ts';
 import { principalFromSeed } from '@workspace.sh/ucan-boundary';
 import { fakeBases } from './fake-base.ts';
@@ -163,6 +163,26 @@ test('a removed holder reads nothing written after the next write', async () => 
   assert.deepEqual(await reads(w.admin, ERIN), ['before', 'after', 'later', 'elsewhere']);
   const epochs = keyRecords(await systemRecords(w.admin)).map((r) => `${r.scope.kind === 'path' ? r.scope.path : 'root'}@${r.epoch}`);
   assert.ok(epochs.includes('root@1') && epochs.includes('Projects/@2'), epochs.join(' '));
+});
+
+test('someone given a folder after a holder was removed reads what was written there before, and so do devices they link', async () => {
+  const w = await workspace();
+  await w.scoped(BOB, 'Projects/', 'viewer');
+  await write(w.root, 'before', ['Projects/a.md']);
+  await removeMember(w.admin, w.root.signer, ROOT_DID, bob);
+  await write(w.root, 'after', ['Projects/a.md']);
+  await write(w.root, 'elsewhere', ['Notes/a.md']);
+  await w.scoped(DAVE, 'Projects/', 'editor');
+  assert.deepEqual(await reads(w.admin, DAVE), ['before', 'after', null], 'all of the folder, and nothing outside it');
+  assert.deepEqual(await reads(w.admin, BOB), ['before', null, null], 'the one removed reads no more than it did');
+
+  const { records, state, ring } = await (async () => {
+    const all = await systemRecords(w.admin);
+    return { records: all, state: membership(all), ring: openKeyring(keyRecords(all), [self(DAVE)]) };
+  })();
+  state.members.add(erin);
+  state.via.set(erin, dave);
+  assert.equal(linkedKeysToGive(state, records, ring).length, 2, 'both of the folder’s keys, to the linked device');
 });
 
 test('a shared folder that moves keeps its holders reading, and its grants follow it', async () => {
