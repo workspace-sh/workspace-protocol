@@ -578,6 +578,34 @@ test('a flooded link stays slow for itself alone: others are answered, files too
   for (const ws of sockets) ws.close();
 });
 
+test('any member that edits can tell the relay a link is off, and then nobody holding its key answers it', async () => {
+  const { t, made } = await published();
+  const ben = await member(BEN, t.host);
+  assert.equal(await ben.turnFormOff(made), true);
+  await assert.rejects(openForm(made.fragment, opts), fails('revoked'));
+});
+
+test('one address at the relay’s limit can’t keep visitors off a link by saying hello and stalling', async () => {
+  const { link, made } = await published();
+  let stop = false;
+  const held: Array<{ close(): void }> = [];
+  // Two a second: the most the deployed relay takes from one address.
+  const attacker = (async () => {
+    while (!stop) {
+      void letIn(link, null).then((one) => held.push(one), () => {});
+      await wait(500);
+    }
+  })();
+  try {
+    await wait(16_000);
+    for (let i = 0; i < 3; i++) await openForm(made.fragment, { timeoutMs: 6_000 });
+  } finally {
+    stop = true;
+    await attacker;
+    for (const one of held) one.close();
+  }
+});
+
 test('a visitor that sends too much, stalls, or says nothing is let go', async () => {
   const { link, serving } = await published({ formTimings: { helloMs: 300, requestMs: 300, leaveMs: 300 } });
   const silent = await raw(link, link.guestSeed);

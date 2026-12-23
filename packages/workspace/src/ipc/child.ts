@@ -151,6 +151,8 @@ export interface ChildSharing {
   formAgain?(recorded: ChildForm): string | null;
   /** The `/ucan/revoke` of each delegation this device made in a form link's grant. */
   formRevocations?(recorded: Pick<ChildForm, 'guest' | 'grant' | 'host'>): Promise<Uint8Array[]>;
+  /** Tell the relay a turned-off form link is off for good: true once it has. */
+  turnFormOff?(recorded: { host: string; meet: string }): Promise<boolean>;
   /** A file changed on this device, `path` relative to the folder: its guests are told. */
   changed(path: string): void;
   /** What was at `from` is at `to` now, relative to the folder: its shares follow it. */
@@ -166,6 +168,8 @@ interface HeldSharing {
   ids: Set<string>;
   /** The form links served here, by id, and where the record last said each one's table is. */
   forms: Map<string, { path: string; serving: { moved(path: string): void; revoked(): void; stop(): void } }>;
+  /** The turned-off form links the relay has been told of, this run. */
+  toldOff: Set<string>;
 }
 
 /** A handle whose app answers for forms. */
@@ -272,7 +276,7 @@ export class WorkspaceChild {
         handles: [],
         folder,
         ids: new Set(),
-        forms: new Map(),
+        forms: new Map(), toldOff: new Set(),
         sharing: startSharing({
           seed: hexToBytes(seedHex),
           rootDid: ws.rootDid,
@@ -366,13 +370,19 @@ export class WorkspaceChild {
       const links = await ws.linkShares().then(formsOf, () => null);
       if (links === null || !this.formServing.has(handle)) return;
       const key = heldKey(folder, seedHex, relay);
-      // Nothing to serve, and nothing that was: no sharing is started for it.
-      if (links.length === 0 && !this.sharings.has(key)) return;
+      const off = await ws.formsTurnedOff().catch(() => []);
+      const untold = off.filter((f) => !this.sharings.get(key)?.toldOff.has(f.id));
+      // Nothing to serve or say, and nothing that was: no sharing is started for it.
+      if (links.length === 0 && untold.length === 0 && !this.sharings.has(key)) return;
       const held = this.sharings.get(key)?.handles.includes(handle)
         ? this.sharings.get(key)!
         : this.heldSharing(ws, handle, folder, seedHex, relay, startSharing);
       const sharing = await held.sharing.catch(() => null);
       if (!sharing?.serveForm) return;
+      // Told again each run until the relay has it: it may have been out of reach, or have forgotten.
+      for (const form of untold) {
+        if (await sharing.turnFormOff?.(form)) held.toldOff.add(form.id);
+      }
       for (const link of links) {
         const here = held.forms.get(link.id);
         if (here) {
@@ -476,7 +486,8 @@ export class WorkspaceChild {
       if (!ws || seen.has(ws) || !from.startsWith(`${folder}/`) || !to.startsWith(`${folder}/`)) continue;
       seen.add(ws);
       for (const link of await ws.linkShares()) {
-        if (link.access !== 'form' || link.view === undefined) continue;
+        // Only a device holding the link's key records where its table went.
+        if (link.access !== 'form' || link.view === undefined || !link.host) continue;
         const path = new ShareScope([link.path]).moved(from.slice(folder.length + 1), to.slice(folder.length + 1))?.paths[0];
         if (path === undefined) continue;
         await ws.recordShare({
@@ -488,7 +499,7 @@ export class WorkspaceChild {
           updatedAt: Date.now(),
           ...(link.meet ? { meet: link.meet } : {}),
           ...(link.grant ? { grant: link.grant } : {}),
-          ...(link.host ? { host: link.host } : {}),
+          host: link.host,
         });
       }
     }

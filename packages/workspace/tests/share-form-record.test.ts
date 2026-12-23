@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { didFromSeed } from '@workspace.sh/p2p-runtime';
 import { principalFromSeed } from '@workspace.sh/portable-bootstrap';
 
+import { boxTo } from '../src/keys.ts';
 import { admitMember, askToWrite, recordShare, recordUnshare, systemRecords, workspaceApply, type Signer } from '../src/base.ts';
 import { issueFormGrant } from '../src/share/form-grant.ts';
 import { fakeBases } from './fake-base.ts';
@@ -42,7 +43,8 @@ const FORM = {
   updatedAt: 1,
   meet: 'ab'.repeat(32),
   grant: await grantFrom(ANN),
-  host: hex(HOST),
+  hostDid: didFromSeed(HOST),
+  hostBoxes: [boxTo(HOST, didFromSeed(ANN))],
 };
 
 async function workspace() {
@@ -83,7 +85,7 @@ test('a form link is recorded with its table and view; any member moves it, and 
     { ...moved, guest: didFromSeed(BEN) },
     { ...moved, meet: 'cd'.repeat(32) },
     { ...moved, grant: await grantFrom(BEN, OTHER_HOST) },
-    { ...moved, host: hex(OTHER_HOST) },
+    { ...moved, hostDid: didFromSeed(OTHER_HOST) },
     { ...moved, expiresAt: 5 },
     { ...moved, access: 'view' as const },
     { ...moved, access: 'edit' as const },
@@ -106,7 +108,8 @@ test('a form record a member couldn’t serve, or that covers more than one tabl
   const { annBase, ann, now } = await workspace();
   const { meet: _m, ...noMeet } = FORM;
   const { grant: _g, ...noGrant } = FORM;
-  const { host: _h, ...noHost } = FORM;
+  const { hostDid: _h, ...noHost } = FORM;
+  const { hostBoxes: _b, ...noBoxes } = FORM;
   for (const bad of [
     noMeet,
     noGrant,
@@ -118,7 +121,9 @@ test('a form record a member couldn’t serve, or that covers more than one tabl
     { ...FORM, scope: { ...FORM.scope, path: '.workspace/keys' } },
     { ...FORM, grant: await grantFrom(ANN, OTHER_HOST) }, // not from the link's own key
     noHost,
-    { ...FORM, host: 'not a seed' },
+    noBoxes,
+    { ...FORM, hostDid: 'not a key' as never },
+    { ...FORM, hostBoxes: [{ under: { scope: { kind: 'root' as const }, epoch: 0, id: 'ab'.repeat(16) }, box: 'AAAA' }] }, // sealed to no device
     { ...FORM, grant: 'Q2hhaW4=' },
   ]) {
     await recordShare(annBase, ann, ROOT_DID, bad);

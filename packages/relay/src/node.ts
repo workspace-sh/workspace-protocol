@@ -14,6 +14,8 @@ import {
   PROTOCOL_VERSION,
   deadlineFor,
   checkHostProof,
+  offKeyFrom,
+  HOST_OFF_CONTEXT,
   lobbyName,
   meetingFrom,
   meetingOf,
@@ -40,6 +42,11 @@ export interface RelayServerOptions {
    * otherwise a client can name any address it likes.
    */
   addressHeader?: string;
+  /**
+   * The hosted meetings turned off. Kept in memory when not given, so a restart forgets them until their
+   * owners' devices say so again.
+   */
+  off?: { has(key: string): boolean; add(key: string): unknown };
 }
 
 export interface RelayServer {
@@ -67,6 +74,10 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
   // Every connection under each key; a served key holds several meetings.
   const meetings = new Map<string, Member[]>();
   let fresh = 0;
+  const off = opts.off ?? new Set<string>();
+  /** Upgraded only to be closed with the reason, which a browser can read. */
+  const closeWith = (req: IncomingMessage, socket: Duplex, head: Buffer, code: number, reason: string) =>
+    wss.handleUpgrade(req, socket, head, (ws) => ws.close(code, reason));
   const addressOf = (req: IncomingMessage): string => {
     if (opts.addressHeader) {
       const raw = req.headers[opts.addressHeader.toLowerCase()];
@@ -119,6 +130,15 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
 
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const url = new URL(req.url ?? '/', 'http://relay');
+    const turnOff = offKeyFrom(url.pathname);
+    if (turnOff !== null) {
+      void checkHostProof(url.searchParams, turnOff, Date.now(), undefined, HOST_OFF_CONTEXT).then((ok) => {
+        if (!ok) return refuse(socket, 403, 'Forbidden');
+        off.add(turnOff);
+        closeWith(req, socket, head, CLOSE.OFF, 'turned off');
+      });
+      return;
+    }
     const at = meetingFrom(url.pathname);
     if (!at) return refuse(socket, 404, 'Not Found');
     // Pairing and serving are apart, so each has its own list under a key; hosting, apart again.
@@ -126,6 +146,7 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
     const role = at.role;
     const address = addressOf(req);
     if ((perAddress.get(address) ?? 0) >= maxPerAddress) return refuse(socket, 429, 'Too Many Requests');
+    if (at.hosted && off.has(at.key)) return closeWith(req, socket, head, CLOSE.OFF, 'turned off');
     if (at.hosted && at.role === 'serve') {
       // Proved before anything is kept for it: a host that can't sign for the meeting's key is turned away.
       void checkHostProof(url.searchParams, at.key, Date.now()).then((ok) => (ok ? accept() : refuse(socket, 403, 'Forbidden')));

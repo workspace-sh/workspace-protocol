@@ -62,6 +62,8 @@ export const CLOSE = {
   FULL: 4005,
   /** Too many connections from one address in a short time. */
   BUSY: 4006,
+  /** A hosted meeting its host has turned off (`/v1/off`): nobody is met there again. */
+  OFF: 4007,
 } as const;
 
 /**
@@ -170,6 +172,18 @@ export function meetingFrom(pathname: string): { key: string; role: Role; hosted
 export const HOST_MEET_CONTEXT = 'workspace form host\0';
 /** What a host signs: this, the meeting key in hex, a NUL, and the time in seconds. */
 export const HOST_PROOF_CONTEXT = 'workspace relay host\0';
+/** What a host signs to turn its meeting off: as a host's proof, under its own context, so neither stands for the other. */
+export const HOST_OFF_CONTEXT = 'workspace relay host off\0';
+const OFF_PATH = /^\/v1\/off\/([0-9a-f]{64})$/;
+
+/**
+ * The meeting key a turn-off request names, or null if the path isn't one. Its host proves itself as when
+ * hosting (`checkHostProof` under HOST_OFF_CONTEXT); from then on the relay meets nobody there, for good, so
+ * a link stays off even for someone who kept its host key (docs/network/live-share.md, "Forms").
+ */
+export function offKeyFrom(pathname: string): string | null {
+  return OFF_PATH.exec(pathname)?.[1] ?? null;
+}
 /** How far a host's signed time may be from the relay's clock. */
 export const HOST_PROOF_SKEW_S = 120;
 
@@ -183,7 +197,7 @@ const hexOf = (bytes: ArrayBuffer | Uint8Array): string => Array.from(new Uint8A
  * `ts`. The meeting key must be SHA-256(HOST_MEET_CONTEXT ‖ pub), so nobody can host a meeting under a key of
  * their own. Uses Web Crypto, as Workers and Node both have it.
  */
-export async function checkHostProof(query: URLSearchParams, key: string, nowMs: number, subtle: typeof globalThis.crypto.subtle = globalThis.crypto.subtle): Promise<boolean> {
+export async function checkHostProof(query: URLSearchParams, key: string, nowMs: number, subtle: typeof globalThis.crypto.subtle = globalThis.crypto.subtle, signed: string = HOST_PROOF_CONTEXT): Promise<boolean> {
   try {
     const pub = hexBytes(query.get('pub') ?? '');
     const sig = hexBytes(query.get('sig') ?? '');
@@ -196,7 +210,7 @@ export async function checkHostProof(query: URLSearchParams, key: string, nowMs:
     committed.set(pub, context.length);
     if (hexOf(await subtle.digest('SHA-256', committed)) !== key) return false;
     const signer = await subtle.importKey('raw', pub, { name: 'Ed25519' }, false, ['verify']);
-    return await subtle.verify('Ed25519', signer, sig, new TextEncoder().encode(`${HOST_PROOF_CONTEXT}${key}\0${ts}`));
+    return await subtle.verify('Ed25519', signer, sig, new TextEncoder().encode(`${signed}${key}\0${ts}`));
   } catch {
     return false;
   }

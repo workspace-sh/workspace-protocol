@@ -310,7 +310,9 @@ so it must not lead to the workspace: the root key is also the workspace's
 address on the DHT, from which its devices' network addresses follow.
 
 The host key is made for the one link by the member who makes it. Its secret
-half (the seed) is in the link's record in the log, which only members read.
+half (the seed) is in the link's record in the log, sealed to each device that
+may edit the form's table and to no other: a Viewer reads the record and can't
+open it. An editor who joins later is given a box by a device that holds one.
 It is:
 
 - the root of the link's grant: the two delegations to the link's key are
@@ -356,7 +358,7 @@ Each state, and what it follows:
 | Adding an answer | The connection is made with the visitor's key, which signs the invocation; the member checks the chain, the policy against the arguments, time, revocation and replay, then that `digest` is the SHA-256 of the bytes it received | [Invocation § Arguments](https://github.com/ucan-wg/invocation#arguments), [§ Proof Chains](https://github.com/ucan-wg/invocation#proof-chains); [spec § Replay Attack Prevention](https://github.com/ucan-wg/spec#replay-attack-prevention) |
 | Trying again after a lost answer | The same `entry` in a new invocation, with a new nonce. The application says it has that entry already, and the visitor is told `added` | [Invocation § Nonce](https://github.com/ucan-wg/invocation#nonce): the invocation is new, the work is not |
 | Expired | Refused by the member's clock, whatever the visitor's says | [spec § Time Bounds](https://github.com/ucan-wg/spec#time-bounds) |
-| Turned off | `/ucan/revoke` of both delegations, in the log; refused from the next check on, in the middle of a connection too | [Revocation § Store](https://github.com/ucan-wg/revocation#store) |
+| Turned off | `/ucan/revoke` of both delegations, in the log; refused from the next check on, in the middle of a connection too. The relay is told as well (`/v1/off`), and then meets nobody under the link's meeting key again | [Revocation § Store](https://github.com/ucan-wg/revocation#store) |
 | The one who made it is removed | Their membership is revoked, and the link's chain runs through it, so the link stops | [Revocation § Scope](https://github.com/ucan-wg/revocation#scope) |
 | Closed | The application says the form takes no more answers. The link stays on, and its next visitor is told the same | not UCAN's: a condition outside the policy language is part of execution ([Delegation § Semantic Conditions](https://github.com/ucan-wg/delegation#semantic-conditions)) |
 
@@ -416,11 +418,12 @@ other end is the host key its link names, before sending anything typed. A
 member sends no chain of its own: holding the host key, from the log only
 members read, is the proof.
 
-A removed member who kept the host key's seed could still host the link until
-it is turned off: removing a member takes its form links off for the others
-(they stop being listed and served), but turning off a link made by someone
-still in the workspace is what ends it for a holder of its seed. Making a new
-link makes a new host key.
+An editor who is removed may have kept the host key's seed. Turning the link
+off ends it for them too: the relay meets nobody there again, whoever asks, and
+any device that may edit tells it so, again on each run until it has. Removing a
+member takes off the links they made. A link made by someone still in the
+workspace that they could serve stays on until it is turned off; making a new
+link makes a new host key. A relay that doesn't know `/v1/off` can't do this.
 
 **View and edit links are checked the same way.** Their guest takes only a
 device that proves it is a member: the member shows its chain with `ready`,
@@ -447,11 +450,11 @@ device:
 
 | What | Limit |
 |---|---|
-| Connections at once | 4: one that is always the link's own, and up to 3 from a pool of 4 that all the device's form links share |
+| Connections at once | 32: one that is always the link's own, and up to 31 from a pool of 48 that all the device's form links share |
 | New connections | 5 a second, after a burst of 40 |
 | Requests on a connection | 1 |
 | Received on a connection | 512 KiB, then it is dropped |
-| Time | 10 s to finish the handshake, 10 s to say hello, 30 s more to ask, 90 s in all |
+| Time | 10 s to finish the handshake, 3 s to say hello, 12 s more to ask, 90 s in all |
 | The questions, an answer | 256 KiB each |
 | The application's answer | waited for 30 s |
 

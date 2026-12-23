@@ -198,6 +198,12 @@ export interface MeetOptions {
 
 /** The relay's close code for a meeting that already has its two devices (CLOSE.FULL in packages/relay). */
 const RELAY_FULL = 4005;
+/** The relay's close code for one address connecting too often (CLOSE.BUSY). */
+const RELAY_BUSY = 4006;
+/** The relay's close code for a hosted meeting its host has turned off (CLOSE.OFF). */
+const RELAY_OFF = 4007;
+/** What a host signs to turn its meeting off (HOST_OFF_CONTEXT in packages/relay). */
+const HOST_OFF_CONTEXT = 'workspace relay host off\0';
 
 const defaultSocket: RelaySocketFactory = (url) => {
   const WS = (globalThis as { WebSocket?: new (url: string) => RelaySocket }).WebSocket;
@@ -297,6 +303,10 @@ export interface MeetAtOptions {
   handshakeMs?: number;
   /** Called when the relay has paired this device, before the handshake: its wait is over. */
   onPaired?: () => void;
+  /** Called, before meetAt resolves null, when the hosted meeting has been turned off. */
+  onOff?: () => void;
+  /** Called, before meetAt resolves null, when the relay says this address connects too often. */
+  onBusy?: () => void;
   /** The most bytes the other end may send, over the whole connection: past it, the connection is dropped. */
   maxBytes?: number;
   socket?: RelaySocketFactory;
@@ -327,10 +337,10 @@ export function hostedMeetKey(publicKey: Uint8Array): string {
 }
 
 /** The query a host sends: its public key, the time, and its signature over the meeting key and that time. */
-export function hostProof(keyPair: KeyPair, key: string, nowMs: number): string {
+export function hostProof(keyPair: KeyPair, key: string, nowMs: number, context: string = HOST_PROOF_CONTEXT): string {
   const ts = String(Math.floor(nowMs / 1000));
   const sig = b4a.alloc(64);
-  sodium.crypto_sign_detached(sig, b4a.from(`${HOST_PROOF_CONTEXT}${key}\0${ts}`), keyPair.secretKey);
+  sodium.crypto_sign_detached(sig, b4a.from(`${context}${key}\0${ts}`), keyPair.secretKey);
   return `pub=${b4a.toString(keyPair.publicKey, 'hex')}&ts=${ts}&sig=${b4a.toString(sig, 'hex')}`;
 }
 
@@ -378,7 +388,11 @@ export function meetAt(opts: MeetAtOptions): Promise<RelayedConnection | null> {
       }
     };
     ws.onerror = () => finish(null);
-    ws.onclose = () => finish(null);
+    ws.onclose = (ev) => {
+      if (!settled && ev?.code === RELAY_OFF) opts.onOff?.();
+      if (!settled && ev?.code === RELAY_BUSY) opts.onBusy?.();
+      finish(null);
+    };
     ws.onmessage = (ev) => {
       if (ev.data === 'pong') return beat?.pong();
       if (ev.data !== 'paired') return finish(null);
@@ -399,6 +413,33 @@ export function meetAt(opts: MeetAtOptions): Promise<RelayedConnection | null> {
         finish(conn);
       });
     };
+  });
+}
+
+/**
+ * Turn a hosted meeting off at the relay, for good, as its host: nobody who kept the host key can meet visitors
+ * there again. True once the relay says it has; false when it can't be reached or doesn't know how.
+ */
+export function turnMeetingOff(opts: { url: string; keyPair: KeyPair; key: string; timeoutMs?: number; socket?: RelaySocketFactory }): Promise<boolean> {
+  const base = opts.url.replace(/\/+$/, '');
+  const ws = (opts.socket ?? defaultSocket)(`${base}/v${RELAY_PROTOCOL}/off/${opts.key}?${hostProof(opts.keyPair, opts.key, Date.now(), HOST_OFF_CONTEXT)}`);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (done: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close(1000);
+      } catch {
+        /* already closed */
+      }
+      resolve(done);
+    };
+    const timer = setTimeout(() => finish(false), opts.timeoutMs ?? 15_000);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') (timer as { unref: () => void }).unref();
+    ws.onerror = () => finish(false);
+    ws.onclose = (ev) => finish(ev?.code === RELAY_OFF);
   });
 }
 

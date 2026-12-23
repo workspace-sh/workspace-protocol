@@ -38,6 +38,8 @@ import {
   meetingEvent,
   outcomeOfClose,
   checkHostProof,
+  offKeyFrom,
+  HOST_OFF_CONTEXT,
   lobbyName,
   meetingFrom,
   meetingKeyFrom,
@@ -102,6 +104,17 @@ app.get('/v1/pair/:key', (c) => {
   return stub.fetch(c.req.raw);
 });
 
+// A host turning its own meeting off, for good: kept in that meeting's lobby.
+app.get('/v1/off/:key', async (c) => {
+  const url = new URL(c.req.url);
+  const key = offKeyFrom(url.pathname);
+  if (!key) return c.text('Not Found', 404);
+  if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') return c.text('expected a WebSocket', 426);
+  if (!(await checkHostProof(url.searchParams, key, Date.now(), undefined, HOST_OFF_CONTEXT))) return c.text('Forbidden', 403);
+  await c.env.LOBBIES.get(c.env.LOBBIES.idFromName(lobbyName({ key, hosted: true }))).turnOff();
+  return turnAway('turned off', CLOSE.OFF);
+});
+
 // Serving and reaching: the key's lobby says which meeting, and the
 // connection goes to that meeting's own object, named apart from pairing's.
 app.get('/v1/:role/:key', async (c) => {
@@ -114,7 +127,7 @@ app.get('/v1/:role/:key', async (c) => {
   // Hosted meetings have their own lobby: a plain serve under the same key never meets a visit.
   const lobby = lobbyName(at);
   const placed = await c.env.LOBBIES.get(c.env.LOBBIES.idFromName(lobby)).place(at.role);
-  if (!placed.ok) return turnAway(placed.reason);
+  if (!placed.ok) return turnAway(placed.reason, placed.off ? CLOSE.OFF : CLOSE.FULL);
   const stub = c.env.MEETINGS.get(c.env.MEETINGS.idFromName(`served:${lobby}:${placed.meeting}`));
   const headers = new Headers(c.req.raw.headers);
   headers.set(
@@ -406,7 +419,13 @@ export class Lobby extends DurableObject<Env> {
     return new Map([...all].filter(([k]) => !stale.includes(k)).map(([k, e]) => [k.slice(2), e]));
   }
 
-  async place(role: Role): Promise<{ ok: true; meeting: string; pairs: boolean } | { ok: false; reason: string }> {
+  /** Nobody is met under this key again. */
+  async turnOff(): Promise<void> {
+    await this.ctx.storage.put('off', true);
+  }
+
+  async place(role: Role): Promise<{ ok: true; meeting: string; pairs: boolean } | { ok: false; reason: string; off?: boolean }> {
+    if (await this.ctx.storage.get<boolean>('off')) return { ok: false, reason: 'turned off', off: true };
     const entries = await this.entries();
     const present = [...entries].map(([meeting, e]) => ({ role: e.role, meeting, paired: false, joinedAt: e.joinedAt }));
     const placed = place(present, role, `m${crypto.randomUUID()}`, this.limits.maxWaiting);
