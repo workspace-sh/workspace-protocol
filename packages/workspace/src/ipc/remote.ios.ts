@@ -29,8 +29,13 @@ import { BareTransport, type BareWorklet } from '@workspace.sh/p2p-runtime/ipc/i
 import { RemoteOwnSharing, RemoteWorkspace } from './remote-base.ts';
 import type { AskStage, BootstrapNode, FormLinkResult, JoinStage, WireGrant } from './protocol.ts';
 
-/** Bytes of a `bare-pack` bundle, or a path/source string the host resolves. */
-export type WorkletBundle = ArrayBuffer | Uint8Array | string;
+/**
+ * A `bare-pack` bundle: where its file is, or its bytes or source. Give the
+ * file wherever there is one. Bare then reads it itself, while bytes handed
+ * over stay in the app's memory beside Bare's own copy for as long as the
+ * worklet runs.
+ */
+export type WorkletBundle = { file: string } | ArrayBuffer | Uint8Array | string;
 
 /**
  * How to start the worklet, when one is needed. Called only when no worklet is
@@ -40,7 +45,7 @@ export type WorkletBundle = ArrayBuffer | Uint8Array | string;
 export interface WorkletSource {
   /** Returns a `new Worklet()` from `react-native-bare-kit`. */
   createWorklet: () => BareWorklet;
-  /** The packed bundle, loaded only when the worklet starts. */
+  /** The packed bundle, asked for only when the worklet starts. */
   loadBundle: () => Promise<WorkletBundle>;
 }
 
@@ -130,8 +135,11 @@ async function sharedTransport(source: WorkletSource): Promise<BareTransport> {
 
   starting = (async () => {
     try {
-      const transport = new BareTransport({ worklet: source.createWorklet() });
-      await transport.start(await source.loadBundle());
+      const worklet = source.createWorklet();
+      const bundle = await source.loadBundle();
+      const inFile = typeof bundle === 'object' && 'file' in bundle;
+      const transport = new BareTransport({ worklet, ...(inFile ? { filename: bundle.file } : {}) });
+      await transport.start(inFile ? null : bundle);
       shared = transport;
       return transport;
     } finally {
