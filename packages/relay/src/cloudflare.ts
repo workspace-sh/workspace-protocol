@@ -76,6 +76,8 @@ export interface Env {
    * address may connect as often as it likes.
    */
   ADDRESSES?: RateLimit;
+  /** How often one address may turn meetings off: each is kept for good. Optional, as ADDRESSES. */
+  OFFS?: RateLimit;
   RELAY_ADDRESS_CAP?: string;
 }
 
@@ -111,6 +113,10 @@ app.get('/v1/off/:key', async (c) => {
   if (!key) return c.text('Not Found', 404);
   if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') return c.text('expected a WebSocket', 426);
   if (!(await checkHostProof(url.searchParams, key, Date.now(), undefined, HOST_OFF_CONTEXT))) return c.text('Forbidden', 403);
+  const ip = c.req.header('cf-connecting-ip');
+  if (c.env.OFFS && c.env.RELAY_ADDRESS_CAP !== 'off' && ip && !(await c.env.OFFS.limit({ key: addressKey(ip) })).success) {
+    return turnAway('too many turned off from one address', CLOSE.BUSY);
+  }
   await c.env.LOBBIES.get(c.env.LOBBIES.idFromName(lobbyName({ key, hosted: true }))).turnOff();
   return turnAway('turned off', CLOSE.OFF);
 });
