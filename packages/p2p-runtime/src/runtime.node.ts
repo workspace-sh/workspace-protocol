@@ -120,6 +120,9 @@ interface SharedSwarm {
   quiet: boolean;
   /** The process is about to stop running (`suspendRuntimes`). */
   asleep: boolean;
+  /** How many workspaces use each connection: one that admitted its device, or one asking over it. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  using: WeakMap<any, number>;
   /** The last change asked of the swarm: one at a time, in order. */
   settling: Promise<void>;
   /** Told when this device's addresses change. */
@@ -643,6 +646,7 @@ function acquireSwarm(
       relay: null,
       quiet: false,
       asleep: false,
+      using: new WeakMap(),
       settling: Promise.resolve(),
       link: null,
     };
@@ -1329,6 +1333,7 @@ export class NodeRuntime implements P2PRuntime {
             if (ok) {
               verified = true;
               noteAdmitted(this.shared, conn);
+              if (!this.peers.has(conn)) this.shared?.using.set(conn, (this.shared.using.get(conn) ?? 0) + 1);
               this.tellRefused.set(conn, (why) => refusedMessage.send(why));
               this.admit(conn);
               this.replicate(conn);
@@ -1379,7 +1384,7 @@ export class NodeRuntime implements P2PRuntime {
     else if (requests?.accepts?.() === true) {
       // Paired, not opened: the asking device opens it, and only while this
       // workspace answers requests at all.
-      mux.pair({ protocol: REQUEST_PROTOCOL }, () => {
+      mux.pair({ protocol: REQUEST_PROTOCOL, ...(channelId === null ? {} : { id: channelId }) }, () => {
         this._openRequestChannel(conn, mux, requests, timer);
       });
     }
@@ -1413,6 +1418,8 @@ export class NodeRuntime implements P2PRuntime {
     // it a request died while its code was being read, and the asker started
     // again with a new one (an iPhone, 5 Nov). `deadline` below is its limit.
     noteAdmitted(this.shared, conn);
+    const using = this.shared?.using;
+    using?.set(conn, (using.get(conn) ?? 0) + 1);
     let closed = false;
     const listeners: Array<(bytes: Uint8Array) => void> = [];
     const closers: Array<() => void> = [];
@@ -1421,8 +1428,13 @@ export class NodeRuntime implements P2PRuntime {
       closed = true;
       clearTimeout(deadline);
       for (const cb of closers) cb();
+      // The connection is the device's: another workspace may be asking over
+      // it, or replicating. Only this one's channel ends, unless it was the last.
+      const others = (using?.get(conn) ?? 1) - 1;
+      using?.set(conn, others);
       try {
-        conn.destroy();
+        if (others > 0) channel?.close();
+        else conn.destroy();
       } catch {
         /* already gone */
       }
@@ -1430,7 +1442,9 @@ export class NodeRuntime implements P2PRuntime {
     const deadline = setTimeout(end, REQUEST_TIMEOUT_MS);
     if (typeof deadline.unref === 'function') deadline.unref();
 
-    const channel = mux.createChannel({ protocol: REQUEST_PROTOCOL, onclose: end });
+    // Named by the workspace, as the membership exchange is: two asking over one connection have a channel each.
+    const id = this.scope === undefined ? null : sha256(b4a.from(this.scope));
+    const channel = mux.createChannel({ protocol: REQUEST_PROTOCOL, ...(id === null ? {} : { id }), onclose: () => end() });
     if (channel === null) {
       end();
       return;

@@ -1791,6 +1791,10 @@ export class Workspace {
       },
     });
 
+    // Who let it in, until the DHT or the log says who else there is.
+    const met = await loadAdminState<string>(adminStatePathFor(opts.storage, 'met', workspaceId));
+    if (met.length > 0) answeringOf.set(runtime, met.map((key) => b4a.from(key, 'hex')));
+
     // Hydrate the working store from the folder's transport form FIRST —
     // this is what makes a plain-copied folder open on a device that has
     // never met the writer (invariant 5). Tolerant per log: a folder with no
@@ -1930,10 +1934,11 @@ export class Workspace {
         },
         ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => proof }),
         welcome: () => welcome,
-        onWelcome: (_from, bytes) => {
+        onWelcome: (from, bytes) => {
           if (welcomed !== null) return;
           try {
             welcomed = decodeWelcome(bytes, rootDid);
+            rememberMet(runtime, opts.storage, workspaceId, from);
           } catch (e) {
             // eslint-disable-next-line no-console
             console.warn(`[workspace] refused a welcome: ${e instanceof Error ? e.message : String(e)}`);
@@ -2116,10 +2121,11 @@ export class Workspace {
         },
         ...membershipGate({ rootDid, revoked, identitySeed: opts.identitySeed, membership: () => proof }),
         welcome: () => welcome,
-        onWelcome: (_from, bytes) => {
+        onWelcome: (from, bytes) => {
           if (welcomed !== null) return;
           try {
             welcomed = decodeWelcome(bytes, rootDid);
+            rememberMet(runtime, opts.storage, workspaceId, from);
           } catch (e) {
             // eslint-disable-next-line no-console
             console.warn(`[workspace] refused a welcome: ${e instanceof Error ? e.message : String(e)}`);
@@ -2276,6 +2282,8 @@ export class Workspace {
       const envelope: Envelope = grantEnvelope;
       const consumed = await consumeEnvelope(envelope, selfDid, selfSecretKey, rootDid);
       proof = envelope.ucan;
+      // A connection another workspace here keeps open is asked again; the one that brought the grant has ended.
+      runtime.refreshAuth?.();
 
       // From here it is exactly `join`'s tail: the connection that carried
       // the grant is already gone (the admin ends it on accepting), so this
@@ -5015,7 +5023,21 @@ async function adminStores(storage: string | undefined, workspaceId: string): Pr
   return { invites, members };
 }
 
-function adminStatePathFor(storage: string | undefined, kind: 'invites' | 'members', workspaceId: string): string | null {
+/**
+ * The device that let this one in, kept beside the store. The log names the
+ * Admins, Managers and members, never the Owner's device, and is empty until
+ * something arrives: opened again after joining, with no DHT to ask, this
+ * device would know nobody to meet at a relay.
+ */
+function rememberMet(runtime: P2PRuntime, storage: string | undefined, workspaceId: string, key: Uint8Array): void {
+  answeringOf.set(runtime, [...(answeringOf.get(runtime) ?? []), key]);
+  const met = [b4a.toString(b4a.from(key), 'hex')];
+  void saveAdminState(adminStatePathFor(storage, 'met', workspaceId), { toJSON: () => met }).catch(() => {
+    /* it is looked for on the DHT instead */
+  });
+}
+
+function adminStatePathFor(storage: string | undefined, kind: 'invites' | 'members' | 'met', workspaceId: string): string | null {
   return storage === undefined ? null : `${storage}/${kind}/${workspaceId}.json`;
 }
 

@@ -57,3 +57,30 @@ test('an invite is claimed through the relay alone, twice, and what is written a
   await has(b, 'after both joined');
   await has(c, 'after both joined');
 });
+
+test('joined and closed at once, as the apps do, it is opened again and gets everything', { timeout: 120_000 }, async (t) => {
+  const nets = await Promise.all([1, 2].map(() => require('hyperdht/testnet.js')(3)));
+  const relay = await startTestRelay();
+  const base = await mkdtemp(join(tmpdir(), 'ws-invite-reopen-'));
+  const closers: Array<() => Promise<unknown>> = [];
+  t.after(async () => {
+    for (const c of closers.reverse()) await c().catch(() => {});
+    await relay.close();
+    for (const n of nets) await n.destroy();
+    await rm(base, { recursive: true, force: true });
+  });
+  const at = (dir: string) => ({ createRuntime: (opts: CreateRuntimeOptions) => createRuntime(opts), storage: join(base, dir), relays: [relay.url] });
+  const a = await Workspace.create({ ...at('a'), folder: join(base, 'A'), rootSeed: new Uint8Array(32).fill(94), identitySeed: new Uint8Array(32).fill(95), bootstrap: nets[0].bootstrap });
+  closers.push(() => a.close());
+  await a.write(new TextEncoder().encode(JSON.stringify({ v: 2, text: 'already there' })), { paths: ['x.md'] });
+  const link = (await a.createInvite({ role: 'editor' })).link;
+  const b = { ...at('b'), folder: join(base, 'B'), identitySeed: new Uint8Array(32).fill(96), bootstrap: nets[1].bootstrap };
+  await (await Workspace.askToJoin({ ...b, link: `workspace://v1/${a.id}`, name: 'b', invite: decodeInvite(link.slice(link.indexOf('#invite=') + 8)), timeoutMs: 60_000 })).close();
+
+  const again = await Workspace.open(b);
+  closers.push(() => again.close());
+  for (const end = Date.now() + 60_000; !(await again.entries()).some((e) => text(e).includes('already there')); ) {
+    assert.ok(Date.now() < end, 'what was already there arrives');
+    await new Promise((r) => setTimeout(r, 100));
+  }
+});
