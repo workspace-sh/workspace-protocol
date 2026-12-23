@@ -51,6 +51,7 @@ import type {
   MultiLog,
   P2PRuntime,
   RecordKeyPair,
+  RelayMeeting,
   RelayOptions,
   RequestHandling,
   SignedRecord,
@@ -61,7 +62,7 @@ import { didFromPublicKey } from './did.ts';
 import { sha256 } from './hash.ts';
 import { flushLogToDir, hydrateLogFromDir } from './transport-form.ts';
 import { routeOf, type PeerRoute } from './route.ts';
-import { meet, type RelaySocketFactory } from './relay.ts';
+import { meet, meetAt, type RelaySocket, type RelaySocketFactory } from './relay.ts';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const hypercoreCrypto = hypercoreCryptoModule as any;
@@ -235,6 +236,8 @@ class RelayManager {
   private readonly notBefore = new Map<string, number>();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly relayed = new Set<any>();
+  /** Sockets waiting at a meeting (`RelayOptions.meetings`), so letting go ends the wait. */
+  private readonly waiting = new Map<string, Set<RelaySocket>>();
   private readonly timer: ReturnType<typeof setInterval>;
   /** The next round, when one is due sooner than the interval's. */
   private soon: ReturnType<typeof setTimeout> | null = null;
@@ -360,6 +363,7 @@ class RelayManager {
       } catch {
         continue;
       }
+      for (const meeting of opts.meetings?.() ?? []) this.wait(meeting, opts);
       for (const peer of peers) {
         const hex = b4a.toString(b4a.from(peer), 'hex');
         if (hex === self || this.inFlight.has(hex)) continue;
@@ -384,6 +388,55 @@ class RelayManager {
       }
     }
     if (next !== Infinity) this.wake(Math.max(0, next - now));
+  }
+
+  /**
+   * Be at a meeting, at each relay, once at a time: a device that serves waits
+   * again as soon as one comes; one that reaches stops while what it reached
+   * is still connected.
+   */
+  private wait(meeting: RelayMeeting, opts: RelayOptions): void {
+    for (const url of opts.urls) {
+      const id = `${meeting.role} ${meeting.key} ${url}`;
+      if (this.waiting.has(id) || (this.notBefore.get(id) ?? 0) > Date.now()) continue;
+      const sockets = new Set<RelaySocket>();
+      this.waiting.set(id, sockets);
+      const open = opts.socket as RelaySocketFactory | undefined;
+      void meetAt({
+        url,
+        keyPair: this.keyPair,
+        key: meeting.key,
+        role: meeting.role,
+        // The relay lets a serving device wait 30 minutes; a visitor's place is short.
+        timeoutMs: meeting.role === 'serve' ? 25 * 60_000 : 55_000,
+        handshakeMs: 15_000,
+        socket: (at) => {
+          const ws = open ? open(at) : new (globalThis as unknown as { WebSocket: new (u: string) => RelaySocket }).WebSocket(at);
+          sockets.add(ws);
+          return ws;
+        },
+      })
+        .catch(() => null)
+        .then((conn) => {
+          const done = () => {
+            if (this.waiting.get(id) === sockets) this.waiting.delete(id);
+            this.wake();
+          };
+          if (conn === null || this.stopped || this.suspended) {
+            conn?.destroy();
+            // Not at once: a relay that turns this device away would be asked without end.
+            this.notBefore.set(id, Date.now() + RELAY_TICK_MS);
+            return done();
+          }
+          this.relayed.add(conn);
+          conn.once('close', () => {
+            this.relayed.delete(conn);
+            if (meeting.role === 'reach') done();
+          });
+          if (meeting.role === 'serve') done();
+          this.made.offer(conn);
+        });
+    }
   }
 
   private async attempt(hex: string, peer: Uint8Array, opts: RelayOptions): Promise<void> {
@@ -469,6 +522,16 @@ class RelayManager {
       }
     }
     this.relayed.clear();
+    for (const sockets of this.waiting.values()) {
+      for (const ws of sockets) {
+        try {
+          ws.close(1000);
+        } catch {
+          /* already closed */
+        }
+      }
+    }
+    this.waiting.clear();
   }
 }
 
@@ -1049,6 +1112,7 @@ export class NodeRuntime implements P2PRuntime {
   private auth: ConnectionAuth | undefined;
   private identitySeed: Uint8Array | undefined;
   private relayOptions: RelayOptions | undefined;
+  private relayMeetings: RelayMeeting[] = [];
   private relayPeers: Uint8Array[] = [];
   private relayAllowed = true;
   private relayUrls: string[] | null = null;
@@ -1128,6 +1192,7 @@ export class NodeRuntime implements P2PRuntime {
             return runtime.relayUsable ? (runtime.relayUrls ?? given.urls) : [];
           },
           peers: () => (this.relayAllowed ? (given.peers?.() ?? this.relayPeers) : []),
+          meetings: () => (this.relayAllowed ? this.relayMeetings : []),
         });
       }
     }
@@ -1462,6 +1527,11 @@ export class NodeRuntime implements P2PRuntime {
       if (key !== undefined) keys.push(b4a.toString(b4a.from(key), 'hex'));
     }
     return keys;
+  }
+
+  setRelayMeetings(meetings: RelayMeeting[]): void {
+    this.relayMeetings = meetings;
+    this.shared?.relay?.wake();
   }
 
   setRelayPeers(keys: Uint8Array[]): void {
