@@ -80,7 +80,7 @@ flood of empty frames ends a meeting like any other traffic.
 
 The plain process (`startRelayServer` in `src/node.ts`) also takes
 `maxMeetings` (default 10,000; more are refused with 503) and `maxPerAddress`
-(16 connections from one address at once; more are refused with 429), and
+(128 connections from one address at once; more are refused with 429), and
 pauses a sender while the other device's queue is over 4 MiB. Behind a
 reverse proxy, `addressHeader` names the header that carries the client's
 address; set it only if the proxy overwrites that header. `npm start` reads it

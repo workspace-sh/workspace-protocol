@@ -109,4 +109,18 @@ describe('relay: turned off', () => {
       await relay.close();
     }
   });
+
+  it('takes only so many turn-offs a minute from one address', async () => {
+    const relay = await startRelayServer({ limits: TEST_LIMITS, maxPerAddress: 1000 });
+    try {
+      let refused = 0;
+      for (let i = 0; i < 40; i++) {
+        const h = await hostKey();
+        if ((await closeCode(`${relay.url}/v1/off/${h.meet}?${await h.proof(h.meet, Math.floor(Date.now() / 1000), HOST_OFF_CONTEXT)}`)) !== CLOSE.OFF) refused++;
+      }
+      assert.equal(refused, 10);
+    } finally {
+      await relay.close();
+    }
+  });
 });

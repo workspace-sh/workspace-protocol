@@ -4276,19 +4276,31 @@ export class Workspace {
   }
 
   /**
-   * The form links that were on once and aren't now (turned off, expired, or their maker removed), with what
-   * it takes to tell a relay so. Every device that answers forms says it, so a relay hears it even when the
-   * device that turned the link off couldn't reach it.
+   * The form links that were turned off, or whose maker was removed, with what it takes to tell a relay so.
+   * Every device that answers forms says it, so a relay hears it even when the device that turned the link off
+   * couldn't reach it. Not expired links: a relay can't be told to forget, and a fast clock must not end one early.
    */
-  async formsTurnedOff(now = Date.now()): Promise<Array<{ id: string; meet: string; host: string }>> {
-    const on = new Set((await this.linkShares(now)).map((l) => l.id));
-    const off = new Map<string, { id: string; meet: string; host: string }>();
-    for (const r of await systemRecords(this.base)) {
-      if (r.t !== 'share' || r.access !== 'form' || !r.meet || on.has(r.id)) continue;
-      const host = this.formHost(r);
-      if (host !== undefined) off.set(r.id, { id: r.id, meet: r.meet, host });
+  async formsTurnedOff(): Promise<Array<{ id: string; meet: string; host: string }>> {
+    await this.base.update();
+    // Read once: a link recorded between two reads must not look turned off.
+    const records = await systemRecords(this.base);
+    const { removed } = membership(records);
+    const forms = new Map<string, Extract<SystemRecord, { t: 'share' }>>();
+    const ended = new Set<string>();
+    for (const r of records) {
+      if (r.t === 'share' && r.access === 'form') forms.set(r.id, r);
+      else if (r.t === 'unshare') ended.add(r.id);
     }
-    return [...off.values()];
+    for (const r of forms.values()) if (removed.has(r.madeBy)) ended.add(r.id);
+    // Never a meeting a link that is on still uses.
+    const inUse = new Set([...forms.values()].filter((r) => !ended.has(r.id)).map((r) => r.meet));
+    const off: Array<{ id: string; meet: string; host: string }> = [];
+    for (const r of forms.values()) {
+      if (!ended.has(r.id) || !r.meet || inUse.has(r.meet)) continue;
+      const host = this.formHost(r);
+      if (host !== undefined) off.push({ id: r.id, meet: r.meet, host });
+    }
+    return off;
   }
 
   async people(): Promise<People> {

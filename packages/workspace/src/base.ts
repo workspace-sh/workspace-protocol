@@ -56,10 +56,11 @@ import {
   type Groups,
 } from './groups.ts';
 import { checkEntry as checkFormEntry, checkPublish as checkFormPublish, checkTaken as checkFormTaken, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormsRecord } from './forms.ts';
+import { formMeetOf } from './share/link.ts';
 import { isWorkspacePath, MAX_BOXES, pathPolicy, pathUnder, readBlock, readBoxes, readKeyRef, scopeCovers, type BlockHeader, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
 
 import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
-import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
+import { didFromPublicKey, keyPairFromSeed, publicKeyFromDid } from '@workspace.sh/p2p-runtime/did';
 import { CONNECT, decodeDelivery, encodeDelivery, INVITE_COMMAND, ROLE_COMMANDS, type Envelope } from '@workspace.sh/portable-bootstrap';
 import {
   chainFor,
@@ -956,16 +957,26 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         // The Owner's own device (the base's first writer) signs as itself, on the root's grant, and isn't a recorded member.
         if (node.from !== baseKey() && shared.some((p) => pathRank(state, rootDid, a.issuer, p) < RANK.editor)) continue;
         const last = [...records].reverse().find((r) => (r.t === 'share' || r.t === 'unshare') && r.id === share.id);
+        // A form's key is sealed only to the Owner, the device saying so, and those who may edit its table.
+        const hostBoxesFor = (boxes: readonly KeyBox[], path: string, issuer: Did) =>
+          boxes.filter((b) => 'to' in b && (b.to === rootDid || b.to === issuer || (!state.removed.has(b.to) && pathRank(state, rootDid, b.to, path) >= RANK.editor)));
         if (share.access === 'form' || (last?.t === 'share' && last.access === 'form')) {
           // A form link is public and stays what it was made as. Any member may say where its table
           // went; nobody turns it back on, or turns it into another kind of link.
           if (last === undefined) {
             // First recorded by whoever made it: a device that missed that record doesn't take a later one for it.
-            if (await grantedBy(share.grant!, share.hostDid!, share.guest)) await record({ t: 'share', ...share, madeBy: a.issuer, cid: a.cid });
+            // A link's key, meeting and grant are its own: none may be copied into a second link, whose end
+            // would end the first one too.
+            const taken = records.some((r) => r.t === 'share' && (r.hostDid === share.hostDid || r.meet === share.meet));
+            const meets = share.meet === b4a.toString(formMeetOf(publicKeyFromDid(share.hostDid!)), 'hex');
+            if (!taken && meets && (await grantedBy(share.grant!, share.hostDid!, share.guest, share.id))) {
+              await record({ t: 'share', ...share, hostBoxes: hostBoxesFor(share.hostBoxes!, share.scope.path, a.issuer), madeBy: a.issuer, cid: a.cid });
+            }
           }
-          else if (last.t === 'share' && sameForm(last, share)) {
-            // Where its table is now, and who else holds its key: an editor who came later is given it.
-            const hostBoxes = hostBoxesOf(last.hostBoxes ?? [], share.hostBoxes ?? []);
+          else if (last.t === 'share' && sameForm(last, share) && (node.from === baseKey() || pathRank(state, rootDid, a.issuer, last.scope.path) >= RANK.editor)) {
+            // Said by someone who may edit the table where it was: where it is now, and who else holds its key
+            // (an editor who came later is given it).
+            const hostBoxes = hostBoxesOf(last.hostBoxes ?? [], hostBoxesFor(share.hostBoxes ?? [], share.scope.path, a.issuer));
             if (last.scope.path !== share.scope.path || hostBoxes.length > (last.hostBoxes?.length ?? 0)) {
               await record({ ...last, scope: { ...last.scope, path: share.scope.path }, hostBoxes, updatedAt: share.updatedAt, cid: a.cid });
             }
@@ -1420,10 +1431,12 @@ function hostBoxesOf(had: readonly KeyBox[], added: readonly KeyBox[]): KeyBox[]
  * Whether a link's grant (base64) is delegations from `by` to the link's key. Its members check the rest when
  * they serve it. A form link's is from its own host key (`hostDidOf`), never a member's.
  */
-async function grantedBy(grant: string, by: Did, guest: Did): Promise<boolean> {
+async function grantedBy(grant: string, by: Did, guest: Did, share?: string): Promise<boolean> {
   try {
     const chains = await readChains(b4a.from(grant, 'base64'));
-    return chains.every((chain) => chain.at(-1)!.audience === guest && chain.at(-1)!.issuer === by);
+    // With `share`: each delegation is for that link alone, as its policy says.
+    const only = JSON.stringify([['==', '.share', share]]);
+    return chains.every((chain) => chain.at(-1)!.audience === guest && chain.at(-1)!.issuer === by && (share === undefined || chain.every((d) => JSON.stringify(d.policy) === only)));
   } catch {
     return false;
   }

@@ -424,6 +424,9 @@ any device that may edit tells it so, again on each run until it has. Removing a
 member takes off the links they made. A link made by someone still in the
 workspace that they could serve stays on until it is turned off; making a new
 link makes a new host key. A relay that doesn't know `/v1/off` can't do this.
+The same holds for an editor made a Viewer, or given fewer folders: they may
+have kept the seed, so turn the link off and make a new one. Anyone holding the
+seed can also turn the link off at the relay.
 
 **View and edit links are checked the same way.** Their guest takes only a
 device that proves it is a member: the member shows its chain with `ready`,

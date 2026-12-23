@@ -4,10 +4,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { didFromSeed } from '@workspace.sh/p2p-runtime';
+import { didFromSeed, keyPairFromSeed } from '@workspace.sh/p2p-runtime';
 import { principalFromSeed } from '@workspace.sh/portable-bootstrap';
 
 import { boxTo } from '../src/keys.ts';
+import { formMeetOf } from '../src/share/link.ts';
 import { admitMember, askToWrite, recordShare, recordUnshare, systemRecords, workspaceApply, type Signer } from '../src/base.ts';
 import { issueFormGrant } from '../src/share/form-grant.ts';
 import { fakeBases } from './fake-base.ts';
@@ -41,7 +42,7 @@ const FORM = {
   expiresAt: null,
   guest: LINK_KEY,
   updatedAt: 1,
-  meet: 'ab'.repeat(32),
+  meet: hex(formMeetOf(keyPairFromSeed(HOST).publicKey)),
   grant: await grantFrom(ANN),
   hostDid: didFromSeed(HOST),
   hostBoxes: [boxTo(HOST, didFromSeed(ANN))],

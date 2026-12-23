@@ -658,6 +658,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           key: recorded.meet,
           role: 'host',
           timeoutMs: opts.waitMs ?? SERVE_WAIT_MS,
+          // Turned off at the relay, by this device or another: nothing more to wait for.
+          onOff: () => serving.stop(),
           handshakeMs: 10_000,
           maxBytes: MAX_CONNECTION_BYTES,
           onPaired: () => {
