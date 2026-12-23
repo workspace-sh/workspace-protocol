@@ -138,9 +138,9 @@ async function letIn(link: FormLink, visitor: Uint8Array | null) {
   const member = (await answer)?.header;
   assert.equal(member?.t, 'member');
   /** The member's proof of work for this connection, solved as a page's widget would (workspace-protocol#181). */
-  const solved = () => {
+  const solved = async () => {
     const challenge = member!.puzzle as PuzzleChallenge;
-    return puzzlePayload(challenge, solvePuzzle(challenge)!);
+    return puzzlePayload(challenge, (await solvePuzzle(challenge))!);
   };
   return { ...one, asker, solved };
 }
@@ -269,16 +269,16 @@ test('one connection takes one request, and a copied one is refused on the next'
   const one = await letIn(link, visitor);
   const invocation = await addRequest(one.asker, link.id, newEntryId(), answer);
   let said = one.next();
-  one.send({ t: 'add', inv: b64(invocation), puzzle: one.solved() }, answer);
+  one.send({ t: 'add', inv: b64(invocation), puzzle: (await one.solved()) }, answer);
   assert.equal((await said)?.header.t, 'added');
-  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), answer)), puzzle: one.solved() }, answer);
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), answer)), puzzle: (await one.solved()) }, answer);
   await wait(200);
   assert.equal(one.heard.length, 2, 'nothing more is answered');
   one.close();
 
   const two = await letIn(link, visitor);
   said = two.next();
-  two.send({ t: 'add', inv: b64(invocation), puzzle: two.solved() }, answer);
+  two.send({ t: 'add', inv: b64(invocation), puzzle: (await two.solved()) }, answer);
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'refused' });
   assert.equal(t.rows.size, 1);
 });
@@ -325,7 +325,7 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
   questions.close();
   const visitor = await letIn(link, seed(60));
   said = visitor.next();
-  visitor.send({ t: 'add', inv: b64(await addRequest(visitor.asker, link.id, 'first-entry-0001', bytes('x'))), puzzle: visitor.solved() }, bytes('x'));
+  visitor.send({ t: 'add', inv: b64(await addRequest(visitor.asker, link.id, 'first-entry-0001', bytes('x'))), puzzle: (await visitor.solved()) }, bytes('x'));
   await said;
   frames.push(...visitor.heard);
 
@@ -334,7 +334,7 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
   assert.equal(challenges.length, 2);
   for (const ch of challenges) {
     assert.deepEqual(Object.keys(ch).sort(), ['parameters', 'signature']);
-    assert.deepEqual(Object.keys(ch.parameters).sort(), ['algorithm', 'cost', 'data', 'expiresAt', 'keyLength', 'keyPrefix', 'keySignature', 'nonce', 'salt']);
+    assert.deepEqual(Object.keys(ch.parameters).sort(), ['algorithm', 'cost', 'data', 'expiresAt', 'keyLength', 'keyPrefix', 'keySignature', 'memoryCost', 'nonce', 'parallelism', 'salt']);
     // Named for the link and a tag of the serving device, never its DID.
     assert.match(String((ch.parameters.data as { purpose: string }).purpose), new RegExp(`^form:${link.id}:[0-9a-f]{16}$`));
     assert.equal(JSON.stringify(ch).includes(didFromSeed(ANN)), false);
@@ -367,7 +367,7 @@ test('what the application throws, or takes too long over, is never said', async
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'unavailable' });
   const two = await letIn(link, seed(61));
   said = two.next();
-  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, newEntryId(), bytes('x'))), puzzle: two.solved() }, bytes('x'));
+  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, newEntryId(), bytes('x'))), puzzle: (await two.solved()) }, bytes('x'));
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'unavailable' });
 
   failing.form = () => new Promise(() => {});
@@ -461,7 +461,7 @@ test('an answer with no solution to the member’s challenge is refused, and not
 test('a solution is taken once: sent again on another connection, it is refused', async () => {
   const { t, link } = await published();
   const one = await letIn(link, seed(71));
-  const proof = one.solved();
+  const proof = (await one.solved());
   let said = one.next();
   one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('a'))), puzzle: proof }, bytes('a'));
   assert.equal((await said)?.header.t, 'added');
@@ -476,7 +476,7 @@ test('a solution is taken once: sent again on another connection, it is refused'
 test('a solution to an expired challenge is refused', async () => {
   const { t, link } = await published({ formPuzzle: { ttlS: 1 } });
   const one = await letIn(link, seed(72));
-  const proof = one.solved();
+  const proof = (await one.solved());
   await wait(2_100);
   const said = one.next();
   one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('x'))), puzzle: proof }, bytes('x'));
@@ -489,8 +489,23 @@ test('a page solves the challenge given with the questions while the form is fil
   const form = await openForm(made.fragment, opts);
   assert.ok(form.puzzle, 'the questions come with a challenge');
   // What ALTCHA's widget hands the page, made here the same way.
-  const payload = puzzlePayload(form.puzzle!, solvePuzzle(form.puzzle!)!);
+  const payload = puzzlePayload(form.puzzle!, (await solvePuzzle(form.puzzle!))!);
   const { entry } = await form.add(bytes('{"Name":"Ana"}'), { puzzle: payload });
+  assert.deepEqual([...t.rows.keys()], [entry]);
+});
+
+test('a challenge the page has no solution for is given to the page’s own solver (its widget), and the answer taken', async () => {
+  const { t, made } = await published();
+  const asked: string[] = [];
+  const form = await openForm(made.fragment, {
+    ...opts,
+    solvePuzzle: async (challenge) => {
+      asked.push(challenge.parameters.nonce);
+      return puzzlePayload(challenge, (await solvePuzzle(challenge))!);
+    },
+  });
+  const { entry } = await form.add(bytes('{"Name":"Ben"}'));
+  assert.equal(asked.length, 1, 'the challenge of the connection that sent it');
   assert.deepEqual([...t.rows.keys()], [entry]);
 });
 

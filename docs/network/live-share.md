@@ -478,11 +478,16 @@ Each answer also costs its sender a moment of computing (workspace-protocol#181)
 so a script that floods a form pays for every answer it adds. No third party
 is asked and nothing tracks anyone.
 
-- **The puzzle** is ALTCHA's, version 2 (SHA-256, its deterministic mode), so
-  its MIT widget solves it in a page. `@workspace.sh/p2p-runtime/puzzle`
+- **The puzzle** is ALTCHA's, version 2 (Argon2id, its deterministic mode),
+  so its MIT widget solves it in a page. `@workspace.sh/p2p-runtime/puzzle`
   issues and checks challenges for a named purpose, with no knowledge of
   forms; forms are its first caller, and a join request by link can be the
-  next.
+  next. Each try derives a key with Argon2id over 4 MiB, one pass, one lane
+  (ALTCHA's `ARGON2ID`, `memoryCost` 4096, `cost` 1), so special hardware or
+  a graphics card gains little over a phone. ALTCHA suggests 64–128 MiB for a
+  server that issues; here a member's phone issues, once per connection, so
+  the memory is kept to what an old phone derives in a few tens of
+  milliseconds.
 - **When it is set.** A serving member sends a challenge with every `member`
   reply, on every connection. The page gets one with the questions and solves
   it while the form is filled in.
@@ -493,12 +498,20 @@ is asked and nothing tracks anyone.
   reaches another member serving the same link solves that member's
   challenge on the spot, which takes a moment. One solution is one answer,
   however many members serve the link.
-- **How much work.** The issuer picks the counter, so the work is known: 20 000
-  to 40 000 SHA-256 derivations, about 0.6–1 s on one slowed browser thread
-  (DevTools' CPU ×6), and under 0.1 s with the widget's workers on a recent
-  phone or computer. Every ten answers a link took in the last ten minutes
-  add the base again, up to eight times it: a flooded link costs each new
-  sender more, and eases back once the flood stops.
+- **How much work.** The issuer picks the counter, so the work is known: 60
+  to 140 Argon2id tries. Issuing one costs the member a single try, off the
+  thread that serves (libsodium's, about 2.5 ms on a recent computer), one
+  challenge at a time; checking a solution derives nothing. On a recent
+  computer the widget's workers solve one in 0.1–0.3 s, and one browser
+  thread in about 0.5 s; an old phone takes a few seconds, while the form is
+  filled in. Every ten answers a link took in the last ten minutes add the
+  base again, up to four times it: a flooded link costs each new sender
+  more, and eases back once the flood stops.
+- **Solved elsewhere.** A page whose solution went to another member, or
+  that had none, has the widget solve the new challenge
+  (`openForm`'s `solvePuzzle`). Without one it is solved where the answer is
+  sent from: natively in the app, in JavaScript in a browser, which is
+  slower.
 - **Refused** answers are told `puzzle`, before anything else in them is
   checked.
 - **Before this.** A member that asks for no puzzle sends no challenge, and a

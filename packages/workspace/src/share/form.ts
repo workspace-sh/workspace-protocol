@@ -22,7 +22,7 @@ import Protomux from 'protomux';
 import c from 'compact-encoding';
 import { meetAt, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
-import { puzzlePayload, solvePuzzle, type PuzzleChallenge } from '@workspace.sh/p2p-runtime/puzzle';
+import { isPuzzleChallenge, puzzlePayload, solvePuzzle, type PuzzleChallenge } from '@workspace.sh/p2p-runtime/puzzle';
 import type { Did } from '@workspace.sh/ucan-boundary';
 
 import { ENTRY_ID, addRequest, asLink, asVisitor, formRequest, formRoot, helloOf, type FormAsker } from './form-grant.ts';
@@ -71,6 +71,12 @@ export interface OpenFormOptions {
    * otherwise.
    */
   visitorSeed?: Uint8Array;
+  /**
+   * How a page solves a challenge it's given when sending (ALTCHA's widget,
+   * in its workers, is quicker than solving here): the widget's payload, or
+   * undefined to have it solved here after all.
+   */
+  solvePuzzle?: (challenge: PuzzleChallenge) => Promise<string | undefined>;
   socket?: RelaySocketFactory;
   now?: () => number;
 }
@@ -97,8 +103,8 @@ export interface OpenForm {
    * `puzzle` is the widget's payload for `this.puzzle`: sent when the answer
    * reaches the member who issued it. A member that issued another challenge
    * (another device serving the link, or the first one's expired) has its own
-   * solved here, which takes a moment; with no payload at all, every challenge
-   * is solved here.
+   * solved by the page's `solvePuzzle`, or here, which takes a few seconds;
+   * with no payload at all, every challenge is solved that way.
    */
   add(answer: Uint8Array, opts?: { entry?: string; timeoutMs?: number; puzzle?: string }): Promise<{ entry: string }>;
 }
@@ -203,7 +209,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
         }
         if (header.t === 'member' && met === null) {
           const member = didFromPublicKey(conn.remotePublicKey) as Did;
-          const puzzle = isChallenge(header.puzzle) ? header.puzzle : null;
+          const puzzle = isPuzzleChallenge(header.puzzle) ? header.puzzle : null;
           // Who it is: the link's own host key, proved by the handshake, which only members hold. Nothing else of
           // the member, or the workspace, is asked for or shown.
           // Not the link's key: nothing is sent to it, and another connection may find one.
@@ -273,9 +279,12 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
               proof = solved;
               solved = undefined;
             } else {
-              // Bounded: no member's challenge keeps a page busy for long (the most a busy link asks is well under this).
-              const solution = solvePuzzle(met.puzzle, MOST_PUZZLE_WORK);
-              if (solution !== null) proof = puzzlePayload(met.puzzle, solution);
+              proof = await opts.solvePuzzle?.(met.puzzle).catch(() => undefined);
+              if (proof === undefined) {
+                // Bounded: no member's challenge keeps a page busy for long (the most a busy link asks is well under this).
+                const solution = await solvePuzzle(met.puzzle, MOST_PUZZLE_WORK[met.puzzle.parameters.algorithm]);
+                if (solution !== null) proof = puzzlePayload(met.puzzle, solution);
+              }
             }
           }
           return {
@@ -290,24 +299,9 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
   };
 }
 
-/** The most key derivations a page spends on one challenge: the busiest default (8 × 40 000) with room to spare. */
-const MOST_PUZZLE_WORK = 1_000_000;
-
-/** Whether a member's `puzzle` is a challenge in the shape this page can solve: anything else is ignored. */
-function isChallenge(value: unknown): value is PuzzleChallenge {
-  if (typeof value !== 'object' || value === null) return false;
-  const v = value as { parameters?: Record<string, unknown>; signature?: unknown };
-  const p = v.parameters;
-  return (
-    typeof v.signature === 'string' &&
-    typeof p === 'object' &&
-    p !== null &&
-    p.algorithm === 'SHA-256' &&
-    typeof p.nonce === 'string' &&
-    typeof p.salt === 'string' &&
-    typeof p.keyPrefix === 'string' &&
-    Number.isInteger(p.cost) &&
-    (p.cost as number) >= 1 &&
-    (p.cost as number) <= 16
-  );
-}
+/**
+ * The most key derivations a page spends on one challenge: the busiest
+ * default with room to spare (4 × 140 Argon2id tries; 8 × 40 000 SHA-256 ones
+ * from members before).
+ */
+const MOST_PUZZLE_WORK = { 'ARGON2ID': 2_000, 'SHA-256': 1_000_000 } as const;
