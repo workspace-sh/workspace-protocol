@@ -158,6 +158,24 @@ export function onPhoneHotspot(addresses: readonly LinkAddress[]): boolean {
   });
 }
 
+/** How long after waking the swarm looks for its devices again. */
+const LOOK_AGAIN_MS = [2_000, 8_000, 30_000];
+
+/**
+ * A swarm that wakes looks each topic up once, and next in ten minutes. Two
+ * devices that wake together each look before the other can be found, and then
+ * stayed apart until that next round. So it looks a few times more.
+ */
+function lookAgain(made: SharedSwarm): void {
+  for (const ms of LOOK_AGAIN_MS) {
+    const timer = setTimeout(() => {
+      if (made.quiet || made.asleep || made.members.size === 0) return;
+      for (const discovery of made.swarm.topics()) discovery.refresh().catch(() => {});
+    }, ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+}
+
 /**
  * Put the swarm to sleep or wake it, by where the device is. On a phone's
  * hotspot it sleeps (no lookups, no announces) while every runtime using it
@@ -172,7 +190,10 @@ function settleSwarm(made: SharedSwarm): Promise<void> {
   made.settling = made.settling.then(async () => {
     try {
       if (made.quiet || made.asleep) await made.swarm.suspend();
-      else await made.swarm.resume();
+      else if (made.swarm.suspended) {
+        await made.swarm.resume();
+        lookAgain(made);
+      }
     } catch {
       /* destroyed meanwhile */
     }
