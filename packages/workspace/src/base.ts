@@ -718,6 +718,12 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (reach < (minted !== null ? RANK.editor : RANK.viewer)) continue;
         const known = records.some((r) => r.t === 'key' && sameKey(r, ref));
         if (minted === null && !known) continue;
+        // A new key is minted at the next epoch for its scope, or at the newest one, as two devices minting at once
+        // both do (writers use the lowest id): never further ahead, so the next rotation always has an epoch to take.
+        if (!known) {
+          const newest = newestEpoch(records, ref.scope);
+          if (ref.epoch !== newest + 1 && ref.epoch !== newest) continue;
+        }
         let fits = true;
         for (const b of boxes) {
           if ('to' in b) {
@@ -1310,6 +1316,14 @@ export async function removalHolds(
   const reach = reachOf(a, rootDid, state);
   if (reach < RANK.manager || rankNow(state, rootDid, a.args.did) > reach) return null;
   return { did: a.args.did, cid: a.cid, at: typeof a.args.at === 'number' ? a.args.at : null };
+}
+
+/** The highest epoch any key of `scope` has in the log, or -1 when it has none. */
+function newestEpoch(records: readonly SystemRecord[], scope: KeyRef['scope']): number {
+  const name = JSON.stringify(scope);
+  let newest = -1;
+  for (const r of records) if (r.t === 'key' && r.epoch > newest && JSON.stringify(r.scope) === name) newest = r.epoch;
+  return newest;
 }
 
 /** How a box is named for telling it apart: whom it is to, or what key it is under. */

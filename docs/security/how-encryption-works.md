@@ -100,7 +100,8 @@ opens what it can, repeating until nothing more opens.
 
 **Which key a writer uses.** The lowest id at the highest epoch it holds
 for the scope (`Keyring.current`). Two devices minting the same epoch at
-once still agree.
+once still agree. A key is minted only at the next epoch for its scope or at
+the newest one; `apply` refuses one further ahead.
 
 **Every device checks every block.** A block whose writer may not edit all
 of its paths is dropped by every device in `apply`, not only by the reader.

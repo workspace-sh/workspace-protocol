@@ -10,7 +10,8 @@ import { didFromSeed, keyPairFromSeed } from '@workspace.sh/p2p-runtime';
 
 import { ROOT, ROOT_DID, asRoot, member } from './signers.ts';
 
-import { admitMember, appendKey, keyRecords, setRole, systemRecords, workspaceApply } from '../src/base.ts';
+import { admitMember, appendKey, keyRecords, removeMember, setRole, systemRecords, workspaceApply } from '../src/base.ts';
+import { keyForWrite } from '../src/access.ts';
 import { boxTo, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, Keyring } from '../src/keys.ts';
 import { fakeBases } from './fake-base.ts';
 
@@ -134,4 +135,47 @@ test('a block sealed under a key this device lacks reads as unreadable, never as
   // Not a sealed block at all: an entry from before content keys, or a damaged one.
   assert.equal(openBlock(entry, holder), null);
   assert.equal(openBlock(block.subarray(0, 8), holder), null);
+});
+
+test('a key is minted only at the next epoch for its scope, or at the newest one when two devices mint at once', async () => {
+  const { admin, device } = await workspaceWithBob();
+  const bobSigns = await member(BOB, 'editor');
+  const first = contentKey(41);
+  await appendKey(admin, await asRoot(), ROOT_DID, ref(first), [boxTo(first, ROOT_DID), boxTo(first, bob)], true);
+  await device.update();
+  // Further ahead than the next epoch: refused, however far.
+  for (const epoch of [2, Number.MAX_SAFE_INTEGER]) {
+    const ahead = contentKey(42);
+    await appendKey(device, bobSigns, ROOT_DID, ref(ahead, epoch), [boxTo(ahead, bob)], true);
+  }
+  // The next epoch, then another key at it as a second device minting at once makes: both taken.
+  const next = contentKey(43);
+  const alongside = contentKey(44);
+  await appendKey(device, bobSigns, ROOT_DID, ref(next, 1), [boxTo(next, ROOT_DID), boxTo(next, bob)], true);
+  await appendKey(admin, await asRoot(), ROOT_DID, ref(alongside, 1), [boxTo(alongside, ROOT_DID), boxTo(alongside, bob)], true);
+  await admin.update();
+  await device.update();
+  for (const base of [admin, device]) {
+    assert.deepEqual(keyRecords(await systemRecords(base)).map((r) => r.epoch).sort(), [0, 1, 1]);
+  }
+  const lowest = [keyId(next), keyId(alongside)].sort()[0];
+  assert.equal(openKeyring(keyRecords(await systemRecords(admin)), [self(ROOT)]).current(ROOT_SCOPE)!.ref.id, lowest);
+  assert.equal(openKeyring(keyRecords(await systemRecords(device)), [self(BOB)]).current(ROOT_SCOPE)!.ref.id, lowest);
+});
+
+test('a rotation whose new key the log refuses fails, rather than writing on under the old key', async () => {
+  const { admin, device } = await workspaceWithBob();
+  const key = contentKey(51);
+  await admitMember(admin, await asRoot(), ROOT_DID, carol, 'editor');
+  await appendKey(admin, await asRoot(), ROOT_DID, ref(key), [boxTo(key, ROOT_DID), boxTo(key, bob), boxTo(key, carol)], true);
+  // Carol leaves, so the next write needs a new epoch; Bob, made a Viewer, may no longer mint it, though his grant still signs.
+  await removeMember(admin, await asRoot(), ROOT_DID, carol);
+  await setRole(admin, await asRoot(), ROOT_DID, bob, 'viewer');
+  await device.update();
+  let n = 60;
+  const actor = { base: device, signer: await member(BOB, 'editor'), rootDid: ROOT_DID, selves: [self(BOB)], random: () => contentKey(n++) };
+  await assert.rejects(keyForWrite(actor, []), /didn’t take the new key/);
+  // The Owner's own rotation takes.
+  const owner = { base: admin, signer: await asRoot(), rootDid: ROOT_DID, selves: [self(ROOT)], random: () => contentKey(n++) };
+  assert.equal((await keyForWrite(owner, []))!.ref.epoch, 1);
 });
