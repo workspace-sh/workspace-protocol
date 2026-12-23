@@ -236,6 +236,12 @@ path's, or a group's.
   newest one (two devices minting at once). The log refuses one further
   ahead, so the next epoch is always there for a removal to take. A device
   whose new epoch the log refuses writes nothing under the old key.
+- **Boxes for the same holder.** Only its recipient can open a box, so the log
+  keeps one box per giver (a member with the devices it linked) for each
+  recipient of a key, and a box that opens to something else never shuts out
+  one that opens. A device deciding whom to give a key counts boxes from the
+  root, from the key's minter, and from givers ranking at least as high as it
+  over the key's scope.
 - **Which key a writer uses.** The lowest id at the highest epoch it holds,
   so devices that minted the same epoch at once agree. Readers keep every key.
 - **Who gets the root's keys.** Every member of the whole workspace, at every

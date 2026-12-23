@@ -10,7 +10,7 @@ import { didFromSeed, keyPairFromSeed } from '@workspace.sh/p2p-runtime';
 
 import { ROOT, ROOT_DID, asRoot, member } from './signers.ts';
 
-import { admitMember, appendKey, keyRecords, removeMember, setRole, systemRecords, workspaceApply } from '../src/base.ts';
+import { admitMember, appendKey, boxedTo, keyRecords, membership, removeMember, setRole, systemRecords, workspaceApply } from '../src/base.ts';
 import { keyForWrite } from '../src/access.ts';
 import { boxTo, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock, Keyring } from '../src/keys.ts';
 import { fakeBases } from './fake-base.ts';
@@ -69,12 +69,12 @@ test('a key given later reaches a member admitted after it was minted', async ()
   await appendKey(device, await member(BOB), ROOT_DID, ref(key), [boxTo(key, didFromSeed(new Uint8Array(32).fill(99)))], false);
   await admin.update();
   assert.equal(keyRecords(await systemRecords(admin)).length, before);
-  // A box from a member, for a member, is taken; one the log already has is not kept twice (#192 review, 10).
+  // A box from a member, for a member, is taken; one its giver already gave is not kept twice (#192 review, 10).
   await appendKey(device, await member(BOB), ROOT_DID, ref(key), [boxTo(key, didFromSeed(BOB))], false);
   await admin.update();
   assert.equal(keyRecords(await systemRecords(admin)).length, before + 1);
-  await appendKey(device, await member(BOB), ROOT_DID, ref(key), [boxTo(key, carol)], false);
-  await appendKey(admin, await asRoot(), ROOT_DID, ref(key), [boxTo(key, carol), boxTo(key, didFromSeed(BOB))], false);
+  await appendKey(device, await member(BOB), ROOT_DID, ref(key), [boxTo(key, didFromSeed(BOB))], false);
+  await appendKey(admin, await asRoot(), ROOT_DID, ref(key), [boxTo(key, carol)], false);
   await admin.update();
   assert.equal(keyRecords(await systemRecords(admin)).length, before + 1);
 });
@@ -178,4 +178,33 @@ test('a rotation whose new key the log refuses fails, rather than writing on und
   // The Owner's own rotation takes.
   const owner = { base: admin, signer: await asRoot(), rootDid: ROOT_DID, selves: [self(ROOT)], random: () => contentKey(n++) };
   assert.equal((await keyForWrite(owner, []))!.ref.epoch, 1);
+});
+
+test('a box that opens to another key never shuts out one that opens, and each giver adds one box per recipient', async () => {
+  const { admin, device: viewer } = await workspaceWithBob('viewer');
+  const key = contentKey(71);
+  await appendKey(admin, await asRoot(), ROOT_DID, ref(key), [boxTo(key, ROOT_DID), boxTo(key, bob)], true);
+  await viewer.update();
+  await admitMember(admin, await asRoot(), ROOT_DID, carol, 'editor');
+  await viewer.update();
+  // The Viewer gives Carol a box first, and it opens to another key.
+  const bobSigns = await member(BOB, 'viewer');
+  await appendKey(viewer, bobSigns, ROOT_DID, ref(key), [boxTo(contentKey(72), carol)], false);
+  await admin.update();
+  let records = await systemRecords(admin);
+  // The Owner doesn't count it as given; the Viewer, giving no more itself, does.
+  assert.equal(boxedTo(records, membership(records), ROOT_DID, ref(key), ROOT_DID).has(carol), false);
+  assert.equal(boxedTo(records, membership(records), ROOT_DID, ref(key), bob).has(carol), true);
+  // The Owner's box is kept, and Carol opens the key.
+  await appendKey(admin, await asRoot(), ROOT_DID, ref(key), [boxTo(key, carol)], false);
+  // The same giver again, for the same recipient, adds nothing.
+  await appendKey(viewer, bobSigns, ROOT_DID, ref(key), [boxTo(contentKey(73), carol)], false);
+  await viewer.update();
+  await admin.update();
+  for (const base of [admin, viewer]) {
+    records = await systemRecords(base);
+    assert.equal(keyRecords(records).length, 3, 'the mint, the Viewer’s box, the Owner’s box');
+    const ring = openKeyring(keyRecords(records), [self(CAROL)]);
+    assert.ok(b4a.equals(ring.current(ROOT_SCOPE)!.key, key));
+  }
 });

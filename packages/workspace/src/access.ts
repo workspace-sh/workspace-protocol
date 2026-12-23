@@ -21,7 +21,7 @@ import type { Envelope } from '@workspace.sh/portable-bootstrap';
 import { chainFor, containerEncode, delegate, readChains, type Principal } from '@workspace.sh/ucan-boundary';
 
 import { groupHolders, groupPathBoxes, recordGroupGrant } from './groups.ts';
-import { appendKey, keyRecords, membership, pathGrantCommands, recordGrant, recordUngrant, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
+import { appendKey, boxedTo, keyRecords, membership, pathGrantCommands, recordGrant, recordUngrant, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
 import {
   boxTo,
   boxUnder,
@@ -304,7 +304,7 @@ export async function shareWithMember(
   if (opts.role === 'admin') throw new Error('an Admin is given the whole workspace, never a path');
   const envelope = await pathGrantEnvelope({ ...opts, rootDid: actor.rootDid, to: opts.did });
   await recordGrant(actor.base, actor.signer, actor.rootDid, { path: opts.path, did: opts.did, role: opts.role }, envelope);
-  const { records, ring } = await stateOf(actor);
+  const { records, state, ring } = await stateOf(actor);
   if (!records.some((r) => r.t === 'grant' && r.to === opts.did && r.path === opts.path)) {
     throw new Error('the workspace didn’t take that share: this device may not share that path at that role');
   }
@@ -313,7 +313,7 @@ export async function shareWithMember(
   if (current !== null) {
     // Every key the path has had, not the newest alone: what was written there before someone was removed opens only with the earlier ones.
     for (const { ref, key } of ring.all(scope)) {
-      const has = keyRecords(records).some((r) => r.id === ref.id && scopeName(r.scope) === scopeName(scope) && r.sealedBy.some((b) => 'to' in b && b.to === opts.did));
+      const has = boxedTo(records, state, actor.rootDid, ref, actor.signer.principal.did()).has(opts.did);
       if (!has) await appendKey(actor.base, actor.signer, actor.rootDid, ref, [boxTo(key, opts.did)], false);
     }
     return;
