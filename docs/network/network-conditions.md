@@ -182,6 +182,22 @@ The honest position: the pressure is real and quantified; the failure threshold
 is not known, and the link is independently unstable enough that a single
 recovery-on-quit should not be read as proof.
 
+### Confirmed, and what is done about it (23 Dec 2026)
+
+On an iPhone hotspot over 5G, IPv4 to every site tried failed within 20 seconds
+of a workspace opening, each of five times, and came back 2 to 10 minutes after
+it closed. IPv6 was never affected, so sites that have it (not github.com) kept
+working. Random hole-punching was not the cause: a bare swarm joining 6 random
+topics made no punch at all, contacted 85 addresses in 50 seconds, and IPv4 was
+dead when it ended.
+
+So on an iPhone's hotspot (an address in 172.20.10.0/28) the swarm sleeps, as
+long as every workspace open may use a relay, and the relay is tried at once.
+The app then sent 112 packets in five minutes, where it had sent about 4,450 in
+its first minute, and 75 of 75 IPv4 requests over six minutes succeeded with it
+open. It wakes on leaving. Two devices on one hotspot then sync through the
+relay, not directly, and a first join there still needs the DHT.
+
 ### Prior art, and why it does not cover this
 
 Worth knowing what already exists before inventing anything.

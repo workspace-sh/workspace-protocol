@@ -115,6 +115,69 @@ interface SharedSwarm {
   offer: (conn: any) => void;
   /** Meets this device's peers through a relay; made by the first runtime that asks. */
   relay: RelayManager | null;
+  /** The swarm sleeps and only the relay is used: see `settleSwarm`. */
+  quiet: boolean;
+  /** The process is about to stop running (`suspendRuntimes`). */
+  asleep: boolean;
+  /** The last change asked of the swarm: one at a time, in order. */
+  settling: Promise<void>;
+  /** Told when this device's addresses change. */
+  link: LinkWatch | null;
+}
+
+interface LinkAddress {
+  host: string;
+}
+interface LinkWatch {
+  interfaces: LinkAddress[];
+  on(event: 'change', cb: () => void): void;
+  destroy(): unknown;
+}
+/**
+ * This device's addresses, and when they change; null for a private DHT, whose
+ * few nodes crowd no link. The DHT's own watcher stops while it sleeps, so
+ * this is another. Swapped by tests.
+ */
+export const linkSource = {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  watch: (swarm: any, privateDht: boolean): LinkWatch | null =>
+    privateDht ? null : (swarm.dht.udx.watchNetworkInterfaces() as LinkWatch),
+};
+
+/**
+ * Whether this device is on an iPhone's Personal Hotspot, or is the iPhone:
+ * it hands out 172.20.10.0/28 and nothing else does. The phone and its carrier
+ * keep room for few IPv4 connections, and the DHT's ordinary lookups take all
+ * of it: every other app's IPv4 connections failed within 20 seconds of a
+ * workspace opening, and for minutes after it closed (docs/network/network-conditions.md).
+ */
+export function onPhoneHotspot(addresses: readonly LinkAddress[]): boolean {
+  return addresses.some(({ host }) => {
+    const m = /^172\.20\.10\.(\d+)$/.exec(host);
+    return m !== null && Number(m[1]) < 16;
+  });
+}
+
+/**
+ * Put the swarm to sleep or wake it, by where the device is. On a phone's
+ * hotspot it sleeps (no lookups, no announces) while every runtime using it
+ * may use a relay, which then meets their devices at once. Without a relay for
+ * all of them it stays awake: a crowded link is better than no way to sync.
+ */
+function settleSwarm(made: SharedSwarm): Promise<void> {
+  const quiet = made.link !== null && onPhoneHotspot(made.link.interfaces) && made.relay !== null && made.relay.reaches(made.members.size);
+  const changed = quiet !== made.quiet;
+  made.quiet = quiet;
+  if (changed) made.relay?.linkChanged();
+  made.settling = made.settling.then(async () => {
+    try {
+      if (made.quiet || made.asleep) await made.swarm.suspend();
+      else await made.swarm.resume();
+    } catch {
+      /* destroyed meanwhile */
+    }
+  });
+  return made.settling;
 }
 
 /** The longest a device waits between relay attempts to a peer that does not come. */
@@ -190,6 +253,19 @@ class RelayManager {
     };
   }
 
+  /** Whether each of the `count` runtimes on this swarm may use a relay now. */
+  reaches(count: number): boolean {
+    return this.wanted.size >= count && [...this.wanted].every((opts) => opts.urls.length > 0);
+  }
+
+  /** What was learnt on the last link says nothing of this one. */
+  linkChanged(): void {
+    this.failures.clear();
+    this.notBefore.clear();
+    this.firstWanted.clear();
+    this.wake();
+  }
+
   get idle(): boolean {
     return this.wanted.size === 0;
   }
@@ -249,7 +325,10 @@ class RelayManager {
   private tick(): void {
     if (this.stopped || this.suspended) return;
     const now = Date.now();
-    this.retryDirect(now);
+    // A workspace opened, closed, or told not to use relays since: the swarm may have to wake.
+    void settleSwarm(this.made);
+    const quiet = this.made.quiet;
+    if (!quiet) this.retryDirect(now);
     let next = Infinity;
     const self = b4a.toString(b4a.from(this.keyPair.publicKey), 'hex');
     for (const opts of this.wanted) {
@@ -269,7 +348,8 @@ class RelayManager {
           continue;
         }
         if (!this.firstWanted.has(hex)) this.firstWanted.set(hex, now);
-        const graceEnds = this.firstWanted.get(hex)! + (opts.graceMs ?? 20_000);
+        // No direct attempt is coming while the swarm sleeps, so there is nothing to wait for.
+        const graceEnds = this.firstWanted.get(hex)! + (quiet ? 0 : (opts.graceMs ?? 20_000));
         if (now < graceEnds && !this.directFailed(hex)) {
           next = Math.min(next, graceEnds);
           continue;
@@ -406,14 +486,24 @@ const openStores = new Set<{ suspend(): Promise<void>; resume(): Promise<void> }
  */
 export async function suspendRuntimes(): Promise<void> {
   for (const shared of sharedSwarms.values()) shared.relay?.suspend();
-  await Promise.allSettled([...sharedSwarms.values()].map((shared) => shared.swarm.suspend()));
+  await Promise.allSettled(
+    [...sharedSwarms.values()].map((shared) => {
+      shared.asleep = true;
+      return settleSwarm(shared);
+    }),
+  );
   await Promise.allSettled([...openStores].map((store) => store.suspend()));
 }
 
 /** Carry on after `suspendRuntimes`: the stores first, then the network that writes to them. */
 export async function resumeRuntimes(): Promise<void> {
   await Promise.allSettled([...openStores].map((store) => store.resume()));
-  await Promise.allSettled([...sharedSwarms.values()].map((shared) => shared.swarm.resume()));
+  await Promise.allSettled(
+    [...sharedSwarms.values()].map((shared) => {
+      shared.asleep = false;
+      return settleSwarm(shared);
+    }),
+  );
   for (const shared of sharedSwarms.values()) shared.relay?.resume();
 }
 
@@ -467,6 +557,10 @@ function acquireSwarm(
       connections: new Set(),
       offer: (conn) => accept(conn),
       relay: null,
+      quiet: false,
+      asleep: false,
+      settling: Promise.resolve(),
+      link: null,
     };
     const accept = (conn: unknown) => {
       // Nobody has admitted it yet. If nobody does, it goes: with the gate no
@@ -495,6 +589,8 @@ function acquireSwarm(
       supersedeRelayed(made, conn);
     };
     swarm.on('connection', accept);
+    made.link = linkSource.watch(swarm, bootstrap !== undefined);
+    made.link?.on('change', () => void settleSwarm(made));
     sharedSwarms.set(id, made);
     shared = made;
   }
@@ -510,6 +606,9 @@ function acquireSwarm(
       sharedSwarms.delete(id);
       here.relay?.stop();
       here.relay = null;
+      here.link?.destroy();
+      here.link = null;
+      await here.settling;
       for (const timer of here.pending.values()) clearTimeout(timer);
       here.pending.clear();
       here.connections.clear();
@@ -1603,6 +1702,8 @@ export class NodeRuntime implements P2PRuntime {
     if (this.swarm === null) {
       throw new Error('DHT records require a swarm — this runtime was created with `swarm: false` and is local-only');
     }
+    // Asleep, the DHT would leave the caller waiting.
+    if (this.shared?.quiet) throw new Error('the DHT is not used on a phone hotspot');
     return this.swarm.dht;
   }
 
