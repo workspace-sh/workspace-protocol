@@ -86,7 +86,9 @@ import {
   wrap,
   unwrap,
   type RecordKeyPair,
+  sha256,
   type P2PRuntime,
+  type RelayMeeting,
   type Log,
   type MultiLog,
   type LogKey,
@@ -596,6 +598,20 @@ const CLAIM_TTL_S = 120;
 const INVITE_CHAIN_LOOKUP_AFTER_MS = 3_000;
 
 /** An invite's chain from the DHT, kept on the invite when found: sealed under a key from the seed, under the invite key. */
+/** The most invites a device waits for joiners of at a relay: each is a connection held open. */
+const MAX_INVITE_MEETINGS = 8;
+
+/**
+ * Where an invite's joiner meets a device that can answer it, at a relay:
+ * made from the invite's public key, which a joiner has from the link and a
+ * member from the log. So a first join needs no lookup on the DHT, which some
+ * networks don't pass and a phone's hotspot has no room for. Being there
+ * proves nothing: the claim is checked as it is over any other connection.
+ */
+export function inviteMeetKey(inviteKey: Uint8Array): string {
+  return b4a.toString(sha256(b4a.concat([b4a.from('workspace invite meet\0'), inviteKey])), 'hex');
+}
+
 async function lookUpInviteChain(runtime: P2PRuntime, invite: InviteToken): Promise<void> {
   if (runtime.getSignedRecord === undefined) return;
   try {
@@ -2203,6 +2219,7 @@ export class Workspace {
     // waiting. Not at once: a lookup beside finding a device to answer slowed joining (about 0.4 s on a
     // local testnet), and nothing waits on it.
     const invite = opts.invite;
+    if (invite !== undefined) runtime.setRelayMeetings?.([{ key: inviteMeetKey(keyPairFromSeed(invite.seed).publicKey), role: 'reach' }]);
     const lookUpLater =
       invite !== undefined && invite.chain === undefined
         ? setTimeout(() => {
@@ -2285,6 +2302,8 @@ export class Workspace {
 
       await writeBundleFolder({ manifest, attestation, envelopes: [envelope] }, opts.folder);
 
+      // In: from here it meets its members as they are listed.
+      runtime.setRelayMeetings?.([]);
       const opened = await openWorkspaceLogs(runtime, manifest, consumed.key, false, opts.identitySeed);
       await revoked.follow(opened.keyDeliveryLog, rootDid);
 
@@ -2866,14 +2885,20 @@ export class Workspace {
       const reach = await this.reach(state);
       const mints = new Map<Role, boolean>();
       const live: number[] = [];
+      const meetings: RelayMeeting[] = [];
       for (const i of state.invites.values()) {
         // A path invite: this device's rank on its path, as answering one checks.
         const here = i.path === undefined || this.root ? reach : pathRank(state, this.rootDid, this.did, i.path);
         if (i.expiresAt * 1000 <= Date.now() || here < Math.max(RANK.manager, RANK[i.role])) continue;
         if (!mints.has(i.role)) mints.set(i.role, await this.mints(i.role));
-        if (mints.get(i.role)) live.push(i.expiresAt * 1000);
+        if (!mints.get(i.role)) continue;
+        live.push(i.expiresAt * 1000);
+        // Used up too: whoever claimed it comes back the same way, as a member, to be let in.
+        if (!takenBack(state, this.rootDid, i.id, i.maker)) meetings.push({ key: inviteMeetKey(publicKeyFromDid(i.key)), role: 'serve' });
       }
       this.requestHolder.logInvites = live;
+      // The newest: each is a place held at the relay.
+      this.runtime.setRelayMeetings?.(meetings.slice(-MAX_INVITE_MEETINGS));
       if (!this.closed) await this.syncRequestTopic();
     }
     if (this.publishesGrants() && answeringDevices(state, this.rootDid, this.did, MAX_ANSWERING).join(' ') !== this.answeringPublished) {

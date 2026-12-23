@@ -2,6 +2,7 @@
 
 export { createRuntime } from './runtime.ts';
 export type {
+  RelayMeeting,
   P2PRuntime,
   Log,
   Did,

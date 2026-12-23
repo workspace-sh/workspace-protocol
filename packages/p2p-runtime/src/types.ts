@@ -199,6 +199,15 @@ export interface P2PRuntime {
   setRelayPeers?(keys: Uint8Array[]): void;
 
   /**
+   * Meet devices at a relay under a key both sides know (64 hex characters),
+   * for ones that don't know each other yet: `serve` waits there for any that
+   * come, `reach` goes to one that waits. Replaces the last list. A connection
+   * it makes is offered as any other is, and has the same gate to pass.
+   * Optional; absent where the runtime has no relay client.
+   */
+  setRelayMeetings?(meetings: RelayMeeting[]): void;
+
+  /**
    * Whether this runtime replicates over relayed connections at all. False
    * makes it refuse them, including ones made for another workspace on the
    * same device, and drop the ones it has. True by default. Optional, like
@@ -473,6 +482,11 @@ export interface CreateRuntimeOptions {
   relay?: RelayOptions;
 }
 
+export interface RelayMeeting {
+  key: string;
+  role: 'serve' | 'reach';
+}
+
 export interface RelayOptions {
   /** Relays to try, in order: base URLs such as wss://relay.example. */
   urls: string[];
@@ -482,6 +496,8 @@ export interface RelayOptions {
    * Unset, the runtime meets those given to `setRelayPeers`.
    */
   peers?(): Uint8Array[];
+  /** Where to meet devices not known yet, asked each round: see `setRelayMeetings`. */
+  meetings?(): RelayMeeting[];
   /**
    * How long a device gets to connect directly before the relay is tried.
    * Default 20 s. Ends early once the swarm has found the device and a direct
