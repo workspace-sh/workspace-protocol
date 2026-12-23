@@ -269,6 +269,9 @@ async function rotate(actor: Actor, scope: KeyScope): Promise<void> {
   }
   await appendKey(actor.base, actor.signer, actor.rootDid, ref, boxes, true);
   await actor.base.update();
+  // Nothing is written under the old key: a new one the log didn't take is an error, never a quiet fallback.
+  const taken = keyRecords(await systemRecords(actor.base)).some((r) => r.id === ref.id && r.epoch === ref.epoch && scopeName(r.scope) === scopeName(scope));
+  if (!taken) throw new Error('the workspace didn’t take the new key for that scope: this device may not mint one there');
 }
 
 /**
@@ -374,7 +377,7 @@ export async function moveShared(
   if (!isWorkspacePath(opts.from) || !isWorkspacePath(opts.to) || opts.from.endsWith('/') !== opts.to.endsWith('/')) {
     throw new Error('a folder moves to a folder, a file to a file');
   }
-  const { state, ring } = await stateOf(actor);
+  const { records, state, ring } = await stateOf(actor);
   const moved = (p: string) => p === opts.from || (opts.from.endsWith('/') && p.startsWith(opts.from));
   const renamed = (p: string) => opts.to + p.slice(opts.from.length);
   const movedScopes = ring.scopes().filter((s): s is Extract<KeyScope, { kind: 'path' }> => s.kind === 'path' && moved(s.path));
@@ -385,7 +388,8 @@ export async function moveShared(
   for (const scope of movedScopes) {
     const current = ring.current(scope)!;
     const path = renamed(scope.path);
-    const ref: KeyRef = { scope: pathScope(path), epoch: current.ref.epoch, id: current.ref.id };
+    // The same key, at the next epoch of its new path's scope (a path that had keys before keeps counting up).
+    const ref: KeyRef = { scope: pathScope(path), epoch: epochOf(records, pathScope(path)) + 1, id: current.ref.id };
     let parent: { ref: KeyRef; key: Uint8Array } | null = null;
     for (const [p, k] of fresh) if (p !== path && p.endsWith('/') && pathUnder(path, p) && (parent === null || p.length > (parent.ref.scope as { path: string }).path.length)) parent = k;
     parent ??= parentKey(ring, path, except);

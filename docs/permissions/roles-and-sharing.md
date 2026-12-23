@@ -232,6 +232,10 @@ path's, or a group's.
   holders, an invocation of `/workspace/files/read/key` that any member makes,
   and only to members the log admits to that scope. A device checks that a key
   it opens hashes to the record's id, so a box can't plant another key.
+- **Epochs.** A key is minted only at the next epoch for its scope, or at the
+  newest one (two devices minting at once). The log refuses one further
+  ahead, so the next epoch is always there for a removal to take. A device
+  whose new epoch the log refuses writes nothing under the old key.
 - **Which key a writer uses.** The lowest id at the highest epoch it holds,
   so devices that minted the same epoch at once agree. Readers keep every key.
 - **Who gets the root's keys.** Every member of the whole workspace, at every
