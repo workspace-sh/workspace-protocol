@@ -47,3 +47,12 @@ namespace_id = "1001"
   [ratelimits.simple]
   limit = 120
   period = 60
+
+# How often one address may turn a meeting off (/v1/off): 10 a minute, as each
+# is kept for good.
+[[ratelimits]]
+name = "OFFS"
+namespace_id = "1002"
+  [ratelimits.simple]
+  limit = 10
+  period = 60
