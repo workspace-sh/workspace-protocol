@@ -697,10 +697,13 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const ref = readKeyRef(a.args);
         const read = readBoxes(a.args.sealedBy);
         if (ref === null || read === null) continue;
-        // Boxes the log already has for this key add nothing: devices that give a key as the log grows can
-        // give the same one at once, and a record of nothing but those is kept by no device.
-        const given = boxesGiven(records, ref);
-        const boxes = read.filter((b) => !given.has(boxName(b)));
+        // Boxes this giver already gave for this key add nothing: its devices can give the same one at once, and a
+        // record of nothing but those is kept by no device. Only its recipient can tell whether a box opens, so
+        // another giver's box for the same recipient is kept: one that opens to something else never shuts out one
+        // that opens. One box per giver (a member, with the devices it linked) bounds what anyone adds.
+        const giver = a.issuer === rootDid ? rootDid : (state.via.get(a.issuer) ?? a.issuer);
+        const given = boxesGiven(records, ref, state, rootDid);
+        const boxes = read.filter((b, i) => !given.has(`${giver}>${boxName(b)}`) && read.findIndex((c) => boxName(c) === boxName(b)) === i);
         if (boxes.length === 0 && minted === null) continue;
         if (a.held === null && a.issuer !== rootDid && !groupKeyAuthority(state, a.issuer, ref.scope, minted !== null ? RANK.editor : RANK.viewer)) continue;
         if (ref.scope.kind === 'group') {
@@ -1331,10 +1334,36 @@ function boxName(b: KeyBox): string {
   return 'to' in b ? `to:${b.to}` : `under:${b.under.id}`;
 }
 
-/** The boxes the log has for key `ref` so far, by name. */
-function boxesGiven(records: readonly SystemRecord[], ref: KeyRef): Set<string> {
+/** The boxes the log has for key `ref` so far, by giver (a member, for the devices it linked) and name. */
+function boxesGiven(records: readonly SystemRecord[], ref: KeyRef, state: Membership, rootDid: Did): Set<string> {
   const out = new Set<string>();
-  for (const r of records) if (r.t === 'key' && sameKey(r, ref)) for (const b of r.sealedBy) out.add(boxName(b));
+  for (const r of records) {
+    if (r.t !== 'key' || !sameKey(r, ref)) continue;
+    const giver = r.by === rootDid ? rootDid : (state.via.get(r.by) ?? r.by);
+    for (const b of r.sealedBy) out.add(`${giver}>${boxName(b)}`);
+  }
+  return out;
+}
+
+/**
+ * The devices that a device of `me` counts as holding key `ref` through a box
+ * `to` them, when it decides whom to give the key: a box from the root, one in
+ * the record that minted the key, or one from a giver that ranks at least as
+ * high as `me` over the key's scope. Only its recipient can open a box, so one
+ * from lower down never stops `me` giving its own; each rank gives at most once.
+ */
+export function boxedTo(records: readonly SystemRecord[], state: Membership, rootDid: Did, ref: KeyRef, me: Did): Set<Did> {
+  const rank = (did: Did) =>
+    did === rootDid ? OWNER_RANK : ref.scope.kind === 'path' ? pathRank(state, rootDid, did, ref.scope.path) : wholeRank(state, rootDid, did);
+  const mine = rank(me);
+  const out = new Set<Did>();
+  let minted = false;
+  for (const r of records) {
+    if (r.t !== 'key' || !sameKey(r, ref)) continue;
+    const counts = !minted || r.by === rootDid || r.by === me || rank(r.by) >= mine;
+    minted = true;
+    if (counts) for (const b of r.sealedBy) if ('to' in b) out.add(b.to);
+  }
   return out;
 }
 

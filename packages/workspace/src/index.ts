@@ -34,7 +34,7 @@ const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
-import { appendKey, appendManaging, asFolder, keyRecords, signedOrSelf } from './base.ts';
+import { appendKey, appendManaging, asFolder, boxedTo, keyRecords, signedOrSelf } from './base.ts';
 import { idOfLinkId, linkIdOf } from './link-id.ts';
 import {
   closesOf,
@@ -2554,10 +2554,11 @@ export class Workspace {
     if (to === this.did) return;
     await this.base.update();
     const records = await systemRecords(this.base);
-    if (membership(records).scoped.has(to)) return;
-    const boxed = rootKeysBoxed(records);
+    const state = membership(records);
+    if (state.scoped.has(to)) return;
+    const me = this.root ? this.rootDid : this.did;
     for (const { ref, key } of (await this.keyring()).all(ROOT_SCOPE)) {
-      if (boxed.get(ref.id)?.has(to)) continue;
+      if (boxedTo(records, state, this.rootDid, ref, me).has(to)) continue;
       const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
       await appendKey(this.base, signer, this.rootDid, ref, [boxTo(key, to)], false);
     }
@@ -2572,10 +2573,11 @@ export class Workspace {
   private async giveRootKeys(state: Membership): Promise<void> {
     if (state.scoped.has(state.via.get(this.did) ?? this.did) || state.removed.has(this.did)) return;
     const records = await systemRecords(this.base);
-    const boxed = rootKeysBoxed(records);
+    const me = this.root ? this.rootDid : this.did;
     const members = [...state.members].filter((d) => d !== this.did && !state.removed.has(d) && !state.scoped.has(state.via.get(d) ?? d));
     for (const { ref, key } of (await this.keyring()).all(ROOT_SCOPE)) {
-      const to = members.filter((d) => !boxed.get(ref.id)?.has(d) && this.myTurnToGive(state, records, ref.id, `to:${d}`));
+      const boxed = boxedTo(records, state, this.rootDid, ref, me);
+      const to = members.filter((d) => !boxed.has(d) && this.myTurnToGive(state, records, ref.id, `to:${d}`));
       if (to.length === 0) continue;
       if (this.closed) return;
       const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
@@ -4686,18 +4688,6 @@ export class Workspace {
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
-
-/** Who each content key of the workspace root is boxed to, by key id. */
-function rootKeysBoxed(records: readonly SystemRecord[]): Map<string, Set<Did>> {
-  const out = new Map<string, Set<Did>>();
-  for (const r of keyRecords(records)) {
-    if (r.scope.kind !== 'root') continue;
-    const to = out.get(r.id) ?? new Set<Did>();
-    out.set(r.id, to);
-    for (const b of r.sealedBy) if ('to' in b) to.add(b.to);
-  }
-  return out;
-}
 
 /**
  * This device's grant for the workspace whose root is `rootDid`, from the DHT.
