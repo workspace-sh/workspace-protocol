@@ -49,11 +49,19 @@ no Cloudflare account.
    only. A serving device that keeps its heartbeat may wait for a visitor up
    to `RELAY_SERVE_WAIT_MS`.
 
+8. **Turning a hosted meeting off.** Its host opens `/v1/off/<key>` with the
+   same query as when hosting (`pub`, `ts`, `sig`), signed under
+   `workspace relay host off\0`. The relay closes it with 4007 once done, and
+   from then on closes every `host` and `visit` of that key with 4007. There is
+   no turning it on again. Cloudflare keeps this in the meeting's lobby; the
+   plain process keeps it in `RELAY_OFF_FILE` (default `relay-off.keys`).
+
 Close codes: 4000 the other device left; 4001 a protocol error (data before
 `paired`, or a text frame); 4002 no second device arrived in time; 4003 a
 limit was reached; 4004 a device that sends heartbeats went silent; 4005
 the meeting is full, or as many as `RELAY_MAX_WAITING` (16 by default) already serve the key;
-4006 too many connections from one address (Cloudflare only, below).
+4006 too many connections from one address (Cloudflare only, below); 4007 a
+hosted meeting its host has turned off.
 
 Limits, set by environment variable (Cloudflare: `[vars]` or `--var`):
 
@@ -72,12 +80,15 @@ flood of empty frames ends a meeting like any other traffic.
 
 The plain process (`startRelayServer` in `src/node.ts`) also takes
 `maxMeetings` (default 10,000; more are refused with 503) and `maxPerAddress`
-(16 connections from one address at once; more are refused with 429), and
+(128 connections from one address at once; more are refused with 429), and
 pauses a sender while the other device's queue is over 4 MiB. Behind a
 reverse proxy, `addressHeader` names the header that carries the client's
-address; set it only if the proxy overwrites that header. These three are
-options to `startRelayServer`: `npm start` doesn't read them from the
-environment, so it runs with the defaults.
+address; set it only if the proxy overwrites that header. `npm start` reads it
+from `RELAY_ADDRESS_HEADER`; the other two are options to `startRelayServer`
+only, so it runs with their defaults.
+
+Form links turned off are kept in `RELAY_OFF_FILE`
+(`relay-off.keys`).
 
 On Cloudflare, one address may open 120 connections a minute (the `ADDRESSES`
 rate limit in `wrangler.toml`; IPv6 is counted by its /64). Over that, the

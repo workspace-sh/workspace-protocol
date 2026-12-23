@@ -149,8 +149,13 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
     request: (asker: FormAsker, met: Met) => Promise<{ header: Header; data?: Uint8Array }>,
     timeoutMs: number,
   ): Promise<{ data: Uint8Array; met: Met }> {
+    // Turned off at the relay: nothing there will ever answer it again.
+    let off = false;
+    let busy = false;
     const conn = await meetAt({
       url: link.relay,
+      onOff: () => (off = true),
+      onBusy: () => (busy = true),
       keyPair: keyPairFromSeed(seed),
       key: b4a.toString(link.meet, 'hex'),
       // A hosted meeting: only a device holding the link's key can wait there for visitors.
@@ -160,7 +165,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       maxBytes: MAX_CONNECTION_BYTES,
       ...(opts.socket ? { socket: opts.socket } : {}),
     });
-    if (!conn) throw new FormUnavailable('offline');
+    if (!conn) throw new FormUnavailable(off ? 'revoked' : busy ? 'unavailable' : 'offline');
     return new Promise<{ data: Uint8Array; met: Met }>((resolve, reject) => {
       let asked: string | null = null;
       let met: Met | null = null;

@@ -14,6 +14,9 @@ import {
   PROTOCOL_VERSION,
   deadlineFor,
   checkHostProof,
+  offKeyFrom,
+  HOST_OFF_CONTEXT,
+  addressKey,
   lobbyName,
   meetingFrom,
   meetingOf,
@@ -40,6 +43,11 @@ export interface RelayServerOptions {
    * otherwise a client can name any address it likes.
    */
   addressHeader?: string;
+  /**
+   * The hosted meetings turned off. Kept in memory when not given, so a restart forgets them until their
+   * owners' devices say so again.
+   */
+  off?: { has(key: string): boolean; add(key: string): unknown };
 }
 
 export interface RelayServer {
@@ -58,15 +66,35 @@ interface Member {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+/** New meetings one address may turn off in a minute. */
+const OFF_PER_MINUTE = 30;
+/** The most meetings this process keeps as turned off, beyond those it started with. */
+const MAX_OFF = 100_000;
+
 export async function startRelayServer(opts: RelayServerOptions = {}): Promise<RelayServer> {
   const limits: Limits = { ...DEFAULT_LIMITS, ...opts.limits };
   const maxMeetings = opts.maxMeetings ?? 10_000;
   const highWater = opts.highWaterBytes ?? 4 * 1024 * 1024;
-  const maxPerAddress = opts.maxPerAddress ?? 16;
+  // Enough for a device serving a public form's link: FORM_CONNECTIONS and FORM_POOL, and its other connections.
+  const maxPerAddress = opts.maxPerAddress ?? 128;
   const perAddress = new Map<string, number>();
   // Every connection under each key; a served key holds several meetings.
   const meetings = new Map<string, Member[]>();
   let fresh = 0;
+  const off = opts.off ?? new Set<string>();
+  // Turning off is kept for good, so how much of it one address may ask for, and how much is kept, are bounded.
+  const offAsked = new Map<string, number[]>();
+  let offKept = 0;
+  const offTooMuch = (address: string, now: number): boolean => {
+    for (const [a, times] of offAsked) if (times.at(-1)! <= now - 60_000) offAsked.delete(a);
+    const times = (offAsked.get(address) ?? []).filter((t) => t > now - 60_000);
+    if (times.length >= OFF_PER_MINUTE || offKept >= MAX_OFF) return true;
+    offAsked.set(address, [...times, now]);
+    return false;
+  };
+  /** Upgraded only to be closed with the reason, which a browser can read. */
+  const closeWith = (req: IncomingMessage, socket: Duplex, head: Buffer, code: number, reason: string) =>
+    wss.handleUpgrade(req, socket, head, (ws) => ws.close(code, reason));
   const addressOf = (req: IncomingMessage): string => {
     if (opts.addressHeader) {
       const raw = req.headers[opts.addressHeader.toLowerCase()];
@@ -119,6 +147,17 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
 
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const url = new URL(req.url ?? '/', 'http://relay');
+    const turnOff = offKeyFrom(url.pathname);
+    if (turnOff !== null) {
+      if (!off.has(turnOff) && offTooMuch(addressKey(addressOf(req)), Date.now())) return refuse(socket, 429, 'Too Many Requests');
+      void checkHostProof(url.searchParams, turnOff, Date.now(), undefined, HOST_OFF_CONTEXT).then((ok) => {
+        if (!ok) return refuse(socket, 403, 'Forbidden');
+        if (!off.has(turnOff)) offKept++;
+        off.add(turnOff);
+        closeWith(req, socket, head, CLOSE.OFF, 'turned off');
+      });
+      return;
+    }
     const at = meetingFrom(url.pathname);
     if (!at) return refuse(socket, 404, 'Not Found');
     // Pairing and serving are apart, so each has its own list under a key; hosting, apart again.
@@ -126,6 +165,7 @@ export async function startRelayServer(opts: RelayServerOptions = {}): Promise<R
     const role = at.role;
     const address = addressOf(req);
     if ((perAddress.get(address) ?? 0) >= maxPerAddress) return refuse(socket, 429, 'Too Many Requests');
+    if (at.hosted && off.has(at.key)) return closeWith(req, socket, head, CLOSE.OFF, 'turned off');
     if (at.hosted && at.role === 'serve') {
       // Proved before anything is kept for it: a host that can't sign for the meeting's key is turned away.
       void checkHostProof(url.searchParams, at.key, Date.now()).then((ok) => (ok ? accept() : refuse(socket, 403, 'Forbidden')));

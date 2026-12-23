@@ -15,7 +15,7 @@
 
 import b4a from 'b4a';
 import sodium from 'sodium-universal';
-import { hostedMeetKey, meetAt, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
+import { hostedMeetKey, meetAt, turnMeetingOff, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { didFromPublicKey, keyPairFromSeed, publicKeyFromDid } from '@workspace.sh/p2p-runtime/did';
 import { puzzles } from '@workspace.sh/p2p-runtime/puzzle';
 import { hmac } from '@noble/hashes/hmac.js';
@@ -101,13 +101,17 @@ export const SERVE_WAIT_MS = 31 * 60_000;
 /** How long a visitor the relay has paired has to finish the handshake. */
 const HANDSHAKE_MS = 15_000;
 
-/** How many connections one form link is served to at once from this device. */
-export const FORM_CONNECTIONS = 4;
+/**
+ * How many connections one form link is served to at once from this device. Enough that a single address, held
+ * to the relay's connection limit, can't keep them all: a connection that says hello and then nothing is let go
+ * after FORM_TIMINGS.requestMs, so it would take more than 150 a minute to hold this many.
+ */
+export const FORM_CONNECTIONS = 32;
 /**
  * How many connections this device's form links share, beyond one that is
  * always each link's own: a flood on one takes these, and leaves the others theirs.
  */
-export const FORM_POOL = 4;
+export const FORM_POOL = 48;
 /** New connections to one form link: this many at once, then FORM_RATE a second. */
 export const FORM_BURST = 40;
 export const FORM_RATE = 5;
@@ -219,6 +223,11 @@ export interface Sharing {
    * it can't be: nothing here answers for forms, or this device may not edit.
    */
   serveForm(recorded: RecordedForm): Promise<ServingForm | null>;
+  /**
+   * A form link that was turned off: tell the relay to meet nobody there again. True once it has. Any device
+   * that may edit can say it, from the record, so it gets there whichever of them is online.
+   */
+  turnFormOff(recorded: Pick<RecordedForm, 'host' | 'meet'>): Promise<boolean>;
   /** The value of a form link this device made, made again from its record: null when it didn't. */
   formAgain(recorded: RecordedForm): string | null;
   /** The `/ucan/revoke` of each delegation this device made in a form link's grant, as UCAN containers. */
@@ -577,6 +586,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     return { ...recorded, ...formFragment(recorded, guestSeed) };
   }
 
+  const turnFormOff = (recorded: Pick<RecordedForm, 'host' | 'meet'>): Promise<boolean> =>
+    turnMeetingOff({ url: opts.relay, keyPair: hostKeyOf(recorded), key: recorded.meet, ...(opts.socket ? { socket: opts.socket } : {}) }).catch(() => false);
+
   function formAgain(recorded: RecordedForm): string | null {
     const guestSeed = guestSeedFor(opts.seed, recorded.id);
     if (didFromPublicKey(keyPairFromSeed(guestSeed).publicKey) !== recorded.guest) return null;
@@ -646,6 +658,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           key: recorded.meet,
           role: 'host',
           timeoutMs: opts.waitMs ?? SERVE_WAIT_MS,
+          // Turned off at the relay, by this device or another: nothing more to wait for.
+          onOff: () => serving.stop(),
           handshakeMs: 10_000,
           maxBytes: MAX_CONNECTION_BYTES,
           onPaired: () => {
@@ -699,6 +713,11 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         on = false;
         tellingUntil = Math.min(recorded.expiresAt ?? Infinity, now() + TELL_REVOKED_MS);
         for (const one of served) one.end('revoked');
+        // Off at the relay too, which then tells visitors so: nobody has to stay waiting to say it. A relay
+        // that can't be told yet (offline, or from before) is answered at as before, and told later.
+        void turnFormOff(recorded).then((done) => {
+          if (done) serving.stop();
+        });
       },
       stop() {
         stopped = true;
@@ -750,6 +769,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     makeForm,
     serveForm: serveFormLink,
     formAgain,
+    turnFormOff,
     formRevocations: async ({ guest, grant, host }) => revocationsOf(grant, guest, await principalFromSeed(b4a.from(host, 'hex') as Uint8Array)),
     changed,
     moved,

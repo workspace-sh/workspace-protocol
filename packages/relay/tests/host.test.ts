@@ -5,7 +5,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 
-import { checkHostProof, HOST_MEET_CONTEXT, HOST_PROOF_CONTEXT, lobbyName } from '../src/core.ts';
+import { checkHostProof, CLOSE, HOST_MEET_CONTEXT, HOST_OFF_CONTEXT, HOST_PROOF_CONTEXT, lobbyName } from '../src/core.ts';
 import { startRelayServer } from '../src/node.ts';
 import { TEST_LIMITS } from './suite.ts';
 
@@ -15,8 +15,8 @@ async function hostKey() {
   const pair = (await webcrypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
   const pub = new Uint8Array(await webcrypto.subtle.exportKey('raw', pair.publicKey));
   const meet = hex(await webcrypto.subtle.digest('SHA-256', Buffer.concat([Buffer.from(HOST_MEET_CONTEXT), pub])));
-  const proof = async (key = meet, ts = Math.floor(Date.now() / 1000)) => {
-    const sig = await webcrypto.subtle.sign('Ed25519', pair.privateKey, Buffer.from(`${HOST_PROOF_CONTEXT}${key}\0${ts}`));
+  const proof = async (key = meet, ts = Math.floor(Date.now() / 1000), context = HOST_PROOF_CONTEXT) => {
+    const sig = await webcrypto.subtle.sign('Ed25519', pair.privateKey, Buffer.from(`${context}${key}\0${ts}`));
     return new URLSearchParams({ pub: hex(pub), ts: String(ts), sig: hex(sig) });
   };
   return { meet, proof };
@@ -80,6 +80,45 @@ describe('relay: hosted meetings', () => {
       assert.equal(await hostPaired, true);
       assert.equal(await squatterPaired, false);
       for (const w of [squatter, host, visitor]) w.close();
+    } finally {
+      await relay.close();
+    }
+  });
+});
+
+describe('relay: turned off', () => {
+  const closeCode = (url: string) =>
+    new Promise<number>((r) => {
+      const w = new WebSocket(url);
+      const t = setTimeout(() => r(0), 500);
+      w.addEventListener('close', (e) => (clearTimeout(t), r(e.code)));
+    });
+
+  it('turns a meeting off for good, only for who holds its key', async () => {
+    const relay = await startRelayServer({ limits: TEST_LIMITS, maxPerAddress: 1000 });
+    try {
+      const h = await hostKey();
+      const host = `${relay.url}/v1/host/${h.meet}?${await h.proof()}`;
+      // A hosting proof doesn't turn anything off.
+      assert.notEqual(await closeCode(`${relay.url}/v1/off/${h.meet}?${await h.proof()}`), CLOSE.OFF);
+      const off = `${relay.url}/v1/off/${h.meet}?${await h.proof(h.meet, Math.floor(Date.now() / 1000), HOST_OFF_CONTEXT)}`;
+      assert.equal(await closeCode(off), CLOSE.OFF);
+      assert.equal(await closeCode(host), CLOSE.OFF);
+      assert.equal(await closeCode(`${relay.url}/v1/visit/${h.meet}`), CLOSE.OFF);
+    } finally {
+      await relay.close();
+    }
+  });
+
+  it('takes only so many turn-offs a minute from one address', async () => {
+    const relay = await startRelayServer({ limits: TEST_LIMITS, maxPerAddress: 1000 });
+    try {
+      let refused = 0;
+      for (let i = 0; i < 40; i++) {
+        const h = await hostKey();
+        if ((await closeCode(`${relay.url}/v1/off/${h.meet}?${await h.proof(h.meet, Math.floor(Date.now() / 1000), HOST_OFF_CONTEXT)}`)) !== CLOSE.OFF) refused++;
+      }
+      assert.equal(refused, 10);
     } finally {
       await relay.close();
     }
