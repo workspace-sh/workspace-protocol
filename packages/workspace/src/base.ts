@@ -105,6 +105,20 @@ export const isRole = (v: unknown): v is Role => ROLES.includes(v as Role);
 export const RANK: Record<Role, number> = { viewer: 0, editor: 1, manager: 2, admin: 3 };
 export const OWNER_RANK = 4;
 
+/** What a share record covers. */
+export type LinkScope = { kind: 'file' | 'folder'; path: string; also?: readonly string[] };
+
+/** A link's path as access is asked of it: a folder's ends "/". */
+export const linkPath = (scope: LinkScope): string => (scope.kind === 'folder' ? asFolder(scope.path) : scope.path);
+
+/** The rank `did` has on everything a link covers: its path, and each other (a document's pictures). */
+export function rankOnAll(state: Membership, rootDid: Did, did: Did, scope: LinkScope): number {
+  return Math.min(...[linkPath(scope), ...(scope.also ?? [])].map((p) => pathRank(state, rootDid, did, p)));
+}
+
+/** What it takes on a link's path to serve it, and so to hold its key: to view it for a view link, else to edit it. */
+export const servingRank = (access: 'view' | 'edit' | 'form'): number => (access === 'view' ? RANK.viewer : RANK.editor);
+
 /**
  * The role a grant gives, from the commands its delegations carry (the
  * portable-bootstrap's ROLE_COMMANDS, read back): null for a set no role has.
@@ -421,6 +435,15 @@ async function certifies(cert: unknown, person: Did, did: Did): Promise<boolean>
   }
 }
 
+
+/** A record's path, written as paths are, or null where it isn't one inside the workspace. */
+function sharedPath(path: string): string | null {
+  try {
+    return cleanPath(path) || null;
+  } catch {
+    return null;
+  }
+}
 
 function parse(body: Uint8Array): Record<string, unknown> | null {
   try {
@@ -1002,42 +1025,48 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
           // The Owner's own device (the base's first writer) signs as itself, on the root's grant, and isn't a recorded member.
           if (node.from !== baseKey() && shared.some((p) => pathRank(state, rootDid, a.issuer, p) < RANK.editor)) continue;
           const last = [...records].reverse().find((r) => (r.t === 'share' || r.t === 'unshare') && r.id === share.id);
-          // A form's key is sealed only to the Owner, the device saying so, and those who may edit its table.
-          const hostBoxesFor = (boxes: readonly KeyBox[], path: string, issuer: Did): KeyBox[] => {
+        // A link's key is sealed only to the Owner, the device saying so, and those who may serve it: who may
+        // view its path for a view link, who may edit it for an edit link or a form.
+        const hostBoxesFor = (boxes: readonly KeyBox[], scope: LinkScope, issuer: Did): KeyBox[] => {
             const by = state.via.get(issuer) ?? issuer;
-            return boxes.flatMap((b) => ('to' in b && (b.to === rootDid || b.to === issuer || (!state.removed.has(b.to) && pathRank(state, rootDid, b.to, path) >= RANK.editor)) ? [{ to: b.to, box: b.box, by }] : []));
+          const need = servingRank(share.access);
+          return boxes.flatMap((b) => ('to' in b && (b.to === rootDid || b.to === issuer || (!state.removed.has(b.to) && rankOnAll(state, rootDid, b.to, scope) >= need)) ? [{ to: b.to, box: b.box, by }] : []));
           };
-          if (share.access === 'form' || (last?.t === 'share' && last.access === 'form')) {
-            // A form link is public and stays what it was made as. Any member may say where its table
-            // went; nobody turns it back on, or turns it into another kind of link.
+        {
+          // A link stays what it was made as. Any member who may edit there may say where its files went and
+          // give its key on; nobody turns it back on, or turns it into another kind of link.
             if (last === undefined) {
               // First recorded by whoever made it: a device that missed that record doesn't take a later one for it.
               // A link's key, meeting and grant are its own: none may be copied into a second link, whose end
               // would end the first one too.
               const taken = records.some((r) => r.t === 'share' && (r.hostDid === share.hostDid || r.meet === share.meet));
               const meets = share.meet === b4a.toString(formMeetOf(publicKeyFromDid(share.hostDid!)), 'hex');
-              if (!taken && meets && (await grantedBy(share.grant!, share.hostDid!, share.guest, share.id))) {
-                await record({ t: 'share', ...share, hostBoxes: hostBoxesFor(share.hostBoxes!, share.scope.path, a.issuer), madeBy: a.issuer, cid: a.cid });
+            // A form's grant comes from the link's own key; a link to files, from the member who made it.
+            if (!taken && meets && (share.access !== 'form' || (await grantedBy(share.grant!, share.hostDid!, share.guest, share.id)))) {
+              await record({ t: 'share', ...share, hostBoxes: hostBoxesFor(share.hostBoxes!, share.scope, a.issuer), madeBy: a.issuer, cid: a.cid });
               }
             }
-            else if (last.t === 'share' && sameForm(last, share) && (node.from === baseKey() || pathRank(state, rootDid, a.issuer, last.scope.path) >= RANK.editor)) {
+          else if (last.t === 'share' && sameLink(last, share) && (node.from === baseKey() || pathRank(state, rootDid, a.issuer, linkPath(last.scope)) >= RANK.editor)) {
               // Said by someone who may edit the table where it was: where it is now, and who else holds its key
               // (an editor who came later is given it).
-              const hostBoxes = hostBoxesOf(last.hostBoxes ?? [], hostBoxesFor(share.hostBoxes ?? [], share.scope.path, a.issuer));
-              if (last.scope.path !== share.scope.path || hostBoxes.length > (last.hostBoxes?.length ?? 0)) {
-                await record({ ...last, scope: { ...last.scope, path: share.scope.path }, hostBoxes, updatedAt: share.updatedAt, cid: a.cid });
+            // Only a form is followed to where its table went: what a link to files covers is what it was made
+            // with. Who may be given its key is asked of everything it covers.
+            const scope = last.access === 'form' ? { ...last.scope, path: share.scope.path } : last.scope;
+            const hostBoxes = hostBoxesOf(last.hostBoxes ?? [], hostBoxesFor(share.hostBoxes ?? [], scope, a.issuer));
+            if (last.scope.path !== scope.path || hostBoxes.length > (last.hostBoxes?.length ?? 0)) {
+              await record({ ...last, scope, hostBoxes, updatedAt: share.updatedAt, cid: a.cid });
               }
             }
-            continue;
           }
-          await record({ t: 'share', ...share, madeBy: a.issuer, cid: a.cid });
         } else if (v.t === 'unshare' && !node.optimistic) {
           const a = await authorisedOnce(v, SHARE);
           if (a === null || typeof a.args.share !== 'string' || typeof a.args.updatedAt !== 'number') continue;
           const made = [...records].reverse().find((r) => r.t === 'share' && r.id === a.args.share);
-          // Only whoever made the share, or the workspace's root, takes it back. A form link also by a Manager of
-          // its table: whoever can take someone's editing away can end the link whose key they still hold.
-          const manages = made?.t === 'share' && made.access === 'form' && (node.from === baseKey() || pathRank(state, rootDid, a.issuer, made.scope.path) >= RANK.manager);
+        // Only whoever made the share, the workspace's root, or a Manager of its path takes it back: whoever can
+        // take someone's access away can end the link whose key they still hold.
+        // A Manager of everything it covers, and of everywhere it has been: moving a link gives nobody the right.
+        const had = records.filter((r): r is Extract<SystemRecord, { t: 'share' }> => r.t === 'share' && r.id === a.args.share);
+        const manages = had.length > 0 && (node.from === baseKey() || had.every((r) => rankOnAll(state, rootDid, a.issuer, r.scope) >= RANK.manager));
           if (!made || (made.t === 'share' && made.madeBy !== a.issuer && a.issuer !== rootDid && !manages)) continue;
           const revocations = Array.isArray(a.args.revoke) ? a.args.revoke.filter((r): r is string => typeof r === 'string') : [];
           await record({ t: 'unshare', id: a.args.share, updatedAt: a.args.updatedAt, madeBy: a.issuer, cid: a.cid, revocations });
@@ -1453,10 +1482,10 @@ async function delegatedBy(membership: string, by: Did, did: Did, rootDid: Did):
 type ShareFields = Omit<Extract<SystemRecord, { t: 'share' }>, 't' | 'madeBy' | 'cid'>;
 
 /** Whether two records are of one form link, wherever its table is. */
-function sameForm(a: ShareFields, b: ShareFields): boolean {
+function sameLink(a: ShareFields, b: ShareFields): boolean {
   return (
-    a.access === 'form' &&
-    b.access === 'form' &&
+    a.access === b.access &&
+    a.scope.kind === b.scope.kind &&
     a.scope.view === b.scope.view &&
     a.guest === b.guest &&
     a.expiresAt === b.expiresAt &&
@@ -1521,26 +1550,21 @@ function parseShare(args: Record<string, unknown> | undefined): ShareFields | nu
   const meetKey = typeof meet === 'string' && /^[0-9a-f]{64}$/.test(meet) ? meet : undefined;
   // The guest's grant, so the device that made the link can send it again: useless without the guest's key.
   const grantText = typeof grant === 'string' && grant.length <= 16_384 && /^[A-Za-z0-9+/]*={0,2}$/.test(grant) ? grant : undefined;
+  // Every link has a key of its own (workspace-protocol#213): those who may serve it hold its seed, sealed to
+  // their devices. Never the seed itself: a Viewer reads this record too. One without all of this is from
+  // before links had keys, and is no link now.
+  const boxes = readBoxes(hostBoxes);
+  if (meetKey === undefined || grantText === undefined || !isDid(hostDid) || boxes === null || !boxes.every((b) => 'to' in b)) return null;
+  const path = sharedPath(sc.path);
+  const others = also?.map(sharedPath);
+  if (path === null || others?.includes(null)) return null;
+  const keyed = { id: share, access: access as 'view' | 'edit' | 'form', expiresAt, guest, updatedAt, meet: meetKey, grant: grantText, hostDid, hostBoxes: hostBoxesOf([], boxes) };
   if (access === 'form') {
     const view = (sc as { view?: unknown }).view;
-    // Every member serves it from the record alone, so one without all of this is not a form link.
-    if (sc.kind !== 'file' || !isTablePath(sc.path) || typeof view !== 'string' || view === '' || view.length > 256) return null;
-    // Its host key (workspace-protocol#213): who may answer the form holds its seed, sealed to their devices.
-    // Never the seed itself: a Viewer reads this record too.
-    const boxes = readBoxes(hostBoxes);
-    if (meetKey === undefined || grantText === undefined || !isDid(hostDid) || boxes === null || !boxes.every((b) => 'to' in b)) return null;
-    return { id: share, scope: { kind: 'file', path: sc.path, view }, access, expiresAt, guest, updatedAt, meet: meetKey, grant: grantText, hostDid, hostBoxes: hostBoxesOf([], boxes) };
+    if (sc.kind !== 'file' || !isTablePath(path) || typeof view !== 'string' || view === '' || view.length > 256) return null;
+    return { ...keyed, scope: { kind: 'file', path, view } };
   }
-  return {
-    id: share,
-    scope: { kind: sc.kind, path: sc.path, ...(also ? { also } : {}) },
-    access,
-    expiresAt,
-    guest,
-    updatedAt,
-    ...(meetKey ? { meet: meetKey } : {}),
-    ...(grantText ? { grant: grantText } : {}),
-  };
+  return { ...keyed, scope: { kind: sc.kind, path, ...(others ? { also: others as string[] } : {}) } };
 }
 
 /**

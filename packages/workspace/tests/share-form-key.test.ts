@@ -23,6 +23,7 @@ const ROOT = new Uint8Array(32).fill(91);
 const VIEWER = new Uint8Array(32).fill(92);
 const EDITOR = new Uint8Array(32).fill(93);
 const HOST = new Uint8Array(32).fill(94);
+const MINE = new Uint8Array(32).fill(96);
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 const runtimeIn = (dir: string) => (opts: CreateRuntimeOptions) => createRuntime({ ...opts, storage: dir });
 
@@ -65,7 +66,7 @@ test('only devices that may edit hold a form link’s key, later editors include
 
   await until('the viewer to see the link', async () => (await keyOn(viewer)) !== undefined);
   assert.equal((await keyOn(viewer))?.host, undefined);
-  assert.deepEqual(await viewer.formsTurnedOff(), []);
+  assert.deepEqual(await viewer.linksTurnedOff(), []);
 
   // Joins after the link was made, and so is in no box yet.
   const editor = await join_('editor', EDITOR, 'editor');
@@ -105,10 +106,10 @@ test('an editor of another folder can’t copy a form link, move it to its own t
   await recordShare(b.base, await b.asDevice(), b.rootDid, { ...fields, id: 'copy', scope: { ...fields.scope, path: 'B/x.table' }, expiresAt: 1, updatedAt: 2 });
   await recordShare(b.base, await b.asDevice(), b.rootDid, { ...fields, scope: { ...fields.scope, path: 'B/x.table' }, updatedAt: 3 });
   // Something of its own that the Owner does take, so the two above have certainly arrived before it.
-  await recordShare(b.base, await b.asDevice(), b.rootDid, { id: 'mine', scope: { kind: 'file', path: 'B/note.md' }, access: 'view', expiresAt: null, guest, updatedAt: 4 });
+  await recordShare(b.base, await b.asDevice(), b.rootDid, { id: 'mine', scope: { kind: 'file', path: 'B/note.md' }, access: 'view', expiresAt: null, guest, updatedAt: 4, meet: hex(formMeetOf(keyPairFromSeed(MINE).publicKey)), grant: 'AAAA', hostDid: didFromSeed(MINE), hostBoxes: [{ to: b.did, box: 'AAAA' }] });
   await until('the Owner to have it all', async () => (await linkOn(owner, 'mine')) !== undefined);
   assert.equal(await linkOn(owner, 'copy'), undefined);
-  assert.deepEqual(await owner.formsTurnedOff(), []);
+  assert.deepEqual(await owner.linksTurnedOff(), []);
   assert.equal((await linkOn(owner))?.path, 'Intake.table');
   await new Promise((r) => setTimeout(r, 2_000));
   assert.equal((await linkOn(other))?.host, undefined);

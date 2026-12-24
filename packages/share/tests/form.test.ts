@@ -636,7 +636,7 @@ test('a flooded link stays slow for itself alone: others are answered, files too
 test('any member that edits can tell the relay a link is off, and then nobody holding its key answers it', async () => {
   const { t, made } = await published();
   const ben = await member(BEN, t.host);
-  assert.equal(await ben.turnFormOff(made), true);
+  assert.equal(await ben.turnLinkOff(made), true);
   await assert.rejects(openForm(made.fragment, opts), fails('revoked'));
 });
 

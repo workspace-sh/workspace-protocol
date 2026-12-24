@@ -18,13 +18,11 @@ import './sodium-browser.ts';
 import b4a from 'b4a';
 import Protomux from 'protomux';
 import c from 'compact-encoding';
-import { meet, meetAt, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
-import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
-import type { Did } from '@workspace.sh/ucan-boundary';
+import { meetAt, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
+import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
 
-import { SHARE_EDIT, SHARE_READ, guestRequest, readGuestGrant } from './grant.ts';
-import { decodeShareLink, type ShareLink } from './link.ts';
-import { checkMember } from './member.ts';
+import { guestRequest, readGuestGrant } from './grant.ts';
+import { decodeShareLink, EarlierLinkError, type ShareLink } from './link.ts';
 import { CHUNK, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
 
 /** The files a share holds, in the shape of the .table library's TableFs. */
@@ -80,14 +78,6 @@ export interface ConnectOptions {
   timeoutMs?: number;
   /** How long to look for it again after the connection drops. */
   reconnectMs?: number;
-  /**
-   * Only take a device that proves it is a member of the link's workspace
-   * (member.ts); on unless set to false. Without it, whoever knows the link's
-   * meeting key, the relay's operator say, can answer in a member's place,
-   * show the guest files of its own making and take what it writes
-   * (docs/network/live-share.md, "Who answers").
-   */
-  requireMember?: boolean;
   socket?: RelaySocketFactory;
   now?: () => number;
 }
@@ -105,9 +95,6 @@ const WORDS: Record<ClosedReason, string> = {
   revoked: 'This link was turned off.',
 };
 
-/** A link lets one person in, and someone already is. */
-const IN_USE = 'This link is already open somewhere else. A link opens for one person at a time: close it there, or ask for a link of your own.';
-
 /** A file written only to be renamed over another: the .table library's `name.tmp`. */
 function isStaging(path: string): boolean {
   return path.endsWith('.tmp');
@@ -119,7 +106,8 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   try {
     link = typeof share === 'string' ? decodeShareLink(share) : share;
   } catch (error) {
-    throw new ShareUnavailable('unreadable', (error as Error).message);
+    // Said as a link that has stopped working, which is what it is to its holder.
+    throw new ShareUnavailable(error instanceof EarlierLinkError ? 'revoked' : 'unreadable', (error as Error).message);
   }
   const now = opts.now ?? Date.now;
   const ends = () => link.expiresAt ?? null;
@@ -143,41 +131,26 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
   // version, and keeps both when another was saved in between.
   const seen = new Map<string, Uint8Array>();
 
-  /** Whether the device on the other end proved it is a member that may do what this link gives. */
-  async function isMember(key: Uint8Array, proof: Uint8Array): Promise<boolean> {
-    try {
-      if (link.grant === undefined) return false;
-      const { rootDid, access: given } = await readGuestGrant(link.grant, link.guestSeed);
-      const cmd = given === 'edit' ? SHARE_EDIT : SHARE_READ;
-      return (await checkMember(proof, { peer: didFromPublicKey(key) as Did, rootDid, cmd, now: now() })).ok;
-    } catch {
-      return false;
-    }
-  }
-
   /** Meet the sharing device and present the grant; resolves once it is ready. */
   async function open(timeoutMs: number): Promise<Session> {
-    let full = false;
-    // A link with a meeting key is served by any member that holds it (workspace#1088):
-    // the guest reaches whichever is there. Without one, only the sharing device.
-    const conn = link.meet
-      ? await meetAt({
-          url: link.relay,
-          keyPair,
-          key: b4a.toString(link.meet, 'hex'),
-          role: 'reach',
-          timeoutMs,
-          ...(opts.socket ? { socket: opts.socket } : {}),
-        })
-      : await meet({
-          url: link.relay,
-          keyPair,
-          remotePublicKey: link.sharer,
-          timeoutMs,
-          onFull: () => (full = true),
-          ...(opts.socket ? { socket: opts.socket } : {}),
-        });
-    if (!conn) throw full ? new ShareUnavailable('in-use', IN_USE) : new ShareUnavailable('offline', WORDS.offline);
+    // Any member holding the link's key serves it (workspace#1088): the guest reaches whichever is there.
+    let off = false;
+    const conn = await meetAt({
+      url: link.relay,
+      keyPair,
+      key: b4a.toString(link.meet, 'hex'),
+      role: 'visit',
+      timeoutMs,
+      // Turned off at the relay: nothing there will ever answer it again.
+      onOff: () => (off = true),
+      ...(opts.socket ? { socket: opts.socket } : {}),
+    });
+    if (!conn) throw off ? new ShareUnavailable('revoked', WORDS.revoked) : new ShareUnavailable('offline', WORDS.offline);
+    // Only a member holding the link's key is answering, as the handshake proves; nothing is sent to anyone else.
+    if (!b4a.equals(conn.remotePublicKey, link.hostKey)) {
+      conn.destroy();
+      throw new ShareUnavailable('offline', WORDS.offline);
+    }
     return new Promise<Session>((resolve, reject) => {
       let ready = false;
       let told: ClosedReason | null = null;
@@ -192,10 +165,7 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
         pending: new Map(),
         send: (header, data) => message.send(frame(header, data)),
       };
-      // What arrives while the device's proof is being checked waits for it.
-      let held: Uint8Array[] | null = null;
       const receive = (bytes: Uint8Array) => {
-        if (held) return void held.push(b4a.from(bytes));
         let header: Header;
         let data: Uint8Array;
         try {
@@ -220,23 +190,12 @@ export async function connect(share: string | ShareLink, opts: ConnectOptions = 
           return;
         }
         if (header.t === 'ready' && !ready) {
-          const begin = () => {
-            ready = true;
-            if (header.access === 'view' || header.access === 'edit') access = header.access;
-            resolve(session);
-          };
-          // A link with no meeting key is met under the sharing device's own, which proves it.
-          if (opts.requireMember === false || !link.meet) return begin();
-          const since: Uint8Array[] = (held = []);
-          void isMember(conn.remotePublicKey, new Uint8Array(data)).then((ok) => {
-            held = null;
-            if (!ok) return conn.destroy();
-            begin();
-            for (const later of since) receive(later);
-          });
+          ready = true;
+          if (header.access === 'view' || header.access === 'edit') access = header.access;
+          resolve(session);
           return;
         }
-        // Nothing but a refusal comes before `ready`, and a device that hasn't proved itself isn't believed on files.
+        // Nothing but a refusal comes before `ready`.
         if (!ready && header.t !== 'closed') return;
         if (header.t === 'closed') {
           told = (['offline', 'expired', 'revoked'] as const).find((r) => r === header.reason) ?? 'revoked';

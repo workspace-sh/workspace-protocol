@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { KNOWN_RELAYS, ShareScope, cleanPath, decodeShareLink, encodeShareLink, meetOf, shareUrl } from '../src/share/index.ts';
+import { KNOWN_RELAYS, ShareScope, cleanPath, decodeShareLink, encodeShareLink, formMeetOf, shareUrl } from '../src/share/index.ts';
 
-// What a short link carries (workspace-protocol#197): the relay, the sharing device's key, the guest's seed and the share's id.
+// What a short link carries (workspace-protocol#197): the relay, the link's own key, the guest's seed and the share's id.
 const link = {
   relay: 'wss://relay.example',
-  sharer: new Uint8Array(32).fill(1),
+  hostKey: new Uint8Array(32).fill(1),
   guestSeed: new Uint8Array(32).fill(2),
   id: 'ab'.repeat(16),
 };
@@ -14,11 +14,11 @@ const link = {
 test('a share link reads back as it was written, from any of its forms, and leaves out what comes over the connection', () => {
   const value = encodeShareLink(link);
   assert.match(value, /^[ybndrfg8ejkmcpqxot1uwisza345h769]+$/);
-  for (const form of [value, `share=${value}`, `#share=${value}&doc=notes/a.md`, shareUrl('https://web.example/', { ...link, meet: meetOf(link.guestSeed) })]) {
+  for (const form of [value, `share=${value}`, `#share=${value}&doc=notes/a.md`, shareUrl('https://web.example/', { ...link, meet: formMeetOf(link.hostKey) })]) {
     const back = decodeShareLink(form);
     assert.deepEqual(
-      { relay: back.relay, sharer: [...back.sharer], guestSeed: [...back.guestSeed], id: back.id, meet: [...back.meet] },
-      { relay: link.relay, sharer: [...link.sharer], guestSeed: [...link.guestSeed], id: link.id, meet: [...meetOf(link.guestSeed)] },
+      { relay: back.relay, hostKey: [...back.hostKey], guestSeed: [...back.guestSeed], id: back.id, meet: [...back.meet] },
+      { relay: link.relay, hostKey: [...link.hostKey], guestSeed: [...link.guestSeed], id: link.id, meet: [...formMeetOf(link.hostKey)] },
     );
     assert.equal(back.grant, undefined);
     assert.equal(back.paths, undefined);
