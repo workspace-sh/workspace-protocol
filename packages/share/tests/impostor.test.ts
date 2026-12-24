@@ -132,3 +132,24 @@ test('a Viewer’s device answers a view link it holds, and not an edit link', a
   await assert.rejects(connect(edit.fragment, { timeoutMs: 3_000 }), offline);
   assert.equal(decodeShareLink(edit.fragment).access, undefined);
 });
+
+test('a device waits for a link’s guest only while it has what the link covers', async () => {
+  const maker = await sharing();
+  const view = await maker.share({ paths: ['plan.md'], access: 'view', expiresAt: null });
+  await maker.close();
+
+  let here = false;
+  const { ucan } = await createEnvelope({ did: didFromSeed(new Uint8Array(32).fill(6)), resource: 'workspace://v1/test', key: new Uint8Array(32).fill(9), role: 'editor' }, await principalFromSeed(ROOT));
+  const other = await startSharing({ seed: new Uint8Array(32).fill(6), rootDid, membership: () => ucan, relay: relay.url, fs: { ...real, list: async () => null, size: async () => (here ? 4 : null) } });
+  after(() => other.close());
+  other.serve(record(view));
+  // Still syncing: nothing is offered, rather than an empty share.
+  await assert.rejects(connect(view.fragment, { timeoutMs: 3_000 }), offline);
+  here = true;
+  const files = await connect(view.fragment, { timeoutMs: 8_000 });
+  assert.equal(await files.fs.readText('plan.md'), 'real');
+  files.close();
+  here = false;
+  await new Promise((r) => setTimeout(r, 6_000));
+  await assert.rejects(connect(view.fragment, { timeoutMs: 3_000 }), offline, 'and it stops when the file goes');
+});
