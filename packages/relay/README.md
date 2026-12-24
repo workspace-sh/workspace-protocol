@@ -93,10 +93,12 @@ Form links turned off are kept in `RELAY_OFF_FILE`
 On Cloudflare, one address may open 120 connections a minute (the `ADDRESSES`
 rate limit in `wrangler.toml`; IPv6 is counted by its /64). Over that, the
 connection is closed with 4006 before it reaches a Durable Object, so one
-client stuck in a loop can't use up the day's requests. Cloudflare keeps the
-count, in each of its locations and for the minute only; the relay stores
-nothing of the address. `RELAY_ADDRESS_CAP=off` turns it off. It slows one
-address down; it doesn't stop many addresses acting together.
+client stuck in a loop can't use up the day's requests. One address may also
+turn off 10 hosted meetings a minute (`OFFS`). Cloudflare keeps both counts,
+under the address (or its /64), separately in each of its locations. The limits
+are approximate, and its documentation doesn't say when a count is deleted. The
+relay itself stores nothing of the address. `RELAY_ADDRESS_CAP=off` turns both
+off. They slow one address down; they don't stop many addresses acting together.
 
 ## What the relay can and cannot see
 
@@ -107,18 +109,36 @@ does not trust. That holds only if devices do their part:
   Noise secret stream) and check the other device's key. The relay passes
   bytes; it does not authenticate anyone.
 - **The relay sees metadata:** both devices' IP addresses, when they meet,
-  how long for and how many bytes. Its host (Cloudflare, or a VPS provider)
-  can see the same.
+  how long for and how many bytes, with whatever headers the client sends (a
+  browser's user agent). Its host (Cloudflare, or a VPS provider) can see the
+  same.
 - **The meeting key is not a secret worth protecting, and should not be
   stable.** Whoever knows it can take a place in the meeting before the real
   device and so block it, though not read it. A key reused across meetings
-  lets the relay link them, so devices should derive a fresh key per meeting.
-  How devices derive and exchange keys is not settled yet.
+  lets the relay link them. Two devices derive theirs from both their keys, and
+  it changes every hour. A share or form link's key stays the same for as long
+  as the link does, so the relay can tell which connections belong to one link,
+  though not what the link opens.
 - **The relay stores nothing it relays.** The Cloudflare adapter keeps
-  per-connection counters in memory and in the socket attachment, and, for
-  a served key, which of its meetings are waiting and since when. That entry
-  goes when the meeting pairs or ends, and in any case soon after the wait
-  limit.
+  per-connection counters in memory and in the socket attachment. For a served
+  key, its Durable Objects store which meetings are waiting, each one's role
+  and since when, and, while a meeting lasts, the key it is under. The waiting
+  entry goes when the meeting pairs or ends, and in any case soon after the
+  wait limit; the meeting's own goes when it ends. That a hosted meeting was
+  turned off is kept for good. None of these holds an address.
+- **Deleted entries may be recoverable for 30 days.** Cloudflare can restore a
+  SQLite-backed Durable Object to any point in the
+  [past 30 days](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api),
+  so an entry the relay has deleted should not be taken as gone before then.
+- **The Cloudflare adapter writes no logs.** `wrangler.toml` turns Workers Logs
+  off (`[observability]`). A deployment with them on would record each request's
+  address and headers, and its URL, which has the meeting key in it; Cloudflare
+  keeps those [up to 7 days](https://developers.cloudflare.com/workers/observability/logs/workers-logs/#limits).
+  Cloudflare's own metrics and its processing of the traffic are apart from this
+  setting.
+- **The plain process** holds addresses in memory only, to count connections,
+  and writes one line when it starts. A reverse proxy in front of it may keep
+  logs of its own.
 - **What the Cloudflare adapter counts.** Sums for each day, kept 31 days, and
   since it began: connections by how they ended, how many met, how long, and
   how many bytes. While a connection is open it also has an entry under a
@@ -128,11 +148,12 @@ does not trust. That holds only if devices do their part:
 
 ## Known gaps
 
-- Anyone can open meetings. There is no authentication and no Origin check,
-  so a public deployment can be used as a general-purpose pipe. The
-  Cloudflare adapter has no per-address cap yet, so strangers can drive its
-  cost up; on the free plan that stops the service rather than adding to the
-  bill.
+- Anyone can open meetings. Only hosting a meeting and turning it off need
+  proof (`/v1/host`, `/v1/off`); nothing else is authenticated, and there is no
+  Origin check, so a public deployment can be used as a general-purpose pipe.
+  On Cloudflare each address is capped (above), but many addresses together can
+  still drive its cost up; on the free plan that stops the service rather than
+  adding to the bill.
 - The Cloudflare adapter has no backpressure: a fast sender towards a slow
   device queues in the Durable Object's memory until the object is reset.
 - Local workerd delivers a server's close frame at once but closes the TCP

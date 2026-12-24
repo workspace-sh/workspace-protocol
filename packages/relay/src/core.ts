@@ -70,7 +70,8 @@ export const CLOSE = {
  * What one address is counted under when the relay caps how often it may
  * connect: an IPv4 address as it is, an IPv6 address by its first 64 bits,
  * since one home or phone is handed a whole /64 and could change the rest at
- * will. Nothing is kept of it: the count lives only as long as its window.
+ * will. Neither adapter stores it: the count is Cloudflare's own, or in the
+ * plain process's memory.
  */
 export function addressKey(address: string): string {
   const ip = address.trim().toLowerCase();
