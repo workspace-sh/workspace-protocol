@@ -234,7 +234,7 @@ test('a guest key gets the share protocol only, never replication', async () => 
   const share = await s.share({ paths: ['notes'], access: 'view', expiresAt: null });
   const link = decodeShareLink(share.fragment);
   // Where the link says its members wait for its guest.
-  const conn = await meetAt({ url: link.relay, keyPair: keyPairFromSeed(link.guestSeed), key: b4a.toString(link.meet!, 'hex'), role: 'reach', timeoutMs: 8_000 });
+  const conn = await meetAt({ url: link.relay, keyPair: keyPairFromSeed(link.guestSeed), key: b4a.toString(link.meet!, 'hex'), role: 'visit', timeoutMs: 8_000 });
   assert.ok(conn);
   const mux = Protomux.from(conn);
   const opened: string[] = [];

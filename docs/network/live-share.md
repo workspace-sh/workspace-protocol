@@ -46,11 +46,11 @@ workspace's other devices.
 invite's seed is (workspace-protocol#197), and holds only what the guest
 needs to reach the share:
 
-- a version (2) and a kind: files (0) or a form (2; kind 1, which named the
-  workspace's root, is no longer read);
+- a version (2) and a kind: files (3) or a form (2). Kind 0, a link to files
+  that named the sharing device, and kind 1, which named the workspace's root,
+  are no longer read; a page given one says the link no longer works;
 - the relay: its number among the relays every app knows, else its address;
-- the sharing device's public key, for files; the link's own host key, for a
-  form (below);
+- the link's own public key, made for this one link ([Meeting](#meeting));
 - a key seed made for this share's guest;
 - the share's id, 16 bytes.
 
@@ -59,9 +59,9 @@ address in front, under 200. Read back, a link must spell its bytes exactly:
 a character added, dropped or changed is not the same link.
 
 What the link no longer carries comes over the relay connection. The meeting
-key (32 bytes where any member waits for this guest at the relay) is
-`SHA-256("workspace share meet\0" ‖ guest seed)`, recorded with the share, so
-both ends derive it. Once met, a guest without its grant sends `link?`. The
+key (32 bytes where any member waits for this guest at the relay) is the
+hosted meeting of the link's key, `SHA-256("workspace form host\0" ‖ link key)`,
+recorded with the share, so both ends derive it. Once met, a guest without its grant sends `link?`. The
 device serving the link answers `link` only to the guest's own key, which the
 connection proves, with:
 
@@ -86,26 +86,41 @@ it gives.
 A browser cannot open UDP, so it cannot hole-punch. Both sides use the relay
 devices already fall back to:
 
-1. The meeting key is the link's own (`meet`), kept in the workspace's
-   record of the share, so every member knows where to wait. A link made
-   before it had one meets the sharing device alone, under a Diffie-Hellman
-   exchange between the guest key and that device's key.
-2. Every member online keeps connections waiting at the relay under that key
-   for each share on record that is on (the device that made it, and every
-   other member, which reads the record every 15 s), and opens the next when
-   one is taken, ends, or the relay lets a wait go. A wait lasts up to
-   30 minutes at the relay while the device keeps its heartbeat, a `ping`
-   every 20 s (`serveWaitMs` in the relay, `SERVE_WAIT_MS` in
-   `@workspace.sh/share`). A device whose membership can't prove what a link
-   gives doesn't wait for it, and asks again every minute.
-3. The browser opens a WebSocket under the same key (`/v1/reach`), and the
-   relay pairs it with one member that is waiting.
+1. Each link has a key of its own. Its secret half is kept in the workspace's
+   record of the share, sealed to the devices that may serve it and to no
+   other: for a view link, whoever may view what it covers; for an edit link
+   or a form, whoever may edit it. A member who joins or is given access
+   later is given it by a device that may edit.
+2. Those devices keep connections waiting at the relay, at the key's hosted
+   meeting (`/v1/host`), which the relay lets them do only with proof of the
+   key. Each opens the next wait when one is taken, ends, or the relay lets it
+   go. A wait lasts up to 30 minutes while the device keeps its heartbeat, a
+   `ping` every 20 s (`serveWaitMs` in the relay, `SERVE_WAIT_MS` in
+   `@workspace.sh/share`).
+3. The browser opens a WebSocket under the same key (`/v1/visit`), and the
+   relay pairs it with one device that is waiting.
 4. Both run Noise (`@hyperswarm/secret-stream`) end to end over the pipe, so
-   each learns the other's key. The sharing device checks that its guest is
-   the link's key. The guest of a link with a meeting key can't know which
-   member will answer, so a key alone tells it nothing: the member shows that
-   it is one ([Who answers](#who-answers)). The relay passes bytes it cannot
-   read.
+   each learns the other's key. The serving device checks that its guest is
+   the guest's key of the link; the guest checks that the other end is the
+   link's key, and says nothing to anyone else. The relay passes bytes it
+   cannot read.
+
+**Turning a link off** records it in the workspace's log, and tells the relay
+(`/v1/off`), which then meets nobody at that meeting again, whoever asks. A
+device that holds the key tells the relay, again on each run until it has. A
+relay run on Node remembers it across restarts only with `RELAY_OFF_FILE` set.
+
+A key that has been given can't be taken back. A workspace's list of links
+names, for each, the devices that hold its key and may no longer serve it
+(`formerHolders`): removed, or no longer able to view what a view link covers,
+or to edit what an edit link or a form covers. An app says so and offers a new
+link. Besides whoever made it and the Owner, a Manager of everything it covers
+may turn a link off. A link to files covers what it was made with: it doesn't
+follow a later rename.
+
+**A known limit.** Whoever holds a link's key can also turn it off at the
+relay: for a view link, that includes a Viewer. The app that learns this from
+the relay shows the link as off and offers a new one.
 
 ## The share protocol
 
@@ -237,10 +252,10 @@ rest of this section, in the web client.
 
 A link is a key. The workspace's record of a share holds everything the
 link holds except the guest's key seed: what it covers, its access and
-expiry, the meeting key, and the grant (a delegation to the guest's public
+expiry, the link's own key, the meeting key, and the grant (a delegation to the guest's public
 key, which is useless without the seed). So the record
-lets every member serve and list a link, and none can open it as the
-guest.
+lets every member list a link, those who may serve it, and none open it as
+the guest.
 
 The guest's seed is derived, not random: `BLAKE2b-256(key = the making
 device's identity seed, "workspace share guest v1" || share id)`. The device
@@ -429,26 +444,17 @@ The same holds for an editor made a Viewer, or given fewer folders: they may
 have kept the seed, so turn the link off and make a new one. Anyone holding the
 seed can also turn the link off at the relay.
 
-A workspace's list of links names, for each form link, the devices that hold its
-seed and may no longer edit its table (`formerHolders`), so an app can say so
-and offer a new link. Besides whoever made it and the Owner, a Manager of the
-table may turn a form link off, so whoever takes someone's editing away can end
-the link they could still serve.
+A form link's `formerHolders` and who may turn it off are as for every link
+([Meeting](#meeting)).
 
-**View and edit links are checked the same way.** Their guest takes only a
-device that proves it is a member: the member shows its chain with `ready`,
-for `/workspace/files/read` on a view link and `/workspace/files/edit` on an
-edit link, and `connect` checks it before the link counts as open. Without
-the check, the relay's operator could answer in a member's place, show files
-of its own making and take what the guest writes. (The person a view or edit
-link was sent to can also wait under its key, but only they open it.)
-`connect(link, { requireMember: false })` turns the check off, for tests.
+**View and edit links are checked the same way** ([Meeting](#meeting)): each
+has a key of its own, the guest takes only a device that holds it, and the
+relay lets no other wait for the guest.
 
-A device answers only the links its membership lets it prove: a Viewer's
-serves view links and not edit links, as every guest would refuse it. It asks
-its membership again every minute, so a Viewer made a Collaborator starts
-answering edit links. A member on a version from before the check shows
-nothing, and its guests refuse it.
+A device answers only the links it holds the key of and its membership still
+lets it serve: a Viewer's serves view links and not edit links. It asks its
+membership again every minute, so a Viewer made a Collaborator starts
+answering edit links once given their keys.
 
 A link made before meeting keys reaches the sharing device under that
 device's own key, which is proof already.

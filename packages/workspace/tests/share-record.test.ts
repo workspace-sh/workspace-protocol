@@ -3,6 +3,8 @@
 // the /ucan/revoke of each guest delegation, and the workspace then holds them
 // revoked, as every member's device does when the record reaches it.
 
+import { formMeetOf } from '../src/share/link.ts';
+import { keyPairFromSeed } from '@workspace.sh/p2p-runtime/did';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -58,7 +60,8 @@ test('a share is recorded, and turning it off revokes its guest delegations for 
     access: 'edit',
     expiresAt: Date.now() + 3_600_000,
   });
-  await ws.recordShare({ id: 'share-1', scope: { kind: 'file', path: 'Plan.md' }, access: 'edit', expiresAt: null, guest, updatedAt: Date.now() });
+  const linkKey = new Uint8Array(32).fill(54);
+  await ws.recordShare({ id: 'share-1', scope: { kind: 'file', path: 'Plan.md' }, access: 'edit', expiresAt: null, guest, updatedAt: Date.now(), meet: Buffer.from(formMeetOf(keyPairFromSeed(linkKey).publicKey)).toString('hex'), grant: Buffer.from(grant).toString('base64'), host: Buffer.from(linkKey).toString('hex') });
 
   const listed = await ws.linkShares();
   assert.deepEqual(

@@ -24,3 +24,15 @@ export function guestSeedFor(seed: Uint8Array, id: string): Uint8Array {
 export function guestDidFor(seed: Uint8Array, id: string): string {
   return didFromPublicKey(keyPairFromSeed(guestSeedFor(seed, id)).publicKey);
 }
+
+const HOST_LABEL = 'workspace share host v1';
+
+/**
+ * The seed of a link's own key: what the members who serve it hold. Derived as the guest's is, and
+ * independent of it, so whoever holds the link learns nothing of this.
+ */
+export function hostSeedFor(seed: Uint8Array, id: string): Uint8Array {
+  const out = b4a.alloc(32) as Uint8Array;
+  sodium.crypto_generichash(out, b4a.from(`${HOST_LABEL}${id}`, 'utf8'), seed);
+  return out;
+}

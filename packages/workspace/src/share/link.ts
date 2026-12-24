@@ -2,14 +2,14 @@
 // a URL that never leaves it (the fragment, `#share=…`).
 //
 // It carries as little as it can (workspace-protocol#197): the relay to meet
-// at, the sharing device's public key (files) or the link's own key (a form,
-// workspace-protocol#213), the guest's own key seed, and the share's id, in binary, written in
-// z-base-32 as an invite's seed is: 133 characters. Whoever holds the
+// at, the link's own public key (workspace-protocol#213), the guest's own key
+// seed, and the share's id, in binary, written in z-base-32 as an invite's
+// seed is: 133 characters. Whoever holds the
 // link is the guest, so it is as secret as the access it gives. What the
 // share covers, its access and expiry, and the grant the sharing device
 // signed for the guest, come over the relay connection once it is up: the
 // device serving it sends them to the guest's key, which the connection
-// proves. Where members wait for the guest (`meet`) is derived from the seed.
+// proves. Where members wait for the guest (`meet`) is derived from the link's key.
 
 import b4a from 'b4a';
 
@@ -20,13 +20,16 @@ import type { Access } from './wire.ts';
 export interface ShareLink {
   /** The relay both sides meet at, e.g. wss://relay.example */
   relay: string;
-  /** The sharing device's public key. */
-  sharer: Uint8Array;
+  /**
+   * The link's own public key: 32 bytes, made for this one link. Its secret half is held by the members who
+   * may serve it, so the handshake proves whoever answers is one, and turning the link off at the relay is final.
+   */
+  hostKey: Uint8Array;
   /** The guest's key seed: 32 bytes. */
   guestSeed: Uint8Array;
   /** The share's id: 32 hex characters. */
   id: string;
-  /** Where any member serving the link waits at the relay for its guest (workspace#1088): derived from the seed. */
+  /** Where any member serving the link waits at the relay for its guest (workspace#1088): a hosted meeting of `hostKey`. */
   meet: Uint8Array;
   /** The guest's grant (a UCAN container, ./grant.ts): sent over the connection, absent until then. */
   grant?: Uint8Array;
@@ -66,15 +69,23 @@ export interface FormLink {
 
 export class ShareLinkError extends Error {}
 
+/** A link to files made before links had keys of their own: nothing serves it now. */
+export class EarlierLinkError extends ShareLinkError {
+  constructor() {
+    super('This link no longer works. Ask whoever sent it for a new one.');
+  }
+}
+
 /** z-base-32, Zooko's alphabet, as an invite is written: no 0, no l, no v, no 2. */
 const ZBASE32 = 'ybndrfg8ejkmcpqxot1uwisza345h769';
 const VERSION = 2;
-const FILES = 0;
+/** A link to files that named the sharing device instead of a key of its own: no longer read. */
+const EARLIER_FILES = 0;
+const FILES = 3;
 /** A form link names its own key (2); one that named the workspace's root (1) is no longer read. */
 const FORM = 2;
 /** Relays every app knows, by number: a link to one of them names its number, not its address. */
 export const KNOWN_RELAYS: readonly string[] = ['wss://relay.workspace-sh.workers.dev'];
-const MEET_CONTEXT = 'workspace share meet\0';
 
 function zbase32(bytes: Uint8Array): string {
   let out = '';
@@ -110,23 +121,18 @@ function fromZbase32(text: string): Uint8Array {
   return out;
 }
 
-/** Where members serving a link wait for its guest at the relay: from the guest's seed, so the link needn't carry it. */
-export function meetOf(guestSeed: Uint8Array): Uint8Array {
-  return sha256(b4a.concat([b4a.from(MEET_CONTEXT), guestSeed]));
-}
-
 /** What a hosted meeting's key is made from: the relay's `HOST_MEET_CONTEXT`. */
 const HOST_MEET_CONTEXT = 'workspace form host\0';
 
 /**
- * Where members serving a form link wait for visitors: a hosted meeting (relay `/v1/host`, `/v1/visit`), its
+ * Where members serving a link wait for whoever opens it: a hosted meeting (relay `/v1/host`, `/v1/visit`), its
  * key committed to the link's key, so only a device holding that key's secret half can wait there.
  */
 export function formMeetOf(host: Uint8Array): Uint8Array {
   return sha256(b4a.concat([b4a.from(HOST_MEET_CONTEXT), host]));
 }
 
-/** `key`: the sharing device's for files, the link's own for a form. */
+/** `key`: the link's own. */
 function encode(kind: number, relay: string, key: Uint8Array, guestSeed: Uint8Array, id: string): string {
   if (guestSeed.length !== 32 || key.length !== 32) throw new ShareLinkError('a link’s keys are 32 bytes');
   if (!/^[0-9a-f]{32}$/.test(id)) throw new ShareLinkError('a share’s id is 32 hex characters');
@@ -151,7 +157,7 @@ function decode(text: string): { kind: number; relay: string; key: Uint8Array; g
   const bytes = fromZbase32(value);
   // One spelling: a character added, dropped or changed is not the same link.
   if (zbase32(bytes) !== value) throw new ShareLinkError('this is not a share link');
-  if (bytes.length < 3 || bytes[0] !== VERSION || (bytes[1] !== FILES && bytes[1] !== FORM)) throw new ShareLinkError('this is not a share link');
+  if (bytes.length < 3 || bytes[0] !== VERSION || (bytes[1] !== FILES && bytes[1] !== FORM && bytes[1] !== EARLIER_FILES)) throw new ShareLinkError('this is not a share link');
   const kind = bytes[1]!;
   let at = 2;
   let relay: string;
@@ -178,13 +184,13 @@ function decode(text: string): { kind: number; relay: string; key: Uint8Array; g
 }
 
 /** The value that follows `#share=`. */
-export function encodeShareLink(link: Pick<ShareLink, 'relay' | 'sharer' | 'guestSeed' | 'id'>): string {
-  return encode(FILES, link.relay, link.sharer, link.guestSeed, link.id);
+export function encodeShareLink(link: Pick<ShareLink, 'relay' | 'hostKey' | 'guestSeed' | 'id'>): string {
+  return encode(FILES, link.relay, link.hostKey, link.guestSeed, link.id);
 }
 
 /** A whole URL for a share, on the web client at `base`. */
 export function shareUrl(base: string, link: ShareLink | FormLink): string {
-  return `${base.replace(/#.*$/, '')}#share=${'sharer' in link ? encodeShareLink(link) : encodeFormLink(link)}`;
+  return `${base.replace(/#.*$/, '')}#share=${'hostKey' in link ? encodeShareLink(link) : encodeFormLink(link)}`;
 }
 
 /** The value that follows `#share=`, for a form. */
@@ -214,6 +220,7 @@ export function decodeFormLink(text: string): FormLink {
  */
 export function decodeShareLink(text: string): ShareLink {
   const link = decode(text);
+  if (link.kind === EARLIER_FILES) throw new EarlierLinkError();
   if (link.kind !== FILES) throw new ShareLinkError('this link opens a form, not files');
-  return { relay: link.relay, sharer: link.key, guestSeed: link.guestSeed, id: link.id, meet: meetOf(link.guestSeed) };
+  return { relay: link.relay, hostKey: link.key, guestSeed: link.guestSeed, id: link.id, meet: formMeetOf(link.key) };
 }

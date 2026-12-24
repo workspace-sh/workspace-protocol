@@ -30,9 +30,9 @@ import {
   SHARE_READ,
   encodeFormLink,
   encodeShareLink,
-  meetOf,
   formChecker,
   guestSeedFor,
+  hostSeedFor,
   issueFormGrant,
   issueGuestGrant,
   memberProof,
@@ -63,6 +63,8 @@ export interface SharingOptions {
   membership?(): Uint8Array | Promise<Uint8Array>;
   /** Whether a delegation was revoked (`/ucan/revoke`), for the guests' requests. */
   isRevoked?: IsRevoked;
+  /** The relay says a link is turned off, by whoever held its key: nothing here serves it from now on. */
+  onLinkOff?(id: string): void;
   /** The relay shares are held open at, e.g. wss://relay.example */
   relay: string;
   /** The folder shares are made from. */
@@ -171,6 +173,11 @@ export interface RecordedShare {
   expiresAt: number | null;
   /** Where its guest looks for a member at the relay: 64 hex characters. */
   meet: string;
+  /**
+   * The link's own key's seed (64 hex characters): what a member serves it with. Kept in the workspace's
+   * record, sealed to those who may; never in the link.
+   */
+  host: string;
   /** The guest's grant, from the record: sent to a guest whose short link carries none (workspace-protocol#197). */
   grant?: Uint8Array;
 }
@@ -179,6 +186,8 @@ export interface Share {
   readonly id: string;
   /** Where its guest looks for a member at the relay: 64 hex characters, kept in the workspace's record. */
   readonly meet: string;
+  /** The link's own key's seed (64 hex characters), for the workspace's record. */
+  readonly host: string;
   readonly link: ShareLink;
   /** The value that follows `#share=` in the web client's address. */
   readonly fragment: string;
@@ -227,7 +236,7 @@ export interface Sharing {
    * A form link that was turned off: tell the relay to meet nobody there again. True once it has. Any device
    * that may edit can say it, from the record, so it gets there whichever of them is online.
    */
-  turnFormOff(recorded: Pick<RecordedForm, 'host' | 'meet'>): Promise<boolean>;
+  turnLinkOff(recorded: Pick<RecordedForm, 'host' | 'meet'>): Promise<boolean>;
   /** The value of a form link this device made, made again from its record: null when it didn't. */
   formAgain(recorded: RecordedForm): string | null;
   /** The `/ucan/revoke` of each delegation this device made in a form link's grant, as UCAN containers. */
@@ -310,9 +319,12 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     const guestSeed = guestSeedFor(opts.seed, id);
     const guestKey = keyPairFromSeed(guestSeed).publicKey;
     const guest = didFromPublicKey(guestKey) as Did;
-    // Where any member waits for this guest at the relay (workspace#1088): from the guest's seed, so the link needn't carry it.
-    const meet = meetOf(guestSeed);
-    const meetKey = b4a.toString(meet, 'hex');
+    // The link's own key: whoever serves it connects with this, and the relay lets nobody else wait for its guest.
+    const hostSeed = hostSeedFor(opts.seed, id);
+    const hostKey = keyPairFromSeed(hostSeed);
+    // Where any member waits for this guest at the relay (workspace#1088): a hosted meeting of that key.
+    const meetKey = hostedMeetKey(hostKey.publicKey);
+    const meet = b4a.from(meetKey, 'hex') as Uint8Array;
     const grant = await issueGuestGrant({
       member: principal,
       ...(opts.membership ? { membership: await opts.membership() } : {}),
@@ -326,7 +338,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     });
     const link: ShareLink = {
       relay: opts.relay,
-      sharer: keyPair.publicKey,
+      hostKey: hostKey.publicKey,
       guestSeed,
       grant,
       id,
@@ -379,13 +391,18 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         const started = now();
         const conn = await meetAt({
           url: opts.relay,
-          keyPair,
+          keyPair: hostKey,
           key: meetKey,
-          role: 'serve',
+          role: 'host',
           expect: guestKey,
           timeoutMs: opts.waitMs ?? SERVE_WAIT_MS,
           handshakeMs: HANDSHAKE_MS,
           socket: factory,
+          // Turned off at the relay, here or by another holder of the key: nothing more to wait for.
+          onOff: () => {
+            entry.stop();
+            opts.onLinkOff?.(id);
+          },
         });
         waiting = null;
         if (!conn) {
@@ -400,7 +417,8 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         backoff = 1000;
         const served = serveShare({
           connection: conn,
-          proof,
+          // The handshake with the link's key is the proof: nothing of this device or the workspace is shown.
+          proof: new Uint8Array(0),
           fs: opts.fs,
           id,
           paths: entry.scope.paths,
@@ -427,6 +445,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     return {
       id,
       meet: meetKey,
+      host: b4a.toString(hostSeed, 'hex'),
       link,
       fragment: encodeShareLink(link),
       guest,
@@ -441,8 +460,10 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         if (!on) return;
         on = false;
         tellingUntil = Math.min(spec.expiresAt ?? Infinity, now() + TELL_REVOKED_MS);
-        // The guest is told; the link keeps waiting, to tell the next one.
+        // The guest is told, and the relay is asked to meet nobody there again. Until it has, the link keeps
+        // waiting, to tell the next one itself.
         for (const served of entry.served) served.end('revoked');
+        void turnLinkOff({ host: b4a.toString(hostSeed, 'hex'), meet: meetKey });
       },
     };
   }
@@ -489,13 +510,17 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         const started = now();
         const conn = await meetAt({
           url: opts.relay,
-          keyPair,
+          keyPair: hostKeyOf(recorded),
           key: recorded.meet,
-          role: 'serve',
+          role: 'host',
           expect: guestKey,
           timeoutMs: opts.waitMs ?? SERVE_WAIT_MS,
           handshakeMs: HANDSHAKE_MS,
           socket: factory,
+          onOff: () => {
+            entry.stop();
+            opts.onLinkOff?.(recorded.id);
+          },
         });
         waiting = null;
         if (!conn) {
@@ -508,7 +533,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         backoff = 1000;
         const served = serveShare({
           connection: conn,
-          proof,
+          proof: new Uint8Array(0),
           fs: opts.fs,
           id: recorded.id,
           paths: entry.scope.paths,
@@ -535,10 +560,10 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
   function linkAgain(recorded: RecordedShare & { grant: Uint8Array }): string | null {
     const guestSeed = guestSeedFor(opts.seed, recorded.id);
     if (didFromPublicKey(keyPairFromSeed(guestSeed).publicKey) !== recorded.guest) return null;
-    return encodeShareLink({ relay: opts.relay, sharer: keyPair.publicKey, guestSeed, id: recorded.id });
+    return encodeShareLink({ relay: opts.relay, hostKey: hostKeyOf(recorded).publicKey, guestSeed, id: recorded.id });
   }
 
-  /** A form link's host key, from the seed its record keeps. */
+  /** A link's own key, from the seed its record keeps. */
   const hostKeyOf = (recorded: Pick<RecordedForm, 'host'>) => keyPairFromSeed(b4a.from(recorded.host, 'hex') as Uint8Array);
 
   const formFragment = (recorded: RecordedForm, guestSeed: Uint8Array): { link: FormLink; fragment: string } => {
@@ -586,8 +611,9 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     return { ...recorded, ...formFragment(recorded, guestSeed) };
   }
 
-  const turnFormOff = (recorded: Pick<RecordedForm, 'host' | 'meet'>): Promise<boolean> =>
-    turnMeetingOff({ url: opts.relay, keyPair: hostKeyOf(recorded), key: recorded.meet, ...(opts.socket ? { socket: opts.socket } : {}) }).catch(() => false);
+  function turnLinkOff(recorded: Pick<RecordedForm, 'host' | 'meet'>): Promise<boolean> {
+    return turnMeetingOff({ url: opts.relay, keyPair: hostKeyOf(recorded), key: recorded.meet, ...(opts.socket ? { socket: opts.socket } : {}) }).catch(() => false);
+  }
 
   function formAgain(recorded: RecordedForm): string | null {
     const guestSeed = guestSeedFor(opts.seed, recorded.id);
@@ -659,7 +685,10 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           role: 'host',
           timeoutMs: opts.waitMs ?? SERVE_WAIT_MS,
           // Turned off at the relay, by this device or another: nothing more to wait for.
-          onOff: () => serving.stop(),
+          onOff: () => {
+            serving.stop();
+            opts.onLinkOff?.(recorded.id);
+          },
           handshakeMs: 10_000,
           maxBytes: MAX_CONNECTION_BYTES,
           onPaired: () => {
@@ -715,7 +744,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
         for (const one of served) one.end('revoked');
         // Off at the relay too, which then tells visitors so: nobody has to stay waiting to say it. A relay
         // that can't be told yet (offline, or from before) is answered at as before, and told later.
-        void turnFormOff(recorded).then((done) => {
+        void turnLinkOff(recorded).then((done) => {
           if (done) serving.stop();
         });
       },
@@ -769,7 +798,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     makeForm,
     serveForm: serveFormLink,
     formAgain,
-    turnFormOff,
+    turnLinkOff,
     formRevocations: async ({ guest, grant, host }) => revocationsOf(grant, guest, await principalFromSeed(b4a.from(host, 'hex') as Uint8Array)),
     changed,
     moved,

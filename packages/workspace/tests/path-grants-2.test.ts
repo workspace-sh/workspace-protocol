@@ -9,12 +9,13 @@ import { join } from 'node:path';
 
 import b4a from 'b4a';
 import { createRuntime } from '@workspace.sh/p2p-runtime/node';
-import { didFromSeed, keyPairFromSeed, type CreateRuntimeOptions, type Log, type MultiLog } from '@workspace.sh/p2p-runtime';
+import { didFromPublicKey, didFromSeed, keyPairFromSeed, type CreateRuntimeOptions, type Did, type Log, type MultiLog } from '@workspace.sh/p2p-runtime';
 import { containerEncode, delegate, principalFromSeed, replayStore } from '@workspace.sh/ucan-boundary';
 
 import { ROOT, ROOT_DID, asRoot } from './signers.ts';
 
 import { admitMember, appendKey, askToWrite, baseDataLog, keyRecords, membership, recordShare, recordUngrant, systemRecords, unwrapData, workspaceApply, type Signer } from '../src/base.ts';
+import { formMeetOf } from '../src/share/link.ts';
 import { keyForWrite, shareWithMember, unshareWithMember, type Actor } from '../src/access.ts';
 import { boxTo, contentLog, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock } from '../src/keys.ts';
 import { checkGuestRequest, guestRequest, issueGuestGrant } from '../src/share/grant.ts';
@@ -172,7 +173,11 @@ test('a member admitted to Projects/ makes links only there, and its links answe
   assert.equal((await ask('Notes/b.md')).ok, false);
 
   // Its record of a link is kept within its path, and refused outside it.
-  const share = (path: string) => ({ id: `id-${path}`, scope: { kind: 'file' as const, path }, access: 'view' as const, expiresAt: null, guest, updatedAt: 1 });
+  // Each with a key of its own, as every link has.
+  const share = (path: string) => {
+    const host = keyPairFromSeed(seedOf(path.startsWith('Notes') ? 79 : 78));
+    return { id: `id-${path}`, scope: { kind: 'file' as const, path }, access: 'view' as const, expiresAt: null, guest, updatedAt: 1, meet: Buffer.from(formMeetOf(host.publicKey)).toString('hex'), grant: 'AAAA', hostDid: didFromPublicKey(host.publicKey) as Did, hostBoxes: [{ to: guest, box: 'AAAA' }] };
+  };
   await recordShare(w.admin, signer, ROOT_DID, share('Projects/a.md'));
   await recordShare(w.admin, signer, ROOT_DID, share('Notes/b.md')).catch(() => {});
   const shares = (await systemRecords(w.admin)).filter((r) => r.t === 'share').map((r) => (r as { scope: { path: string } }).scope.path);
