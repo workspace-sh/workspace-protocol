@@ -293,7 +293,10 @@ test('the link holds no path, name, view or device, and each opener refuses the 
   }
   assert.throws(() => decodeShareLink(value), /opens a form/);
   await assert.rejects(connect(value), /opens a form/);
+  // The address the apps give a form is `#form=`; one kept only for `#share=` opened nothing in the app.
+  for (const text of [`#form=${value}`, `https://example.org/#form=${value}`, `https://example.org/#x=1&form=${value}`]) assert.deepEqual(decodeFormLink(text), decodeFormLink(value));
   assert.equal(isFormLink('#share=nonsense'), false);
+  assert.equal(isFormLink('#form=nonsense'), false);
   for (const bad of ['', '#share=e30', 'bnVsbA']) assert.throws(() => decodeFormLink(bad));
 });
 
