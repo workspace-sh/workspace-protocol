@@ -471,7 +471,7 @@ export class WorkspaceChild {
       const opened = this.openedWith.get(h);
       const sharing = opened && relay && this.startSharing ? await this.heldSharing(ws, h, opened.folder, opened.seedHex, relay, this.startSharing).sharing : null;
       await ws.recordUnshare(id, (await sharing?.formRevocations?.(form)) ?? []);
-      if ((await ws.linkShares()).some((l) => l.id === id)) throw new Error('only whoever made this link, or the workspace’s owner, can turn it off');
+      if ((await ws.linkShares()).some((l) => l.id === id)) throw new Error('only whoever made this link, a Manager of the table, or the workspace’s owner can turn it off');
       for (const held of this.sharings.values()) held.forms.get(id)?.serving.revoked();
       return true;
     }

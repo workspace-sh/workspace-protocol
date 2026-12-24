@@ -60,5 +60,7 @@ export interface LinkShare {
    * Secret: whoever holds it can wait for the link's visitors.
    */
   readonly host?: string;
+  /** A form link's: the devices holding its key that may no longer edit its table. Replace the link while any. */
+  readonly formerHolders?: readonly string[];
 }
 

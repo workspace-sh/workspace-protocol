@@ -313,7 +313,8 @@ The host key is made for the one link by the member who makes it. Its secret
 half (the seed) is in the link's record in the log, sealed to each device that
 may edit the form's table and to no other: a Viewer reads the record and can't
 open it. An editor who joins later is given a box by a device that holds one.
-It is:
+Each member gives its own box, up to three for a device, so one that doesn't
+open never leaves a device without the key. It is:
 
 - the root of the link's grant: the two delegations to the link's key are
   issued by the host key, and carry no member's chain. The member making the
@@ -427,6 +428,12 @@ link makes a new host key. A relay that doesn't know `/v1/off` can't do this.
 The same holds for an editor made a Viewer, or given fewer folders: they may
 have kept the seed, so turn the link off and make a new one. Anyone holding the
 seed can also turn the link off at the relay.
+
+A workspace's list of links names, for each form link, the devices that hold its
+seed and may no longer edit its table (`formerHolders`), so an app can say so
+and offer a new link. Besides whoever made it and the Owner, a Manager of the
+table may turn a form link off, so whoever takes someone's editing away can end
+the link they could still serve.
 
 **View and edit links are checked the same way.** Their guest takes only a
 device that proves it is a member: the member shows its chain with `ready`,

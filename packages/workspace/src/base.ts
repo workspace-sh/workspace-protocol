@@ -958,8 +958,10 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         if (node.from !== baseKey() && shared.some((p) => pathRank(state, rootDid, a.issuer, p) < RANK.editor)) continue;
         const last = [...records].reverse().find((r) => (r.t === 'share' || r.t === 'unshare') && r.id === share.id);
         // A form's key is sealed only to the Owner, the device saying so, and those who may edit its table.
-        const hostBoxesFor = (boxes: readonly KeyBox[], path: string, issuer: Did) =>
-          boxes.filter((b) => 'to' in b && (b.to === rootDid || b.to === issuer || (!state.removed.has(b.to) && pathRank(state, rootDid, b.to, path) >= RANK.editor)));
+        const hostBoxesFor = (boxes: readonly KeyBox[], path: string, issuer: Did): KeyBox[] => {
+          const by = state.via.get(issuer) ?? issuer;
+          return boxes.flatMap((b) => ('to' in b && (b.to === rootDid || b.to === issuer || (!state.removed.has(b.to) && pathRank(state, rootDid, b.to, path) >= RANK.editor)) ? [{ to: b.to, box: b.box, by }] : []));
+        };
         if (share.access === 'form' || (last?.t === 'share' && last.access === 'form')) {
           // A form link is public and stays what it was made as. Any member may say where its table
           // went; nobody turns it back on, or turns it into another kind of link.
@@ -988,8 +990,10 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
         const a = await authorisedOnce(v, SHARE);
         if (a === null || typeof a.args.share !== 'string' || typeof a.args.updatedAt !== 'number') continue;
         const made = [...records].reverse().find((r) => r.t === 'share' && r.id === a.args.share);
-        // Only whoever made the share, or the workspace's root, takes it back.
-        if (!made || (made.t === 'share' && made.madeBy !== a.issuer && a.issuer !== rootDid)) continue;
+        // Only whoever made the share, or the workspace's root, takes it back. A form link also by a Manager of
+        // its table: whoever can take someone's editing away can end the link whose key they still hold.
+        const manages = made?.t === 'share' && made.access === 'form' && (node.from === baseKey() || pathRank(state, rootDid, a.issuer, made.scope.path) >= RANK.manager);
+        if (!made || (made.t === 'share' && made.madeBy !== a.issuer && a.issuer !== rootDid && !manages)) continue;
         const revocations = Array.isArray(a.args.revoke) ? a.args.revoke.filter((r): r is string => typeof r === 'string') : [];
         await record({ t: 'unshare', id: a.args.share, updatedAt: a.args.updatedAt, madeBy: a.issuer, cid: a.cid, revocations });
       } else if (v.t === 'form' || v.t === 'form-entry' || v.t === 'form-taken') {
@@ -1414,15 +1418,18 @@ function sameForm(a: ShareFields, b: ShareFields): boolean {
 }
 
 /** How many boxes of a form's host key the record keeps for one device: more than one, so a box that doesn't open can't shut it out. */
-const BOXES_PER_DEVICE = 3;
+export const BOXES_PER_DEVICE = 3;
 
-/** The boxes of a form's host key from two records of it, each once, and no device's more than BOXES_PER_DEVICE. */
-function hostBoxesOf(had: readonly KeyBox[], added: readonly KeyBox[]): KeyBox[] {
+/**
+ * The boxes of a form's host key from two records of it: one from each giver for each device, and no device's
+ * more than BOXES_PER_DEVICE. Only its recipient can tell whether a box opens, so another giver's is kept.
+ */
+export function hostBoxesOf(had: readonly KeyBox[], added: readonly KeyBox[]): KeyBox[] {
   const out = [...had];
   for (const box of added) {
     if (!('to' in box)) continue;
     const theirs = out.filter((b) => 'to' in b && b.to === box.to);
-    if (theirs.length < BOXES_PER_DEVICE && !theirs.some((b) => b.box === box.box)) out.push(box);
+    if (theirs.length < BOXES_PER_DEVICE && !theirs.some((b) => b.box === box.box || ('to' in b && b.by !== undefined && b.by === box.by))) out.push(box);
   }
   return out;
 }
