@@ -163,7 +163,8 @@ export function serveForm(opts: ServeFormOptions): ServedForm {
       // Issued with the reply to hello, on every connection: the questions' visitor solves it while filling the form in.
       const puzzle = opts.puzzle ? await opts.puzzle.issue() : undefined;
       state = 'request';
-      within(timings.requestMs, () => end('refused'));
+      // Too slow isn't refused: the page tries again, with what it has solved by then.
+      within(timings.requestMs, () => end('unavailable'));
       return send(puzzle === undefined ? { t: 'member' } : { t: 'member', puzzle }, opts.proof);
     }
     if (state !== 'request' || header.t !== allowed || typeof header.inv !== 'string') return end('refused');
@@ -212,7 +213,7 @@ export function serveForm(opts: ServeFormOptions): ServedForm {
 
   conn.on('close', done);
   conn.on('error', done);
-  within(timings.helloMs, () => end('refused'));
+  within(timings.helloMs, () => end('unavailable'));
   channel.open();
   return { end, ended };
 }
