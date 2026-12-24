@@ -13,8 +13,8 @@
 // never share a thread, and one ending never waits on another.
 //
 // The free plan allows only SQLite-backed Durable Objects, which is what
-// wrangler.toml declares (`new_sqlite_classes`). The relay stores nothing but
-// a served key's waiting meetings, for as long as they wait.
+// wrangler.toml declares (`new_sqlite_classes`). What the relay
+// stores, and for how long, is in the README ("What the relay can and cannot see").
 
 import { DurableObject } from 'cloudflare:workers';
 import { Hono } from 'hono';
@@ -88,8 +88,8 @@ app.get('/health', (c) => c.text(`workspace relay, protocol ${PROTOCOL_VERSION}\
 
 // One address connecting too often is turned away here, before it reaches
 // any Durable Object, so a client stuck in a loop can't spend the day's
-// requests on its own. Cloudflare holds the count, per location and only for
-// its window; the relay keeps nothing of the address.
+// requests on its own. Cloudflare holds the count, per location; the
+// relay keeps nothing of the address.
 app.use('/v1/*', async (c, next) => {
   const ip = c.req.header('cf-connecting-ip');
   if (!c.env.ADDRESSES || c.env.RELAY_ADDRESS_CAP === 'off' || !ip) return next();

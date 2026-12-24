@@ -38,8 +38,8 @@ class_name = "Lobby"
 tag = "v3"
 new_sqlite_classes = ["Lobby"]
 
-# How often one address may open a connection: 120 a minute. Counted by
-# Cloudflare in each location, for the minute only; over it, the connection is
+# How often one address may open a connection: 120 a minute, approximately.
+# Counted by Cloudflare, separately in each location; over it, the connection is
 # closed with 4006 before it reaches a Durable Object. IPv6 is counted by /64.
 [[ratelimits]]
 name = "ADDRESSES"
