@@ -509,6 +509,46 @@ test('a challenge the page has no solution for is given to the page’s own solv
   assert.deepEqual([...t.rows.keys()], [entry]);
 });
 
+test('a slow device’s check goes on between tries: the next one waits for it, and none is begun again', async () => {
+  const { t, made } = await published({ formTimings: { requestMs: 300 } });
+  let begun = 0;
+  const slow = { ms: 2_500 };
+  const form = await openForm(made.fragment, {
+    ...opts,
+    solvePuzzle: async (challenge) => {
+      begun++;
+      await wait(slow.ms);
+      return puzzlePayload(challenge, (await solvePuzzle(challenge))!);
+    },
+  });
+  const entry = newEntryId();
+  const from = Date.now();
+  // The member lets the connection go long before the check is done; the try ends with its own time, and says why.
+  await assert.rejects(form.add(bytes('slow'), { entry, timeoutMs: 1_000 }), fails('checking'));
+  await assert.rejects(form.add(bytes('slow'), { entry, timeoutMs: 500 }), fails('checking'));
+  assert.equal(t.rows.size, 0);
+  await form.add(bytes('slow'), { entry, timeoutMs: 8_000 });
+  assert.equal(begun, 1);
+  assert.ok(Date.now() - from < slow.ms * 2, 'one check’s time, not two');
+  assert.deepEqual([...t.rows.keys()], [entry]);
+  // Taken once: the next answer has a check of its own.
+  slow.ms = 0;
+  await form.add(bytes('another'));
+  assert.equal(begun, 2);
+  assert.equal(t.rows.size, 2);
+});
+
+test('a page’s widget still working when the answer is sent is waited for', async () => {
+  const { t, made } = await published({ formTimings: { requestMs: 200 } });
+  let begun = 0;
+  const form = await openForm(made.fragment, { ...opts, solvePuzzle: async () => (begun++, undefined) });
+  const payload = wait(600).then(async () => puzzlePayload(form.puzzle!, (await solvePuzzle(form.puzzle!))!));
+  await assert.rejects(form.add(bytes('early'), { puzzle: payload, timeoutMs: 100 }), fails('checking'));
+  await form.add(bytes('early'));
+  assert.equal(begun, 0);
+  assert.equal(t.rows.size, 1);
+});
+
 test('a member that asks for no proof of work (one from before) takes answers as it did, from new pages and old', async () => {
   const { t, made, link } = await published({ formPuzzle: false });
   // A new page: it finds no challenge, and sends none.

@@ -35,9 +35,11 @@ export { MAX_FORM_BYTES } from './form-wire.ts';
 
 /**
  * Why a form can't be opened or answered. `offline`: no member was there to
- * serve it. `unreadable`: not a form link. The others are the member's word.
+ * serve it. `unreadable`: not a form link. `checking`: this device hasn't
+ * finished the proof of work, and is still at it: the next try waits for the
+ * same one. The others are the member's word.
  */
-export type FormUnavailableReason = FormReason | 'offline' | 'unreadable';
+export type FormUnavailableReason = FormReason | 'offline' | 'unreadable' | 'checking';
 
 const WORDS: Record<FormUnavailableReason, string> = {
   offline: 'Nobody who can take this form’s answers is online. Try again in a while.',
@@ -51,6 +53,7 @@ const WORDS: Record<FormUnavailableReason, string> = {
   changed: 'The questions have changed. Open the form again.',
   unavailable: 'The form can’t be reached just now. Try again in a while.',
   puzzle: 'This answer couldn’t be checked. Send it again.',
+  checking: 'This device is still working on the form’s check against spam. Send your answer again once it’s done.',
 };
 
 /** A form that could not be opened or answered, with words for the person holding the link. */
@@ -105,8 +108,13 @@ export interface OpenForm {
    * (another device serving the link, or the first one's expired) has its own
    * solved by the page's `solvePuzzle`, or here, which takes a few seconds;
    * with no payload at all, every challenge is solved that way.
+   *
+   * A challenge being solved when `timeoutMs` runs out goes on being solved,
+   * and this gives up with `checking`: the next `add` waits for that one
+   * rather than begin another. `puzzle` may be a promise of the payload, for
+   * a page whose widget is still working on it.
    */
-  add(answer: Uint8Array, opts?: { entry?: string; timeoutMs?: number; puzzle?: string }): Promise<{ entry: string }>;
+  add(answer: Uint8Array, opts?: { entry?: string; timeoutMs?: number; puzzle?: string | Promise<string | undefined> }): Promise<{ entry: string }>;
 }
 
 const random = (n: number): Uint8Array => {
@@ -255,16 +263,38 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       left,
     ),
   );
-  // What the challenge the page will solve is for. It names the device that set it, and its solution is sent to
-  // that device alone: every member connects with the link's own key, so the key says nothing of which it is.
-  const solvingFor = asked.met.puzzle?.parameters.data.purpose ?? null;
-
   const solve = async (challenge: PuzzleChallenge): Promise<string | undefined> => {
     const given = await opts.solvePuzzle?.(challenge).catch(() => undefined);
     if (given !== undefined) return given;
     // Bounded: no member's challenge keeps a page busy for long (the most a busy link asks is well under this).
     const solution = await solvePuzzle(challenge, MOST_PUZZLE_WORK[challenge.parameters.algorithm]);
     return solution === null ? undefined : puzzlePayload(challenge, solution);
+  };
+
+  /** A solution, worked out or being worked out. */
+  interface Work {
+    proof: Promise<string | undefined>;
+    done: boolean;
+    /** When its challenge stops being taken, in milliseconds since epoch. */
+    until: number;
+  }
+  // By what their challenge is for (one device, one link). Kept for as long as the form is open: each is worked
+  // out once, however long it takes and however many tries it outlasts, and is dropped when it's been taken.
+  const works = new Map<string, Work>();
+  const begin = (challenge: PuzzleChallenge, proof: Promise<string | undefined>): Work => {
+    const work: Work = { proof: proof.catch(() => undefined), done: false, until: challenge.parameters.expiresAt * 1000 };
+    void work.proof.then((found) => {
+      work.done = true;
+      const purpose = challenge.parameters.data.purpose;
+      if (found === undefined && works.get(purpose) === work) works.delete(purpose);
+    });
+    works.set(challenge.parameters.data.purpose, work);
+    return work;
+  };
+  /** The work that will answer a member's challenge: what's there already for that device, or begun now. */
+  const workFor = (challenge: PuzzleChallenge): Work => {
+    const there = works.get(challenge.parameters.data.purpose);
+    return there !== undefined && now() < there.until ? there : begin(challenge, solve(challenge));
   };
 
   return {
@@ -276,20 +306,28 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       if (answer.length > MAX_FORM_BYTES) throw new FormUnavailable('invalid', 'This answer is too large to send.');
       if (!ENTRY_ID.test(entry)) throw new Error('an entry’s id is 16 to 64 letters, digits, - or _');
       const bytes = new Uint8Array(answer);
-      // Solutions by what their challenge is for: each worked out once, however long it takes, and kept for the
-      // next connection to that member if this one is let go first.
-      const solved = new Map<string, Promise<string | undefined>>();
-      if (puzzle !== undefined && solvingFor !== null) solved.set(solvingFor, Promise.resolve(puzzle));
+      if (puzzle !== undefined && asked.met.puzzle !== null) begin(asked.met.puzzle, Promise.resolve(puzzle));
       let notTaken = 0;
+      /** The work the last connection waited for. */
+      let waitingFor = null as Work | null;
       await trying(timeoutMs, async (left) => {
+        // Let go while it was still being worked out: wait for it here, holding no member's connection.
+        if (waitingFor !== null && !waitingFor.done) {
+          const from = now();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([waitingFor.proof, new Promise((r) => (timer = setTimeout(r, left)))]);
+          clearTimeout(timer);
+          if (!waitingFor.done) throw new FormUnavailable('checking');
+          left = Math.max(left - (now() - from), 1);
+        }
+        waitingFor = null;
+        let sentFor: string | null = null;
         const request = async (asker: FormAsker, met: Met) => {
           let proof: string | undefined;
           if (met.puzzle !== null) {
-            const purpose = met.puzzle.parameters.data.purpose;
-            let work = solved.get(purpose);
-            if (work === undefined) solved.set(purpose, (work = solve(met.puzzle)));
-            proof = await work;
-            if (proof === undefined) solved.delete(purpose);
+            const work = (waitingFor = workFor(met.puzzle));
+            proof = await work.proof;
+            sentFor = met.puzzle.parameters.data.purpose;
           }
           return {
             header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, now()), 'base64'), ...(proof === undefined ? {} : { puzzle: proof }) },
@@ -297,16 +335,22 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
           };
         };
         try {
-          return await ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed, share: link.id, now: now() }), visitorSeed, request, left);
+          await ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed, share: link.id, now: now() }), visitorSeed, request, left);
+          // Taken, and taken once: another answer has another challenge.
+          if (sentFor !== null) works.delete(sentFor);
         } catch (error) {
           // The solution wasn't taken: used already (its reply was lost), expired, or set by a member since
           // restarted. A new challenge is solved, twice at most.
-          if (error instanceof FormUnavailable && error.reason === 'puzzle' && notTaken++ < 2) {
-            solved.clear();
-            throw new FormUnavailable('unavailable');
+          if (error instanceof FormUnavailable && error.reason === 'puzzle') {
+            if (sentFor !== null) works.delete(sentFor);
+            if (notTaken++ < 2) throw new FormUnavailable('unavailable');
           }
           throw error;
         }
+      }).catch((error: unknown) => {
+        // Out of time with the work still going: said as it is, not as a form that can't be reached.
+        const working = waitingFor !== null && !waitingFor.done;
+        throw working && error instanceof FormUnavailable && PASSING.includes(error.reason) ? new FormUnavailable('checking') : error;
       });
       return { entry };
     },
