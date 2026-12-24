@@ -28,7 +28,7 @@ import b4a from 'b4a';
 import { keyPairFromSeed, open, publicKeyFromDid, seal, sha256, unwrap, wrap, didFromSeed, type Did } from '@workspace.sh/p2p-runtime';
 
 import { inGroup } from './groups.ts';
-import { isWorkspacePath, readKeyRef, scopeCovers, type KeyRef, type Keyring } from './keys.ts';
+import { isDid, isWorkspacePath, readKeyRef, scopeCovers, type KeyRef, type Keyring } from './keys.ts';
 import type { Membership, SystemRecord } from './base.ts';
 
 /** Publish, change or take back a form: sharing, by someone who manages the table's path. */
@@ -91,7 +91,6 @@ export const MAX_DEFINITION_BYTES = 64 * 1024;
 export const MAX_ENTRY_CHARS = 96 * 1024;
 const MAX_SENDERS = 256;
 
-const isDid = (v: unknown): v is Did => typeof v === 'string' && v.startsWith('did:key:z') && v.length <= 128;
 
 /** Who may send, as a record says it, or null when it doesn't read as that. */
 export function readSenders(v: unknown): FormSenders | null {

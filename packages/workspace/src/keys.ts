@@ -136,7 +136,15 @@ export function readKeyRef(v: unknown): KeyRef | null {
   return { scope, epoch: r.epoch as number, id: r.id };
 }
 
-const isDid = (v: unknown): v is Did => typeof v === 'string' && v.startsWith('did:key:z');
+/** A device's DID, and one that decodes: what a record names is read before anything is sealed or checked with it. */
+export function isDid(v: unknown): v is Did {
+  if (typeof v !== 'string' || !v.startsWith('did:key:z') || v.length > 128) return false;
+  try {
+    return publicKeyFromDid(v as Did).length === 32;
+  } catch {
+    return false;
+  }
+}
 
 /** The boxes a record carries, or null when any of them doesn't read as a box. */
 export function readBoxes(v: unknown): KeyBox[] | null {
