@@ -87,8 +87,8 @@ app.get('/', (c) => c.text(`workspace relay, protocol ${PROTOCOL_VERSION}\n`));
 app.get('/health', (c) => c.text(`workspace relay, protocol ${PROTOCOL_VERSION}\n`));
 
 // One address connecting too often is turned away here, before it reaches
-// any Durable Object, so a client stuck in a loop can't spend the day's
-// requests on its own. Cloudflare holds the count, per location; the
+// any Durable Object, so a client stuck in a loop spends the day's
+// Durable Object requests more slowly. Cloudflare holds the count, per location; the
 // relay keeps nothing of the address.
 app.use('/v1/*', async (c, next) => {
   const ip = c.req.header('cf-connecting-ip');

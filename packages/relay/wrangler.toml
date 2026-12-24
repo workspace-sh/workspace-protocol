@@ -38,14 +38,17 @@ class_name = "Lobby"
 tag = "v3"
 new_sqlite_classes = ["Lobby"]
 
-# How often one address may open a connection: 120 a minute, approximately.
+# How often one address may open a connection: 300 a minute, approximately. Many
+# people can be behind one address (a room on one Wi-Fi, a phone network), and
+# each needs at least two connections to open and answer a form, more to try
+# again: 50 at once met a limit of 120. It still bounds what one address can do.
 # Counted by Cloudflare, separately in each location; over it, the connection is
 # closed with 4006 before it reaches a Durable Object. IPv6 is counted by /64.
 [[ratelimits]]
 name = "ADDRESSES"
 namespace_id = "1001"
   [ratelimits.simple]
-  limit = 120
+  limit = 300
   period = 60
 
 # How often one address may turn a meeting off (/v1/off): 10 a minute, as each
