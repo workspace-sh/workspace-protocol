@@ -464,7 +464,7 @@ device:
 | New connections | 5 a second, after a burst of 40 |
 | Requests on a connection | 1 |
 | Received on a connection | 512 KiB, then it is dropped |
-| Time | 10 s to finish the handshake, 3 s to say hello, 12 s more to ask, 90 s in all |
+| Time | 10 s to finish the handshake, 3 s to say hello, 12 s more to ask, 90 s in all. One who runs out is told `unavailable` and tries again |
 | The questions, an answer | 256 KiB each |
 | The application's answer | waited for 30 s |
 

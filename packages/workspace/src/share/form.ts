@@ -101,7 +101,7 @@ export interface OpenForm {
    * reply was lost, isn't added twice.
    *
    * `puzzle` is the widget's payload for `this.puzzle`: sent when the answer
-   * reaches the member who issued it. A member that issued another challenge
+   * reaches the device that issued it. A member that issued another challenge
    * (another device serving the link, or the first one's expired) has its own
    * solved by the page's `solvePuzzle`, or here, which takes a few seconds;
    * with no payload at all, every challenge is solved that way.
@@ -144,9 +144,8 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
    * One connection, one request. A short link holds no grant: the member met is asked for it first, and it
    * must lead back to the root the link names, before `asker` (which needs it) says hello.
    */
-  /** What a connection's member said with its chain: who it is, and the challenge it set, if any. */
+  /** What a connection's member said with its chain: the challenge it set, if any. */
   interface Met {
-    member: Did;
     puzzle: PuzzleChallenge | null;
   }
   async function ask(
@@ -208,13 +207,12 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
           return hello();
         }
         if (header.t === 'member' && met === null) {
-          const member = didFromPublicKey(conn.remotePublicKey) as Did;
           const puzzle = isPuzzleChallenge(header.puzzle) ? header.puzzle : null;
           // Who it is: the link's own host key, proved by the handshake, which only members hold. Nothing else of
           // the member, or the workspace, is asked for or shown.
           // Not the link's key: nothing is sent to it, and another connection may find one.
           if (!b4a.equals(conn.remotePublicKey, link.host)) return fail('offline');
-          met = { member, puzzle };
+          met = { puzzle };
           const { header: req, data: body } = await request(made!, met);
           asked = req.t;
           message.send(frame(req, body ?? null));
@@ -257,8 +255,17 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       left,
     ),
   );
-  // Whose challenge the page will solve: its payload is sent to that member alone.
-  const solvingFor = asked.met.puzzle === null ? null : asked.met.member;
+  // What the challenge the page will solve is for. It names the device that set it, and its solution is sent to
+  // that device alone: every member connects with the link's own key, so the key says nothing of which it is.
+  const solvingFor = asked.met.puzzle?.parameters.data.purpose ?? null;
+
+  const solve = async (challenge: PuzzleChallenge): Promise<string | undefined> => {
+    const given = await opts.solvePuzzle?.(challenge).catch(() => undefined);
+    if (given !== undefined) return given;
+    // Bounded: no member's challenge keeps a page busy for long (the most a busy link asks is well under this).
+    const solution = await solvePuzzle(challenge, MOST_PUZZLE_WORK[challenge.parameters.algorithm]);
+    return solution === null ? undefined : puzzlePayload(challenge, solution);
+  };
 
   return {
     questions: asked.data,
@@ -269,30 +276,37 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       if (answer.length > MAX_FORM_BYTES) throw new FormUnavailable('invalid', 'This answer is too large to send.');
       if (!ENTRY_ID.test(entry)) throw new Error('an entry’s id is 16 to 64 letters, digits, - or _');
       const bytes = new Uint8Array(answer);
-      // The page's solution is used once, by the member that set it: a second try is a new challenge.
-      let solved = puzzle;
+      // Solutions by what their challenge is for: each worked out once, however long it takes, and kept for the
+      // next connection to that member if this one is let go first.
+      const solved = new Map<string, Promise<string | undefined>>();
+      if (puzzle !== undefined && solvingFor !== null) solved.set(solvingFor, Promise.resolve(puzzle));
+      let notTaken = 0;
       await trying(timeoutMs, async (left) => {
         const request = async (asker: FormAsker, met: Met) => {
           let proof: string | undefined;
           if (met.puzzle !== null) {
-            if (solved !== undefined && met.member === solvingFor) {
-              proof = solved;
-              solved = undefined;
-            } else {
-              proof = await opts.solvePuzzle?.(met.puzzle).catch(() => undefined);
-              if (proof === undefined) {
-                // Bounded: no member's challenge keeps a page busy for long (the most a busy link asks is well under this).
-                const solution = await solvePuzzle(met.puzzle, MOST_PUZZLE_WORK[met.puzzle.parameters.algorithm]);
-                if (solution !== null) proof = puzzlePayload(met.puzzle, solution);
-              }
-            }
+            const purpose = met.puzzle.parameters.data.purpose;
+            let work = solved.get(purpose);
+            if (work === undefined) solved.set(purpose, (work = solve(met.puzzle)));
+            proof = await work;
+            if (proof === undefined) solved.delete(purpose);
           }
           return {
             header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, now()), 'base64'), ...(proof === undefined ? {} : { puzzle: proof }) },
             data: bytes,
           };
         };
-        return ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed, share: link.id, now: now() }), visitorSeed, request, left);
+        try {
+          return await ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed, share: link.id, now: now() }), visitorSeed, request, left);
+        } catch (error) {
+          // The solution wasn't taken: used already (its reply was lost), expired, or set by a member since
+          // restarted. A new challenge is solved, twice at most.
+          if (error instanceof FormUnavailable && error.reason === 'puzzle' && notTaken++ < 2) {
+            solved.clear();
+            throw new FormUnavailable('unavailable');
+          }
+          throw error;
+        }
       });
       return { entry };
     },

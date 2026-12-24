@@ -624,14 +624,42 @@ test('one address at the relay’s limit can’t keep visitors off a link by say
 test('a visitor that sends too much, stalls, or says nothing is let go', async () => {
   const { link, serving } = await published({ formTimings: { helloMs: 300, requestMs: 300, leaveMs: 300 } });
   const silent = await raw(link, link.guestSeed);
-  assert.deepEqual((await silent.next())?.header, { t: 'no', reason: 'refused' });
+  assert.deepEqual((await silent.next())?.header, { t: 'no', reason: 'unavailable' });
   await silent.gone;
   const idle = await letIn(link, null);
-  assert.deepEqual((await idle.next())?.header, { t: 'no', reason: 'refused' });
+  assert.deepEqual((await idle.next())?.header, { t: 'no', reason: 'unavailable' });
   await idle.gone;
   const loud = await raw(link, link.guestSeed);
   const chunk = new Uint8Array(200_000);
   for (let i = 0; i < 5; i++) loud.conn.write(chunk);
   await loud.gone;
   serving.stop();
+});
+
+test('the questions come from one member and the answer goes to another, whose own challenge is solved', async () => {
+  const { t, ann, made, serving } = await published();
+  const form = await openForm(made.fragment, opts);
+  const prepared = puzzlePayload(form.puzzle!, (await solvePuzzle(form.puzzle!))!);
+  serving.stop();
+  await ann.close();
+  const ben = await member(BEN, t.host);
+  assert.ok(await ben.serveForm(made));
+  await form.add(bytes('once'), { ...opts, puzzle: prepared });
+  assert.equal(t.rows.size, 1);
+});
+
+test('a check that takes longer than a member waits is finished, and the answer taken on the next try', async () => {
+  const { t, made } = await published({ formTimings: { requestMs: 300 } });
+  let solves = 0;
+  const form = await openForm(made.fragment, {
+    ...opts,
+    solvePuzzle: async (challenge) => {
+      solves++;
+      await wait(1_200);
+      return puzzlePayload(challenge, (await solvePuzzle(challenge))!);
+    },
+  });
+  await form.add(bytes('slow'), { timeoutMs: 30_000 });
+  assert.equal(t.rows.size, 1);
+  assert.equal(solves, 1, 'worked out once, however many connections it took');
 });
