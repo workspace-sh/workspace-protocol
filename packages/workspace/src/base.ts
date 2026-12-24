@@ -57,7 +57,7 @@ import {
 } from './groups.ts';
 import { checkEntry as checkFormEntry, checkPublish as checkFormPublish, checkTaken as checkFormTaken, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormsRecord } from './forms.ts';
 import { formMeetOf } from './share/link.ts';
-import { isWorkspacePath, MAX_BOXES, pathPolicy, pathUnder, readBlock, readBoxes, readKeyRef, scopeCovers, type BlockHeader, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
+import { isDid, isWorkspacePath, MAX_BOXES, pathPolicy, pathUnder, readBlock, readBoxes, readKeyRef, scopeCovers, type BlockHeader, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
 
 import type { BaseApply, Did, Log, LogKey, MultiLog } from '@workspace.sh/p2p-runtime';
 import { didFromPublicKey, keyPairFromSeed, publicKeyFromDid } from '@workspace.sh/p2p-runtime/did';
@@ -421,7 +421,6 @@ async function certifies(cert: unknown, person: Did, did: Did): Promise<boolean>
   }
 }
 
-const isDid = (v: unknown): v is Did => typeof v === 'string' && v.startsWith('did:key:z');
 
 function parse(body: Uint8Array): Record<string, unknown> | null {
   try {
@@ -586,13 +585,47 @@ export function membership(records: readonly SystemRecord[]): Membership {
   return state;
 }
 
+/** This device's own store or log failed: not a record's doing, and not something to carry on past. */
+class StoreFailed extends Error {
+  constructor(cause: unknown) {
+    super('the store failed', { cause });
+  }
+}
+
+/** `target` with each method's failure marked as the store's. */
+function guarded<T extends object>(target: T): T {
+  return new Proxy(target, {
+    get(of, name) {
+      const value = Reflect.get(of, name, of) as unknown;
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        const failed = (e: unknown): never => {
+          throw new StoreFailed(e);
+        };
+        try {
+          const out = (value as (...a: unknown[]) => unknown).apply(of, args);
+          return out instanceof Promise ? out.catch(failed) : out;
+        } catch (e) {
+          return failed(e);
+        }
+      };
+    },
+  });
+}
+
+/** The longest a managing record is: the largest, a key given to many devices, is well under this. */
+const MAX_RECORD_BYTES = 1024 * 1024;
+
 /**
  * The workspace's `apply`. `baseKey` is read when a block is applied, never
  * before: a new base learns its key only once it exists. `rootDid` is the
  * workspace's root: every invocation a record carries must be about it.
  */
 export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
-  return async (nodes, views, host) => {
+  return async (nodes, ownViews, ownHost) => {
+    // A failure of this device's own store is marked as one, so it is never taken for a record that can't be read.
+    const views = { data: guarded(ownViews.data), system: guarded(ownViews.system) };
+    const host = guarded(ownHost);
     // Read once per batch from the system view (small: one record per member
     // and per writer), then kept in step with what this batch adds.
     const records: SystemRecord[] = [];
@@ -600,14 +633,24 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
       const r = parse(await views.system.get(i));
       if (r !== null) records.push(r as SystemRecord);
     }
-    const state = membership(records);
-    const bound = new Map<LogKey, Extract<SystemRecord, { t: 'person' }>>();
-    for (const r of records) if (r.t === 'person') bound.set(r.key, r);
-    const named = new Map<LogKey, string>();
-    for (const r of records) if (r.t === 'name') named.set(r.key, r.name);
+    let state = membership(records);
+    let bound = new Map<LogKey, Extract<SystemRecord, { t: 'person' }>>();
+    let named = new Map<LogKey, string>();
     // Each invocation counts once: one copied into a later block is not a second admission.
-    const applied = new Set<string>();
-    for (const r of records) if ('cid' in r && typeof r.cid === 'string') applied.add(r.cid);
+    let applied = new Set<string>();
+    // What is held in step with the records, read from them.
+    const reread = () => {
+      state = membership(records);
+      bound = new Map();
+      named = new Map();
+      applied = new Set();
+      for (const r of records) {
+        if (r.t === 'person') bound.set(r.key, r);
+        if (r.t === 'name') named.set(r.key, r.name);
+        if ('cid' in r && typeof r.cid === 'string') applied.add(r.cid);
+      }
+    };
+    reread();
     const record = async (r: SystemRecord) => {
       records.push(r);
       if ('cid' in r && typeof r.cid === 'string') applied.add(r.cid);
@@ -621,408 +664,414 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
     };
 
     for (const node of nodes) {
-      const block = node.value;
-      if (block === null || block.length === 0) continue;
-      const body = block.subarray(1);
-      if (block[0] === DATA) {
-        // Only writers' blocks reach here unacknowledged; an optimistic data
-        // block from anyone else is never acknowledged, so never applied.
-        if (node.optimistic) continue;
-        // A document block names the paths it touches and the key it is sealed
-        // under (#186): its writer must be able to edit every one of them, and
-        // the key's scope cover them all. Anything else is dropped here, on
-        // every device alike.
-        const sealed = readBlock(body);
-        if (sealed === null || !(await mayWriteBlock(node.from, sealed.header, baseKey(), rootDid, records, state))) continue;
-        await views.data.append(authored(node.from, body));
-        continue;
-      }
-      if (block[0] !== SYSTEM) continue;
-      const v = parse(body);
-      if (v === null) continue;
-
-      // Managing records come from writers, or optimistically from an Admin or
-      // Manager that isn't a writer yet: the invocation is the authority,
-      // and its issuer reaches no further than its own role (§ Levels rule 3).
-      if (v.t === 'member') {
-        const a = await authorisedOnce(v, MEMBERS_ADD);
-        if (a === null || !isDid(a.args.did)) continue;
-        const did = a.args.did;
-        const role = isRole(a.args.role) ? a.args.role : undefined;
-        const invite = typeof a.args.invite === 'string' && a.args.invite.length <= 200 ? a.args.invite : undefined;
-        // Its reach over the whole workspace: none for a chain limited to a path.
-        const reach = reachOf(a, rootDid, state);
-        const now = rankNow(state, rootDid, did);
-        if (did === rootDid) continue;
-        if (a.args.path === undefined) {
-          if (RANK[role ?? 'editor'] > reach || now > reach) continue;
-        } else {
-          // Admitted to a path alone, naming it, by one who manages there at that role (a Manager given
-          // that path alone signs only with it). Someone already in the workspace, or a device a member
-          // linked, is narrowed to a path only by one who reaches them over the whole workspace.
-          const path = a.args.path;
-          if (a.args.scoped !== true || !isWorkspacePath(path) || role === 'admin') continue;
-          if (pathRank(state, rootDid, a.issuer, path) < Math.max(RANK.manager, RANK[role ?? 'editor'])) continue;
-          if (state.via.has(did) || (now >= 0 && (reach < RANK.manager || now > reach))) continue;
+      // A record that can't be read is skipped, the same on every device: it never stops the log.
+      try {
+        const block = node.value;
+        if (block === null || block.length === 0) continue;
+        const body = block.subarray(1);
+        if (block[0] === DATA) {
+          // Only writers' blocks reach here unacknowledged; an optimistic data
+          // block from anyone else is never acknowledged, so never applied.
+          if (node.optimistic) continue;
+          // A document block names the paths it touches and the key it is sealed
+          // under (#186): its writer must be able to edit every one of them, and
+          // the key's scope cover them all. Anything else is dropped here, on
+          // every device alike.
+          const sealed = readBlock(body);
+          if (sealed === null || !(await mayWriteBlock(node.from, sealed.header, baseKey(), rootDid, records, state))) continue;
+          await views.data.append(authored(node.from, body));
+          continue;
         }
-        // Nobody in a group given a role on the whole workspace is admitted to paths alone (groups.ts).
-        if (a.args.scoped === true && groupsOf(state, did).some((g) => g.role !== null)) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        state.members.add(did);
-        state.removed.delete(did);
-        state.removals.delete(did);
-        state.via.delete(did);
-        if (role) state.roles.set(did, role);
-        else state.roles.delete(did);
-        if (invite) state.inviteUses.set(invite, (state.inviteUses.get(invite) ?? new Set()).add(did));
-        // Admitted to paths alone: what it holds comes from `grant` records, never a whole-workspace grant or the root key.
-        const scoped = a.args.scoped === true;
-        if (scoped) state.scoped.add(did);
-        else state.scoped.delete(did);
-        // When, whole seconds, as the invocation says: the Members list's `joined`.
-        const at = typeof a.args.at === 'number' && Number.isSafeInteger(a.args.at) ? { at: a.args.at } : {};
-        await record({ t: 'member', did, ...(role ? { role } : {}), ...(scoped ? { scoped: true as const } : {}), cid: a.cid, ...(invite ? { invite } : {}), ...at });
-      } else if (v.t === 'key') {
-        // A content key (workspace-protocol#186). Minting one is sharing
-        // (`/workspace/files/share/key`): a Viewer never mints. Adding boxes to
-        // a key already in the log gives it only to those the log admits to
-        // its scope, so anyone who reads there may (`/workspace/files/read/key`),
-        // as a Viewer's device does for the devices it links. A path scope's
-        // invocation names its path, so a grant's `.path` policy decides it.
-        // Or a device's own invocation, when what a group gives its member is the authority (groups.ts).
-        const selfMinted = v.self === undefined ? null : await selfInvoked(v, KEY_MINT, rootDid);
-        const minted = (await authorisedOnce(v, KEY_MINT)) ?? (selfMinted !== null && !applied.has(selfMinted.cid) ? selfMinted : null);
-        const selfGiven = minted !== null || v.self === undefined ? null : await selfInvoked(v, KEY_GIVE, rootDid);
-        const a = minted ?? (await authorisedOnce(v, KEY_GIVE)) ?? (selfGiven !== null && !applied.has(selfGiven.cid) ? selfGiven : null);
-        if (a === null) continue;
-        const ref = readKeyRef(a.args);
-        const read = readBoxes(a.args.sealedBy);
-        if (ref === null || read === null) continue;
-        // Boxes this giver already gave for this key add nothing: its devices can give the same one at once, and a
-        // record of nothing but those is kept by no device. Only its recipient can tell whether a box opens, so
-        // another giver's box for the same recipient is kept: one that opens to something else never shuts out one
-        // that opens. One box per giver (a member, with the devices it linked) bounds what anyone adds.
-        const giver = a.issuer === rootDid ? rootDid : (state.via.get(a.issuer) ?? a.issuer);
-        const given = boxesGiven(records, ref, state, rootDid);
-        const boxes = read.filter((b, i) => !given.has(`${giver}>${boxName(b)}`) && read.findIndex((c) => boxName(c) === boxName(b)) === i);
-        if (boxes.length === 0 && minted === null) continue;
-        if (a.held === null && a.issuer !== rootDid && !groupKeyAuthority(state, a.issuer, ref.scope, minted !== null ? RANK.editor : RANK.viewer)) continue;
-        if (ref.scope.kind === 'group') {
-          // A group's key (groups.ts): to its members' devices alone.
-          const groupKnown = records.some((r) => r.t === 'key' && sameKey(r, ref));
-          if (!groupKeyAllowed(state, rootDid, ref, a.issuer, boxes, minted !== null, groupKnown, (d) => writesAnywhere(state, d, roleOf))) continue;
+        if (block[0] !== SYSTEM || block.length > MAX_RECORD_BYTES) continue;
+        const v = parse(body);
+        if (v === null) continue;
+
+        // Managing records come from writers, or optimistically from an Admin or
+        // Manager that isn't a writer yet: the invocation is the authority,
+        // and its issuer reaches no further than its own role (§ Levels rule 3).
+        if (v.t === 'member') {
+          const a = await authorisedOnce(v, MEMBERS_ADD);
+          if (a === null || !isDid(a.args.did)) continue;
+          const did = a.args.did;
+          const role = isRole(a.args.role) ? a.args.role : undefined;
+          const invite = typeof a.args.invite === 'string' && a.args.invite.length <= 200 ? a.args.invite : undefined;
+          // Its reach over the whole workspace: none for a chain limited to a path.
+          const reach = reachOf(a, rootDid, state);
+          const now = rankNow(state, rootDid, did);
+          if (did === rootDid) continue;
+          if (a.args.path === undefined) {
+            if (RANK[role ?? 'editor'] > reach || now > reach) continue;
+          } else {
+            // Admitted to a path alone, naming it, by one who manages there at that role (a Manager given
+            // that path alone signs only with it). Someone already in the workspace, or a device a member
+            // linked, is narrowed to a path only by one who reaches them over the whole workspace.
+            const path = a.args.path;
+            if (a.args.scoped !== true || !isWorkspacePath(path) || role === 'admin') continue;
+            if (pathRank(state, rootDid, a.issuer, path) < Math.max(RANK.manager, RANK[role ?? 'editor'])) continue;
+            if (state.via.has(did) || (now >= 0 && (reach < RANK.manager || now > reach))) continue;
+          }
+          // Nobody in a group given a role on the whole workspace is admitted to paths alone (groups.ts).
+          if (a.args.scoped === true && groupsOf(state, did).some((g) => g.role !== null)) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          state.members.add(did);
+          state.removed.delete(did);
+          state.removals.delete(did);
+          state.via.delete(did);
+          if (role) state.roles.set(did, role);
+          else state.roles.delete(did);
+          if (invite) state.inviteUses.set(invite, (state.inviteUses.get(invite) ?? new Set()).add(did));
+          // Admitted to paths alone: what it holds comes from `grant` records, never a whole-workspace grant or the root key.
+          const scoped = a.args.scoped === true;
+          if (scoped) state.scoped.add(did);
+          else state.scoped.delete(did);
+          // When, whole seconds, as the invocation says: the Members list's `joined`.
+          const at = typeof a.args.at === 'number' && Number.isSafeInteger(a.args.at) ? { at: a.args.at } : {};
+          await record({ t: 'member', did, ...(role ? { role } : {}), ...(scoped ? { scoped: true as const } : {}), cid: a.cid, ...(invite ? { invite } : {}), ...at });
+        } else if (v.t === 'key') {
+          // A content key (workspace-protocol#186). Minting one is sharing
+          // (`/workspace/files/share/key`): a Viewer never mints. Adding boxes to
+          // a key already in the log gives it only to those the log admits to
+          // its scope, so anyone who reads there may (`/workspace/files/read/key`),
+          // as a Viewer's device does for the devices it links. A path scope's
+          // invocation names its path, so a grant's `.path` policy decides it.
+          // Or a device's own invocation, when what a group gives its member is the authority (groups.ts).
+          const selfMinted = v.self === undefined ? null : await selfInvoked(v, KEY_MINT, rootDid);
+          const minted = (await authorisedOnce(v, KEY_MINT)) ?? (selfMinted !== null && !applied.has(selfMinted.cid) ? selfMinted : null);
+          const selfGiven = minted !== null || v.self === undefined ? null : await selfInvoked(v, KEY_GIVE, rootDid);
+          const a = minted ?? (await authorisedOnce(v, KEY_GIVE)) ?? (selfGiven !== null && !applied.has(selfGiven.cid) ? selfGiven : null);
+          if (a === null) continue;
+          const ref = readKeyRef(a.args);
+          const read = readBoxes(a.args.sealedBy);
+          if (ref === null || read === null) continue;
+          // Boxes this giver already gave for this key add nothing: its devices can give the same one at once, and a
+          // record of nothing but those is kept by no device. Only its recipient can tell whether a box opens, so
+          // another giver's box for the same recipient is kept: one that opens to something else never shuts out one
+          // that opens. One box per giver (a member, with the devices it linked) bounds what anyone adds.
+          const giver = a.issuer === rootDid ? rootDid : (state.via.get(a.issuer) ?? a.issuer);
+          const given = boxesGiven(records, ref, state, rootDid);
+          const boxes = read.filter((b, i) => !given.has(`${giver}>${boxName(b)}`) && read.findIndex((c) => boxName(c) === boxName(b)) === i);
+          if (boxes.length === 0 && minted === null) continue;
+          if (a.held === null && a.issuer !== rootDid && !groupKeyAuthority(state, a.issuer, ref.scope, minted !== null ? RANK.editor : RANK.viewer)) continue;
+          if (ref.scope.kind === 'group') {
+            // A group's key (groups.ts): to its members' devices alone.
+            const groupKnown = records.some((r) => r.t === 'key' && sameKey(r, ref));
+            if (!groupKeyAllowed(state, rootDid, ref, a.issuer, boxes, minted !== null, groupKnown, (d) => writesAnywhere(state, d, roleOf))) continue;
+            if (node.optimistic) await host.ackWriter(node.from);
+            await record({ t: 'key', ...ref, by: a.issuer, sealedBy: boxes, cid: a.cid });
+            continue;
+          }
+          const scopePath = ref.scope.kind === 'path' ? ref.scope.path : null;
+          if (scopePath !== null && (a.args.path !== scopePath || !isWorkspacePath(scopePath))) continue;
+          const issuer = a.issuer === rootDid ? rootDid : (state.via.get(a.issuer) ?? a.issuer);
+          const reach = scopePath === null ? wholeRank(state, rootDid, a.issuer) : pathRank(state, rootDid, a.issuer, scopePath);
+          if (reach < (minted !== null ? RANK.editor : RANK.viewer)) continue;
+          const known = records.some((r) => r.t === 'key' && sameKey(r, ref));
+          if (minted === null && !known) continue;
+          // A new key is minted at the next epoch for its scope, or at the newest one, as two devices minting at once
+          // both do (writers use the lowest id): never further ahead, so the next rotation always has an epoch to take.
+          if (!known) {
+            const newest = newestEpoch(records, ref.scope);
+            if (ref.epoch !== newest + 1 && ref.epoch !== newest) continue;
+          }
+          let fits = true;
+          for (const b of boxes) {
+            if ('to' in b) {
+              // Never the root key to someone admitted to paths alone; otherwise anyone the log admits to the scope.
+              const rank = scopePath === null ? wholeRank(state, rootDid, b.to) : pathRank(state, rootDid, b.to, scopePath);
+              if (scopePath === null && state.scoped.has(state.via.get(b.to) ?? b.to)) fits = false;
+              else if (issuer !== rootDid && b.to !== rootDid && rank < RANK.viewer) fits = false;
+            } else {
+              // Under a key of a folder above it, already in the log; the root's key has nothing above it.
+              const parent = b.under;
+              const above =
+                scopePath !== null &&
+                (parent.scope.kind === 'root' ||
+                  (parent.scope.kind === 'path' && parent.scope.path.endsWith('/') && parent.scope.path !== scopePath && pathUnder(scopePath, parent.scope.path)));
+              const known = (ref: KeyRef) => records.some((r) => r.t === 'key' && sameKey(r, ref));
+              // Or under the key of a group the path was given to (groups.ts).
+              if (!(above && known(parent)) && !(scopePath !== null && groupHoldsUnder(state, parent, scopePath, known))) fits = false;
+            }
+            if (!fits) break;
+          }
+          if (!fits) continue;
           if (node.optimistic) await host.ackWriter(node.from);
           await record({ t: 'key', ...ref, by: a.issuer, sealedBy: boxes, cid: a.cid });
-          continue;
-        }
-        const scopePath = ref.scope.kind === 'path' ? ref.scope.path : null;
-        if (scopePath !== null && (a.args.path !== scopePath || !isWorkspacePath(scopePath))) continue;
-        const issuer = a.issuer === rootDid ? rootDid : (state.via.get(a.issuer) ?? a.issuer);
-        const reach = scopePath === null ? wholeRank(state, rootDid, a.issuer) : pathRank(state, rootDid, a.issuer, scopePath);
-        if (reach < (minted !== null ? RANK.editor : RANK.viewer)) continue;
-        const known = records.some((r) => r.t === 'key' && sameKey(r, ref));
-        if (minted === null && !known) continue;
-        // A new key is minted at the next epoch for its scope, or at the newest one, as two devices minting at once
-        // both do (writers use the lowest id): never further ahead, so the next rotation always has an epoch to take.
-        if (!known) {
-          const newest = newestEpoch(records, ref.scope);
-          if (ref.epoch !== newest + 1 && ref.epoch !== newest) continue;
-        }
-        let fits = true;
-        for (const b of boxes) {
-          if ('to' in b) {
-            // Never the root key to someone admitted to paths alone; otherwise anyone the log admits to the scope.
-            const rank = scopePath === null ? wholeRank(state, rootDid, b.to) : pathRank(state, rootDid, b.to, scopePath);
-            if (scopePath === null && state.scoped.has(state.via.get(b.to) ?? b.to)) fits = false;
-            else if (issuer !== rootDid && b.to !== rootDid && rank < RANK.viewer) fits = false;
-          } else {
-            // Under a key of a folder above it, already in the log; the root's key has nothing above it.
-            const parent = b.under;
-            const above =
-              scopePath !== null &&
-              (parent.scope.kind === 'root' ||
-                (parent.scope.kind === 'path' && parent.scope.path.endsWith('/') && parent.scope.path !== scopePath && pathUnder(scopePath, parent.scope.path)));
-            const known = (ref: KeyRef) => records.some((r) => r.t === 'key' && sameKey(r, ref));
-            // Or under the key of a group the path was given to (groups.ts).
-            if (!(above && known(parent)) && !(scopePath !== null && groupHoldsUnder(state, parent, scopePath, known))) fits = false;
+        } else if (v.t === 'grant') {
+          // A folder or file shared with a member (#186 step 3): an invocation of
+          // `/workspace/files/share {path, did, role}`, so a grant's own `.path`
+          // policy limits where its holder shares. The issuer shares only what it
+          // holds, at its role there or below (Levels rule 3), and only with a
+          // member admitted itself.
+          const a = await authorisedOnce(v, SHARE);
+          if (a !== null && a.args.group !== undefined) {
+            // Given to a group (groups.ts): no delegation of its own; its members hold it through the log.
+            const g = isWorkspacePath(a.args.path) ? groupGrantRecord(a, state, pathRank(state, rootDid, a.issuer, a.args.path)) : null;
+            if (g === null) continue;
+            if (node.optimistic) await host.ackWriter(node.from);
+            await record(g);
+            continue;
           }
-          if (!fits) break;
-        }
-        if (!fits) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        await record({ t: 'key', ...ref, by: a.issuer, sealedBy: boxes, cid: a.cid });
-      } else if (v.t === 'grant') {
-        // A folder or file shared with a member (#186 step 3): an invocation of
-        // `/workspace/files/share {path, did, role}`, so a grant's own `.path`
-        // policy limits where its holder shares. The issuer shares only what it
-        // holds, at its role there or below (Levels rule 3), and only with a
-        // member admitted itself.
-        const a = await authorisedOnce(v, SHARE);
-        if (a !== null && a.args.group !== undefined) {
-          // Given to a group (groups.ts): no delegation of its own; its members hold it through the log.
-          const g = isWorkspacePath(a.args.path) ? groupGrantRecord(a, state, pathRank(state, rootDid, a.issuer, a.args.path)) : null;
-          if (g === null) continue;
+          if (a === null || !isDid(a.args.did) || !isWorkspacePath(a.args.path) || !isRole(a.args.role) || a.args.role === 'admin') continue;
+          const did = a.args.did;
+          const path = a.args.path;
+          const role = a.args.role;
+          if (did === rootDid || !state.members.has(did) || state.removed.has(did) || state.via.has(did)) continue;
+          const reach = pathRank(state, rootDid, a.issuer, path);
+          if (reach < RANK.editor || RANK[role] > reach) continue;
+          if (typeof v.envelope !== 'string' || !(await pathGrantHolds(v.envelope, a.issuer, did, path, role, rootDid))) continue;
           if (node.optimistic) await host.ackWriter(node.from);
-          await record(g);
-          continue;
-        }
-        if (a === null || !isDid(a.args.did) || !isWorkspacePath(a.args.path) || !isRole(a.args.role) || a.args.role === 'admin') continue;
-        const did = a.args.did;
-        const path = a.args.path;
-        const role = a.args.role;
-        if (did === rootDid || !state.members.has(did) || state.removed.has(did) || state.via.has(did)) continue;
-        const reach = pathRank(state, rootDid, a.issuer, path);
-        if (reach < RANK.editor || RANK[role] > reach) continue;
-        if (typeof v.envelope !== 'string' || !(await pathGrantHolds(v.envelope, a.issuer, did, path, role, rootDid))) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        const grant: MemberGrant = { t: 'grant', to: did, path, role, by: a.issuer, envelope: v.envelope, cid: a.cid };
-        state.grants.push(grant);
-        await record(grant);
-      } else if (v.t === 'ungrant') {
-        // A path taken back from a member: by anyone who could have given what
-        // it holds there, at its role on that path or above (Levels rule 3).
-        // Its key is renewed lazily, at the next write under it (#186).
-        const a = await authorisedOnce(v, SHARE);
-        if (a !== null && a.args.group !== undefined) {
-          // From a group (groups.ts): writer keys it took away leave the base here.
-          const r = isWorkspacePath(a.args.path) ? groupUngrantRecord(a, state, pathRank(state, rootDid, a.issuer, a.args.path)) : null;
+          const grant: MemberGrant = { t: 'grant', to: did, path, role, by: a.issuer, envelope: v.envelope, cid: a.cid };
+          state.grants.push(grant);
+          await record(grant);
+        } else if (v.t === 'ungrant') {
+          // A path taken back from a member: by anyone who could have given what
+          // it holds there, at its role on that path or above (Levels rule 3).
+          // Its key is renewed lazily, at the next write under it (#186).
+          const a = await authorisedOnce(v, SHARE);
+          if (a !== null && a.args.group !== undefined) {
+            // From a group (groups.ts): writer keys it took away leave the base here.
+            const r = isWorkspacePath(a.args.path) ? groupUngrantRecord(a, state, pathRank(state, rootDid, a.issuer, a.args.path)) : null;
+            if (r === null) continue;
+            if (node.optimistic) await host.ackWriter(node.from);
+            const before = new Map(state.writers);
+            await record(r);
+            for (const key of writersDropped(before, state.writers)) await host.removeWriter(key);
+            continue;
+          }
+          if (a === null || a.args.ungrant !== true || !isDid(a.args.did) || !isWorkspacePath(a.args.path)) continue;
+          const did = a.args.did;
+          const path = a.args.path;
+          const held = state.grants.filter((g) => g.to === did && g.path === path);
+          if (held.length === 0) continue;
+          const reach = pathRank(state, rootDid, a.issuer, path);
+          if (reach < RANK.editor || held.some((g) => RANK[g.role] > reach)) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          for (let i = state.grants.length - 1; i >= 0; i--) if (state.grants[i]!.to === did && state.grants[i]!.path === path) state.grants.splice(i, 1);
+          await record({ t: 'ungrant', to: did, path, by: a.issuer, cid: a.cid });
+        } else if (v.t === 'group') {
+          // Groups (groups.ts): checked there against reach; writer keys a group change takes away leave the base here.
+          const a = await authorisedOnce(v, GROUPS);
+          const r = a === null ? null : groupRecord(a, rootDid, state);
           if (r === null) continue;
           if (node.optimistic) await host.ackWriter(node.from);
           const before = new Map(state.writers);
           await record(r);
           for (const key of writersDropped(before, state.writers)) await host.removeWriter(key);
-          continue;
-        }
-        if (a === null || a.args.ungrant !== true || !isDid(a.args.did) || !isWorkspacePath(a.args.path)) continue;
-        const did = a.args.did;
-        const path = a.args.path;
-        const held = state.grants.filter((g) => g.to === did && g.path === path);
-        if (held.length === 0) continue;
-        const reach = pathRank(state, rootDid, a.issuer, path);
-        if (reach < RANK.editor || held.some((g) => RANK[g.role] > reach)) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        for (let i = state.grants.length - 1; i >= 0; i--) if (state.grants[i]!.to === did && state.grants[i]!.path === path) state.grants.splice(i, 1);
-        await record({ t: 'ungrant', to: did, path, by: a.issuer, cid: a.cid });
-      } else if (v.t === 'group') {
-        // Groups (groups.ts): checked there against reach; writer keys a group change takes away leave the base here.
-        const a = await authorisedOnce(v, GROUPS);
-        const r = a === null ? null : groupRecord(a, rootDid, state);
-        if (r === null) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        const before = new Map(state.writers);
-        await record(r);
-        for (const key of writersDropped(before, state.writers)) await host.removeWriter(key);
-      } else if (v.t === 'relays') {
-        const a = await authorisedOnce(v, SETTINGS_RELAYS);
-        if (a === null || typeof a.args.allow !== 'boolean' || reachOf(a, rootDid, state) < RANK.manager) continue;
-        const allow = a.args.allow;
-        const only = allow && a.args.only !== undefined ? relayList(a.args.only) : null;
-        // A list that does not read as relays is refused whole, not trimmed.
-        if (only === undefined) continue;
-        if (state.relaysAllowed === allow && JSON.stringify(state.relaysOnly) === JSON.stringify(only)) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        state.relaysAllowed = allow;
-        state.relaysOnly = only;
-        await record({ t: 'relays', allow, ...(only ? { only } : {}), cid: a.cid });
-      } else if (v.t === 'role') {
-        const a = await authorisedOnce(v, MEMBERS_ROLE);
-        if (a === null || !isDid(a.args.did) || !isRole(a.args.role)) continue;
-        const did = a.args.did;
-        const role = a.args.role;
-        // Only for a member admitted itself: a vouched device has the role of the member that vouched for it.
-        if (!state.members.has(did) || state.removed.has(did) || state.via.has(did)) continue;
-        if ((state.roles.get(did) ?? 'editor') === role) continue;
-        const reach = reachOf(a, rootDid, state);
-        if (did === rootDid || RANK[role] > reach || rankNow(state, rootDid, did) > reach) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        state.roles.set(did, role);
-        if (!writesAnywhere(state, did, roleOf)) {
+        } else if (v.t === 'relays') {
+          const a = await authorisedOnce(v, SETTINGS_RELAYS);
+          if (a === null || typeof a.args.allow !== 'boolean' || reachOf(a, rootDid, state) < RANK.manager) continue;
+          const allow = a.args.allow;
+          const only = allow && a.args.only !== undefined ? relayList(a.args.only) : null;
+          // A list that does not read as relays is refused whole, not trimmed.
+          if (only === undefined) continue;
+          if (state.relaysAllowed === allow && JSON.stringify(state.relaysOnly) === JSON.stringify(only)) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          state.relaysAllowed = allow;
+          state.relaysOnly = only;
+          await record({ t: 'relays', allow, ...(only ? { only } : {}), cid: a.cid });
+        } else if (v.t === 'role') {
+          const a = await authorisedOnce(v, MEMBERS_ROLE);
+          if (a === null || !isDid(a.args.did) || !isRole(a.args.role)) continue;
+          const did = a.args.did;
+          const role = a.args.role;
+          // Only for a member admitted itself: a vouched device has the role of the member that vouched for it.
+          if (!state.members.has(did) || state.removed.has(did) || state.via.has(did)) continue;
+          if ((state.roles.get(did) ?? 'editor') === role) continue;
+          const reach = reachOf(a, rootDid, state);
+          if (did === rootDid || RANK[role] > reach || rankNow(state, rootDid, did) > reach) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          state.roles.set(did, role);
+          if (!writesAnywhere(state, did, roleOf)) {
+            for (const d of [did, ...vouchedBy(state, did)]) {
+              for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
+              state.writers.delete(d);
+            }
+          }
+          await record({ t: 'role', did, role, cid: a.cid });
+        } else if (v.t === 'remove') {
+          const a = await authorisedOnce(v, MEMBERS_REMOVE);
+          if (a === null || !isDid(a.args.did)) continue;
+          const did = a.args.did;
+          // Only one who manages the whole workspace removes, and only someone it reaches: a chain limited to a
+          // path reaches -1, which would otherwise pass for anyone not a member yet, and remove them ahead of time.
+          const reach = reachOf(a, rootDid, state);
+          if (did === rootDid || reach < RANK.manager || rankNow(state, rootDid, did) > reach) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          // Kept with the invocation, which a gate refusing the device sends it as the reason.
+          const at = typeof a.args.at === 'number' && Number.isSafeInteger(a.args.at) ? { at: a.args.at } : {};
+          const removal: SystemRecord = { t: 'remove', did, cid: a.cid, ucan: v.ucan as string, ...at };
+          // Its groups first, while `via` still says whose device it was (groups.ts).
+          foldGroups(state, removal, roleOf);
           for (const d of [did, ...vouchedBy(state, did)]) {
             for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
             state.writers.delete(d);
+            state.via.delete(d);
+            state.removals.set(d, removal);
+            if (d !== did) state.members.delete(d);
           }
-        }
-        await record({ t: 'role', did, role, cid: a.cid });
-      } else if (v.t === 'remove') {
-        const a = await authorisedOnce(v, MEMBERS_REMOVE);
-        if (a === null || !isDid(a.args.did)) continue;
-        const did = a.args.did;
-        // Only one who manages the whole workspace removes, and only someone it reaches: a chain limited to a
-        // path reaches -1, which would otherwise pass for anyone not a member yet, and remove them ahead of time.
-        const reach = reachOf(a, rootDid, state);
-        if (did === rootDid || reach < RANK.manager || rankNow(state, rootDid, did) > reach) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        // Kept with the invocation, which a gate refusing the device sends it as the reason.
-        const at = typeof a.args.at === 'number' && Number.isSafeInteger(a.args.at) ? { at: a.args.at } : {};
-        const removal: SystemRecord = { t: 'remove', did, cid: a.cid, ucan: v.ucan as string, ...at };
-        // Its groups first, while `via` still says whose device it was (groups.ts).
-        foldGroups(state, removal, roleOf);
-        for (const d of [did, ...vouchedBy(state, did)]) {
-          for (const w of state.writers.get(d) ?? []) await host.removeWriter(w.key);
-          state.writers.delete(d);
-          state.via.delete(d);
-          state.removals.set(d, removal);
-          if (d !== did) state.members.delete(d);
-        }
-        state.removed.add(did);
-        await record(removal);
-      } else if (v.t === 'invite') {
-        // An invite link made: its chain is its own authority, signed by its
-        // maker, and the log takes it only from a maker who reaches its role.
-        const i = await invited(v.chain, rootDid, state);
-        if (i === null || applied.has(i.id)) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        const at = typeof v.at === 'number' && Number.isSafeInteger(v.at) ? v.at : 0;
-        const r: Extract<SystemRecord, { t: 'invite' }> = { t: 'invite', ...i, at, cid: i.id };
-        state.invites.set(i.id, r);
-        await record(r);
-      } else if (v.t === 'uninvite') {
-        // Anyone who manages may record it; whoever answers a claim decides
-        // whether to honour it (the invite's maker's, the Owner's or an Admin's).
-        const a = await authorisedOnce(v, MEMBERS_UNINVITE);
-        if (a === null || typeof a.args.invite !== 'string' || a.args.invite.length > 200) continue;
-        // A path invite's names its path, which a Manager given that path alone needs to sign it: then it
-        // reaches only an invite the log has to that path, as a Manager there.
-        const path = typeof a.args.path === 'string' && isWorkspacePath(a.args.path) ? a.args.path : undefined;
-        const onPath = path !== undefined && state.invites.get(a.args.invite)?.path === path && pathRank(state, rootDid, a.issuer, path) >= RANK.manager;
-        if (reachOf(a, rootDid, state) < RANK.manager && !onPath) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        state.uninvited.set(a.args.invite, [...(state.uninvited.get(a.args.invite) ?? []), a.issuer]);
-        await record({ t: 'uninvite', invite: a.args.invite, by: a.issuer, cid: a.cid, ...(path ? { path } : {}) });
-      } else if (v.t === 'deliver') {
-        // A grant for a member, from anyone who manages: a writer's block, or
-        // optimistically one from a manager that isn't a writer yet. The envelope is its own authority (its
-        // chain from the root, signed by whoever made it); the log decides
-        // that it is for the role it gives the member now.
-        if (typeof v.envelope !== 'string') continue;
-        const d = await deliverable(v.envelope, rootDid, state);
-        if (d === null || applied.has(d.cid)) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        await record({ t: 'deliver', ...d, envelope: v.envelope });
-      } else if (v.t === 'device' && !node.optimistic && isDid(v.did) && typeof v.membership === 'string') {
-        // A member vouches for another device. Never optimistic, so only a
-        // writer's block; the writer must be a member admitted itself, so what
-        // was vouched for cannot vouch on. The block carries the device's
-        // delegations, each issued by that member on its own chain.
-        const by = [...state.writers].find(([, keys]) => keys.some((w) => w.key === node.from))?.[0];
-        if (by === undefined || !state.members.has(by) || state.removed.has(by) || state.via.has(by)) continue;
-        if (state.members.has(v.did) || state.removed.has(v.did)) continue;
-        if (!(await delegatedBy(v.membership, by, v.did, rootDid))) continue;
-        state.members.add(v.did);
-        state.via.set(v.did, by);
-        await record({ t: 'member', did: v.did, via: by, membership: v.membership });
-      } else if (v.t === 'person' && !node.optimistic) {
-        // A device says whose it is, or that it is no one's: its own
-        // invocation, tying it to the log it writes to.
-        const a = await authorised(v, rootDid, ATTRIBUTE);
-        if (a === null || a.args.writerKey !== node.from || a.args.base !== baseKey()) continue;
-        const did = a.issuer;
-        const person = a.args.person;
-        const last = bound.get(node.from);
-        if (person === null) {
-          if (!last || last.person === null || last.did !== did) continue;
-          const r: SystemRecord = { t: 'person', key: node.from, did, person: null, name: '', at: views.data.length };
+          state.removed.add(did);
+          await record(removal);
+        } else if (v.t === 'invite') {
+          // An invite link made: its chain is its own authority, signed by its
+          // maker, and the log takes it only from a maker who reaches its role.
+          const i = await invited(v.chain, rootDid, state);
+          if (i === null || applied.has(i.id)) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          const at = typeof v.at === 'number' && Number.isSafeInteger(v.at) ? v.at : 0;
+          const r: Extract<SystemRecord, { t: 'invite' }> = { t: 'invite', ...i, at, cid: i.id };
+          state.invites.set(i.id, r);
+          await record(r);
+        } else if (v.t === 'uninvite') {
+          // Anyone who manages may record it; whoever answers a claim decides
+          // whether to honour it (the invite's maker's, the Owner's or an Admin's).
+          const a = await authorisedOnce(v, MEMBERS_UNINVITE);
+          if (a === null || typeof a.args.invite !== 'string' || a.args.invite.length > 200) continue;
+          // A path invite's names its path, which a Manager given that path alone needs to sign it: then it
+          // reaches only an invite the log has to that path, as a Manager there.
+          const path = typeof a.args.path === 'string' && isWorkspacePath(a.args.path) ? a.args.path : undefined;
+          const onPath = path !== undefined && state.invites.get(a.args.invite)?.path === path && pathRank(state, rootDid, a.issuer, path) >= RANK.manager;
+          if (reachOf(a, rootDid, state) < RANK.manager && !onPath) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          state.uninvited.set(a.args.invite, [...(state.uninvited.get(a.args.invite) ?? []), a.issuer]);
+          await record({ t: 'uninvite', invite: a.args.invite, by: a.issuer, cid: a.cid, ...(path ? { path } : {}) });
+        } else if (v.t === 'deliver') {
+          // A grant for a member, from anyone who manages: a writer's block, or
+          // optimistically one from a manager that isn't a writer yet. The envelope is its own authority (its
+          // chain from the root, signed by whoever made it); the log decides
+          // that it is for the role it gives the member now.
+          if (typeof v.envelope !== 'string') continue;
+          const d = await deliverable(v.envelope, rootDid, state);
+          if (d === null || applied.has(d.cid)) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          await record({ t: 'deliver', ...d, envelope: v.envelope });
+        } else if (v.t === 'device' && !node.optimistic && isDid(v.did) && typeof v.membership === 'string') {
+          // A member vouches for another device. Never optimistic, so only a
+          // writer's block; the writer must be a member admitted itself, so what
+          // was vouched for cannot vouch on. The block carries the device's
+          // delegations, each issued by that member on its own chain.
+          const by = [...state.writers].find(([, keys]) => keys.some((w) => w.key === node.from))?.[0];
+          if (by === undefined || !state.members.has(by) || state.removed.has(by) || state.via.has(by)) continue;
+          if (state.members.has(v.did) || state.removed.has(v.did)) continue;
+          if (!(await delegatedBy(v.membership, by, v.did, rootDid))) continue;
+          state.members.add(v.did);
+          state.via.set(v.did, by);
+          await record({ t: 'member', did: v.did, via: by, membership: v.membership });
+        } else if (v.t === 'person' && !node.optimistic) {
+          // A device says whose it is, or that it is no one's: its own
+          // invocation, tying it to the log it writes to.
+          const a = await authorised(v, rootDid, ATTRIBUTE);
+          if (a === null || a.args.writerKey !== node.from || a.args.base !== baseKey()) continue;
+          const did = a.issuer;
+          const person = a.args.person;
+          const last = bound.get(node.from);
+          if (person === null) {
+            if (!last || last.person === null || last.did !== did) continue;
+            const r: SystemRecord = { t: 'person', key: node.from, did, person: null, name: '', at: views.data.length };
+            bound.set(node.from, r);
+            await record(r);
+            continue;
+          }
+          if (!isDid(person)) continue;
+          const name = cleanDeviceName(a.args.name);
+          const parts = cleanNameParts(a.args.parts);
+          if (parts === null) continue;
+          if (last && last.did === did && last.person === person && last.name === name && sameParts(last.parts, parts)) continue;
+          if (!(await certifies(v.cert, person, did))) continue;
+          const r: SystemRecord = { t: 'person', key: node.from, did, person, name, ...(parts ? { parts } : {}), at: views.data.length };
           bound.set(node.from, r);
           await record(r);
-          continue;
-        }
-        if (!isDid(person)) continue;
-        const name = cleanDeviceName(a.args.name);
-        const parts = cleanNameParts(a.args.parts);
-        if (parts === null) continue;
-        if (last && last.did === did && last.person === person && last.name === name && sameParts(last.parts, parts)) continue;
-        if (!(await certifies(v.cert, person, did))) continue;
-        const r: SystemRecord = { t: 'person', key: node.from, did, person, name, ...(parts ? { parts } : {}), at: views.data.length };
-        bound.set(node.from, r);
-        await record(r);
-      } else if (v.t === 'join') {
-        // Or the device's own invocation, when a group is what lets its member write (groups.ts).
-        const a = (await authorised(v, rootDid, JOIN)) ?? (v.self === undefined ? null : await selfInvoked(v, JOIN, rootDid));
-        if (a === null || a.args.base !== baseKey() || a.args.writerKey !== node.from) continue;
-        const did = a.issuer;
-        const blobs = typeof a.args.blobs === 'string' ? (a.args.blobs as LogKey) : undefined;
-        if (!state.members.has(did) || state.removed.has(did)) continue;
-        if (a.held === null ? !groupWrites(state, did) : !writesAnywhere(state, did, roleOf)) continue;
-        if ((state.writers.get(did) ?? []).some((w) => w.key === node.from)) continue;
-        await host.ackWriter(node.from);
-        await host.addWriter(node.from, { indexer: false });
-        state.writers.set(did, [...(state.writers.get(did) ?? []), { key: node.from, ...(blobs ? { blobs } : {}) }]);
-        await record({ t: 'writer', did, key: node.from, ...(blobs ? { blobs } : {}) });
-      } else if (v.t === 'share' && !node.optimistic) {
-        const a = await authorisedOnce(v, SHARE);
-        const share = parseShare(a?.args);
-        if (a === null || share === null) continue;
-        // Whoever records a link shares only where it may edit (#185), each path it covers (#186).
-        const shared = [share.scope.path, ...(share.scope.also ?? [])].map((p, i) => (i === 0 && share.scope.kind === 'folder' ? asFolder(p) : p));
-        // The Owner's own device (the base's first writer) signs as itself, on the root's grant, and isn't a recorded member.
-        if (node.from !== baseKey() && shared.some((p) => pathRank(state, rootDid, a.issuer, p) < RANK.editor)) continue;
-        const last = [...records].reverse().find((r) => (r.t === 'share' || r.t === 'unshare') && r.id === share.id);
-        // A form's key is sealed only to the Owner, the device saying so, and those who may edit its table.
-        const hostBoxesFor = (boxes: readonly KeyBox[], path: string, issuer: Did): KeyBox[] => {
-          const by = state.via.get(issuer) ?? issuer;
-          return boxes.flatMap((b) => ('to' in b && (b.to === rootDid || b.to === issuer || (!state.removed.has(b.to) && pathRank(state, rootDid, b.to, path) >= RANK.editor)) ? [{ to: b.to, box: b.box, by }] : []));
-        };
-        if (share.access === 'form' || (last?.t === 'share' && last.access === 'form')) {
-          // A form link is public and stays what it was made as. Any member may say where its table
-          // went; nobody turns it back on, or turns it into another kind of link.
-          if (last === undefined) {
-            // First recorded by whoever made it: a device that missed that record doesn't take a later one for it.
-            // A link's key, meeting and grant are its own: none may be copied into a second link, whose end
-            // would end the first one too.
-            const taken = records.some((r) => r.t === 'share' && (r.hostDid === share.hostDid || r.meet === share.meet));
-            const meets = share.meet === b4a.toString(formMeetOf(publicKeyFromDid(share.hostDid!)), 'hex');
-            if (!taken && meets && (await grantedBy(share.grant!, share.hostDid!, share.guest, share.id))) {
-              await record({ t: 'share', ...share, hostBoxes: hostBoxesFor(share.hostBoxes!, share.scope.path, a.issuer), madeBy: a.issuer, cid: a.cid });
+        } else if (v.t === 'join') {
+          // Or the device's own invocation, when a group is what lets its member write (groups.ts).
+          const a = (await authorised(v, rootDid, JOIN)) ?? (v.self === undefined ? null : await selfInvoked(v, JOIN, rootDid));
+          if (a === null || a.args.base !== baseKey() || a.args.writerKey !== node.from) continue;
+          const did = a.issuer;
+          const blobs = typeof a.args.blobs === 'string' ? (a.args.blobs as LogKey) : undefined;
+          if (!state.members.has(did) || state.removed.has(did)) continue;
+          if (a.held === null ? !groupWrites(state, did) : !writesAnywhere(state, did, roleOf)) continue;
+          if ((state.writers.get(did) ?? []).some((w) => w.key === node.from)) continue;
+          await host.ackWriter(node.from);
+          await host.addWriter(node.from, { indexer: false });
+          state.writers.set(did, [...(state.writers.get(did) ?? []), { key: node.from, ...(blobs ? { blobs } : {}) }]);
+          await record({ t: 'writer', did, key: node.from, ...(blobs ? { blobs } : {}) });
+        } else if (v.t === 'share' && !node.optimistic) {
+          const a = await authorisedOnce(v, SHARE);
+          const share = parseShare(a?.args);
+          if (a === null || share === null) continue;
+          // Whoever records a link shares only where it may edit (#185), each path it covers (#186).
+          const shared = [share.scope.path, ...(share.scope.also ?? [])].map((p, i) => (i === 0 && share.scope.kind === 'folder' ? asFolder(p) : p));
+          // The Owner's own device (the base's first writer) signs as itself, on the root's grant, and isn't a recorded member.
+          if (node.from !== baseKey() && shared.some((p) => pathRank(state, rootDid, a.issuer, p) < RANK.editor)) continue;
+          const last = [...records].reverse().find((r) => (r.t === 'share' || r.t === 'unshare') && r.id === share.id);
+          // A form's key is sealed only to the Owner, the device saying so, and those who may edit its table.
+          const hostBoxesFor = (boxes: readonly KeyBox[], path: string, issuer: Did): KeyBox[] => {
+            const by = state.via.get(issuer) ?? issuer;
+            return boxes.flatMap((b) => ('to' in b && (b.to === rootDid || b.to === issuer || (!state.removed.has(b.to) && pathRank(state, rootDid, b.to, path) >= RANK.editor)) ? [{ to: b.to, box: b.box, by }] : []));
+          };
+          if (share.access === 'form' || (last?.t === 'share' && last.access === 'form')) {
+            // A form link is public and stays what it was made as. Any member may say where its table
+            // went; nobody turns it back on, or turns it into another kind of link.
+            if (last === undefined) {
+              // First recorded by whoever made it: a device that missed that record doesn't take a later one for it.
+              // A link's key, meeting and grant are its own: none may be copied into a second link, whose end
+              // would end the first one too.
+              const taken = records.some((r) => r.t === 'share' && (r.hostDid === share.hostDid || r.meet === share.meet));
+              const meets = share.meet === b4a.toString(formMeetOf(publicKeyFromDid(share.hostDid!)), 'hex');
+              if (!taken && meets && (await grantedBy(share.grant!, share.hostDid!, share.guest, share.id))) {
+                await record({ t: 'share', ...share, hostBoxes: hostBoxesFor(share.hostBoxes!, share.scope.path, a.issuer), madeBy: a.issuer, cid: a.cid });
+              }
             }
-          }
-          else if (last.t === 'share' && sameForm(last, share) && (node.from === baseKey() || pathRank(state, rootDid, a.issuer, last.scope.path) >= RANK.editor)) {
-            // Said by someone who may edit the table where it was: where it is now, and who else holds its key
-            // (an editor who came later is given it).
-            const hostBoxes = hostBoxesOf(last.hostBoxes ?? [], hostBoxesFor(share.hostBoxes ?? [], share.scope.path, a.issuer));
-            if (last.scope.path !== share.scope.path || hostBoxes.length > (last.hostBoxes?.length ?? 0)) {
-              await record({ ...last, scope: { ...last.scope, path: share.scope.path }, hostBoxes, updatedAt: share.updatedAt, cid: a.cid });
+            else if (last.t === 'share' && sameForm(last, share) && (node.from === baseKey() || pathRank(state, rootDid, a.issuer, last.scope.path) >= RANK.editor)) {
+              // Said by someone who may edit the table where it was: where it is now, and who else holds its key
+              // (an editor who came later is given it).
+              const hostBoxes = hostBoxesOf(last.hostBoxes ?? [], hostBoxesFor(share.hostBoxes ?? [], share.scope.path, a.issuer));
+              if (last.scope.path !== share.scope.path || hostBoxes.length > (last.hostBoxes?.length ?? 0)) {
+                await record({ ...last, scope: { ...last.scope, path: share.scope.path }, hostBoxes, updatedAt: share.updatedAt, cid: a.cid });
+              }
             }
+            continue;
           }
-          continue;
+          await record({ t: 'share', ...share, madeBy: a.issuer, cid: a.cid });
+        } else if (v.t === 'unshare' && !node.optimistic) {
+          const a = await authorisedOnce(v, SHARE);
+          if (a === null || typeof a.args.share !== 'string' || typeof a.args.updatedAt !== 'number') continue;
+          const made = [...records].reverse().find((r) => r.t === 'share' && r.id === a.args.share);
+          // Only whoever made the share, or the workspace's root, takes it back. A form link also by a Manager of
+          // its table: whoever can take someone's editing away can end the link whose key they still hold.
+          const manages = made?.t === 'share' && made.access === 'form' && (node.from === baseKey() || pathRank(state, rootDid, a.issuer, made.scope.path) >= RANK.manager);
+          if (!made || (made.t === 'share' && made.madeBy !== a.issuer && a.issuer !== rootDid && !manages)) continue;
+          const revocations = Array.isArray(a.args.revoke) ? a.args.revoke.filter((r): r is string => typeof r === 'string') : [];
+          await record({ t: 'unshare', id: a.args.share, updatedAt: a.args.updatedAt, madeBy: a.issuer, cid: a.cid, revocations });
+        } else if (v.t === 'form' || v.t === 'form-entry' || v.t === 'form-taken') {
+          // Forms (forms.ts): an invocation from a member's chain, or the device's own, since what decides
+          // is the log: who manages or edits the table's path, and who the form names as its senders.
+          const cmd = v.t === 'form' ? FORM_PUBLISH : v.t === 'form-entry' ? FORM_SUBMIT : FORM_TAKE;
+          const self = v.self === undefined ? null : await selfInvoked(v, cmd, rootDid);
+          const a = (await authorisedOnce(v, cmd)) ?? (self !== null && !applied.has(self.cid) ? self : null);
+          if (a === null) continue;
+          // The Owner's own device (the base's first writer) isn't a recorded member.
+          const rankOn = (path: unknown) => (node.from === baseKey() ? OWNER_RANK : typeof path === 'string' ? pathRank(state, rootDid, a.issuer, path) : -1);
+          const r =
+            v.t === 'form'
+              ? checkFormPublish(a, rankOn(a.args.path), records, RANK.manager)
+              : v.t === 'form-entry'
+                ? checkFormEntry(a, state, records, v)
+                : checkFormTaken(a, rankOn(a.args.path), records, RANK.editor);
+          if (r === null) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          await record(r);
+        } else if (v.t === 'name' && !node.optimistic) {
+          // Never optimistic, so only a writer's block: a device names the log
+          // it writes to, and no other. A name it has already given records
+          // nothing: restating it each session costs nothing, and a client that
+          // restates it too often can't grow the log.
+          const name = cleanDeviceName(v.name);
+          if (named.get(node.from) === name) continue;
+          named.set(node.from, name);
+          await record({ t: 'name', key: node.from, name, at: views.data.length });
         }
-        await record({ t: 'share', ...share, madeBy: a.issuer, cid: a.cid });
-      } else if (v.t === 'unshare' && !node.optimistic) {
-        const a = await authorisedOnce(v, SHARE);
-        if (a === null || typeof a.args.share !== 'string' || typeof a.args.updatedAt !== 'number') continue;
-        const made = [...records].reverse().find((r) => r.t === 'share' && r.id === a.args.share);
-        // Only whoever made the share, or the workspace's root, takes it back. A form link also by a Manager of
-        // its table: whoever can take someone's editing away can end the link whose key they still hold.
-        const manages = made?.t === 'share' && made.access === 'form' && (node.from === baseKey() || pathRank(state, rootDid, a.issuer, made.scope.path) >= RANK.manager);
-        if (!made || (made.t === 'share' && made.madeBy !== a.issuer && a.issuer !== rootDid && !manages)) continue;
-        const revocations = Array.isArray(a.args.revoke) ? a.args.revoke.filter((r): r is string => typeof r === 'string') : [];
-        await record({ t: 'unshare', id: a.args.share, updatedAt: a.args.updatedAt, madeBy: a.issuer, cid: a.cid, revocations });
-      } else if (v.t === 'form' || v.t === 'form-entry' || v.t === 'form-taken') {
-        // Forms (forms.ts): an invocation from a member's chain, or the device's own, since what decides
-        // is the log: who manages or edits the table's path, and who the form names as its senders.
-        const cmd = v.t === 'form' ? FORM_PUBLISH : v.t === 'form-entry' ? FORM_SUBMIT : FORM_TAKE;
-        const self = v.self === undefined ? null : await selfInvoked(v, cmd, rootDid);
-        const a = (await authorisedOnce(v, cmd)) ?? (self !== null && !applied.has(self.cid) ? self : null);
-        if (a === null) continue;
-        // The Owner's own device (the base's first writer) isn't a recorded member.
-        const rankOn = (path: unknown) => (node.from === baseKey() ? OWNER_RANK : typeof path === 'string' ? pathRank(state, rootDid, a.issuer, path) : -1);
-        const r =
-          v.t === 'form'
-            ? checkFormPublish(a, rankOn(a.args.path), records, RANK.manager)
-            : v.t === 'form-entry'
-              ? checkFormEntry(a, state, records, v)
-              : checkFormTaken(a, rankOn(a.args.path), records, RANK.editor);
-        if (r === null) continue;
-        if (node.optimistic) await host.ackWriter(node.from);
-        await record(r);
-      } else if (v.t === 'name' && !node.optimistic) {
-        // Never optimistic, so only a writer's block: a device names the log
-        // it writes to, and no other. A name it has already given records
-        // nothing: restating it each session costs nothing, and a client that
-        // restates it too often can't grow the log.
-        const name = cleanDeviceName(v.name);
-        if (named.get(node.from) === name) continue;
-        named.set(node.from, name);
-        await record({ t: 'name', key: node.from, name, at: views.data.length });
+      } catch (error) {
+        if (error instanceof StoreFailed) throw error.cause;
+        reread();
       }
     }
   };

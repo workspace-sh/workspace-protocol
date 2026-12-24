@@ -27,7 +27,7 @@ import { checkInvocation } from '@workspace.sh/ucan-boundary';
 
 import { parentKey } from './access.ts';
 import { RANK, SHARE as SHARE_CMD, appendKey, appendManaging, isRole, keyRecords, membership, rankNow, reachOf, signed, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
-import { boxTo, boxUnder, isWorkspacePath, keyId, openKeyring, pathUnder, type KeyBox, type KeyRef, type KeyScope, type Keyring } from './keys.ts';
+import { boxTo, boxUnder, isDid, isWorkspacePath, keyId, openKeyring, pathUnder, type KeyBox, type KeyRef, type KeyScope, type Keyring } from './keys.ts';
 
 /** The command every group record invokes; a Manager's `/workspace/manage` covers it. */
 export const GROUPS = '/workspace/manage/groups';
@@ -188,7 +188,7 @@ export function groupRecord(
     return { ...base, op, role };
   }
   const did = a.args.did as Did;
-  if (typeof did !== 'string' || !did.startsWith('did:key:z') || did === rootDid) return null;
+  if (!isDid(did) || did === rootDid) return null;
   if (op === 'add') {
     // A member admitted itself: a linked device is in its member's groups already.
     if (!state.members.has(did) || state.removed.has(did) || state.via.has(did) || g.members.has(did)) return null;
@@ -277,7 +277,7 @@ export async function selfInvoked(
   cmd: string,
   rootDid: Did,
 ): Promise<{ issuer: Did; args: Record<string, unknown>; cid: string; holders: Did[]; held: null } | null> {
-  if (typeof block.ucan !== 'string' || typeof block.self !== 'string' || !block.self.startsWith('did:key:z')) return null;
+  if (typeof block.ucan !== 'string' || !isDid(block.self)) return null;
   const self = block.self as Did;
   const checked = await checkInvocation(b4a.from(block.ucan, 'base64'), { audience: self, subject: self, cmd, now: 0 });
   if (!checked.ok || checked.invocation.issuer !== self || checked.invocation.args.root !== rootDid) return null;
