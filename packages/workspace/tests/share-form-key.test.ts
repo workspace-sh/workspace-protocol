@@ -13,7 +13,7 @@ import type { CreateRuntimeOptions } from '@workspace.sh/p2p-runtime';
 import { didFromSeed, keyPairFromSeed } from '@workspace.sh/p2p-runtime';
 import { principalFromSeed } from '@workspace.sh/ucan-boundary';
 
-import { recordShare, systemRecords } from '../src/base.ts';
+import { hostBoxesOf, recordShare, systemRecords } from '../src/base.ts';
 import { Workspace } from '../src/index.ts';
 import { issueFormGrant } from '../src/share/form-grant.ts';
 import { formMeetOf } from '../src/share/link.ts';
@@ -112,4 +112,56 @@ test('an editor of another folder can’t copy a form link, move it to its own t
   assert.equal((await linkOn(owner))?.path, 'Intake.table');
   await new Promise((r) => setTimeout(r, 2_000));
   assert.equal((await linkOn(other))?.host, undefined);
+});
+
+test('a box another member gave never keeps a device from being given its own', () => {
+  const [bad, good, to] = ['did:key:zBad', 'did:key:zGood', 'did:key:zLater'] as const;
+  const had = hostBoxesOf([], [{ to, box: 'nothing', by: bad }]);
+  assert.equal(hostBoxesOf(had, [{ to, box: 'more', by: bad }]).length, 1, 'one from each giver');
+  assert.deepEqual(hostBoxesOf(had, [{ to, box: 'key', by: good }]).map((b) => b.box), ['nothing', 'key']);
+});
+
+test('a link says who holds its key and may no longer edit, and a Manager can turn it off', { timeout: 240_000 }, async (t) => {
+  const testnet = await require('hyperdht/testnet.js')(3);
+  const base = await mkdtemp(join(tmpdir(), 'ws-form-key-'));
+  const bootstrap = testnet.bootstrap;
+  const closers: Array<() => Promise<void>> = [];
+  t.after(async () => {
+    for (const c of closers.reverse()) await c().catch(() => {});
+    await testnet.destroy();
+    await rm(base, { recursive: true, force: true });
+  });
+  const { decodeInvite } = await import('@workspace.sh/portable-bootstrap');
+  const secretOf = (link: string) => decodeInvite(link.slice(link.indexOf('#invite=') + '#invite='.length));
+
+  const owner = await Workspace.create({ createRuntime: runtimeIn(join(base, 'o-store')), folder: join(base, 'o'), rootSeed: ROOT, bootstrap });
+  closers.push(() => owner.close());
+  const join_ = async (name: string, seed: Uint8Array, role: 'editor' | 'manager') => {
+    const ws = await Workspace.askToJoin({ createRuntime: runtimeIn(join(base, `${name}-store`)), link: `workspace://v1/${owner.id}`, folder: join(base, name), identitySeed: seed, name, invite: secretOf((await owner.createInvite({ role })).link), bootstrap, timeoutMs: 60_000 });
+    closers.push(() => ws.close());
+    return ws;
+  };
+  const manager = await join_('manager', VIEWER, 'manager');
+  const editor = await join_('editor', EDITOR, 'editor');
+
+  const guest = didFromSeed(new Uint8Array(32).fill(95));
+  const root = await principalFromSeed(ROOT);
+  const grant = await issueFormGrant({ member: root, rootDid: root.did(), host: await principalFromSeed(HOST), guest, share: 'f1', expiresAt: null });
+  await owner.recordShare({ id: 'f1', scope: { kind: 'file', path: 'Intake.table', view: 'v1' }, access: 'form', expiresAt: null, guest, updatedAt: 1, meet: hex(formMeetOf(keyPairFromSeed(HOST).publicKey)), grant: Buffer.from(grant).toString('base64'), host: hex(HOST) });
+  const linkOn = async (ws: Workspace) => (await ws.linkShares()).find((l) => l.id === 'f1');
+  await until('the editor to hold the key', async () => (await linkOn(editor))?.host === hex(HOST));
+  await until('the manager to hold the key', async () => (await linkOn(manager))?.host === hex(HOST));
+  assert.equal((await linkOn(owner))?.formerHolders, undefined, 'everyone holding it may edit');
+
+  // An editor who didn't make it can't end it.
+  await editor.recordUnshare('f1', []);
+  assert.ok(await linkOn(editor), 'still on');
+
+  await owner.setMemberRole(editor.did, 'viewer');
+  assert.deepEqual((await linkOn(owner))?.formerHolders, [editor.did]);
+  await until('the manager to see the editor lost editing', async () => (await linkOn(manager))?.formerHolders?.[0] === editor.did);
+
+  await manager.recordUnshare('f1', []);
+  assert.equal(await linkOn(manager), undefined, 'a Manager turned it off');
+  await until('the owner to see it off', async () => (await linkOn(owner)) === undefined);
 });

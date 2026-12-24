@@ -64,7 +64,7 @@ import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope
 import { scopeName } from './keys.ts';
 import { changeGroup, groupPathKeysToGive, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, recordGroupUngrant, shareWithGroup as shareWithGroupIn, GROUPS, type GroupInfo } from './groups.ts';
 import { boxTo, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock, sealBlockTo, type KeyRef, type Keyring } from './keys.ts';
-import { admitMember, answeringDevices, askToWrite, isRole, pathRank, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership, type NameParts } from './base.ts';
+import { admitMember, answeringDevices, askToWrite, BOXES_PER_DEVICE, isRole, pathRank, recordInvite, takenBack, uninvite, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership, type NameParts } from './base.ts';
 import {
   listWorkingTree,
   watchWorkingTree,
@@ -1243,6 +1243,22 @@ export class Workspace {
     return [...new Set([this.did, this.rootDid, ...editors])];
   }
 
+  /**
+   * The devices given a form link's key that may no longer edit its table: removed, or made less than an
+   * editor there since. A key already given can't be taken back, so the link has to be replaced.
+   */
+  private formerHolders(state: Membership, record: Extract<SystemRecord, { t: 'share' }>): Did[] {
+    const out = new Set<Did>();
+    for (const b of record.hostBoxes ?? []) {
+      if (!('to' in b) || b.to === this.rootDid) continue;
+      const member = state.via.get(b.to) ?? b.to;
+      // A device the log never named (the Owner's own) has lost nothing.
+      if (!state.members.has(member) && !state.removed.has(b.to)) continue;
+      if (state.removed.has(b.to) || state.removed.has(member) || pathRank(state, this.rootDid, b.to, record.scope.path) < RANK.editor) out.add(b.to);
+    }
+    return [...out];
+  }
+
   /** A form link's host key seed (hex), where its record has one sealed to this device that is the link's. */
   private formHost(record: Extract<SystemRecord, { t: 'share' }>): string | undefined {
     for (const self of this.selves()) {
@@ -1276,8 +1292,13 @@ export class Workspace {
       if (pathRank(state, this.rootDid, this.did, r.scope.path) < RANK.editor && !this.root) continue;
       const host = this.formHost(r);
       if (host === undefined) continue;
-      const boxed = new Set((r.hostBoxes ?? []).map((b) => ('to' in b ? b.to : '')));
-      const to = this.formServers(state, r.scope.path).filter((did) => !boxed.has(did) && !this.formGiven.has(`${r.id}\0${did}`));
+      // A box another member gave may not open: this one adds its own, while there's room.
+      const me = state.via.get(this.did) ?? this.did;
+      const full = (did: Did) => {
+        const theirs = (r.hostBoxes ?? []).filter((b) => 'to' in b && b.to === did);
+        return theirs.length >= BOXES_PER_DEVICE || theirs.some((b) => 'to' in b && b.by === me);
+      };
+      const to = this.formServers(state, r.scope.path).filter((did) => did !== this.did && !full(did) && !this.formGiven.has(`${r.id}\0${did}`));
       if (to.length === 0 || this.closed) continue;
       for (const did of to) this.formGiven.add(`${r.id}\0${did}`);
       const seed = new Uint8Array(b4a.from(host, 'hex'));
@@ -4290,18 +4311,20 @@ export class Workspace {
     await this.base.update();
     const records = await systemRecords(this.base);
     const on = new Map<string, LinkShare>();
+    const state = membership(records);
     for (const r of records) {
       if (r.t === 'share') {
         // Only for a device the record seals it to: a Viewer sees the link is there, and can't answer it.
         const host = r.access === 'form' ? this.formHost(r) : undefined;
-        on.set(r.id, { id: r.id, path: r.scope.path, kind: r.scope.kind, access: r.access, expiresAt: r.expiresAt, guest: r.guest, madeBy: r.madeBy, updatedAt: r.updatedAt, ...(r.scope.also ? { also: r.scope.also } : {}), ...(r.scope.view ? { view: r.scope.view } : {}), ...(r.meet ? { meet: r.meet } : {}), ...(r.grant ? { grant: r.grant } : {}), ...(host ? { host } : {}) });
+        const former = r.access === 'form' ? this.formerHolders(state, r) : [];
+        on.set(r.id, { id: r.id, path: r.scope.path, kind: r.scope.kind, access: r.access, expiresAt: r.expiresAt, guest: r.guest, madeBy: r.madeBy, updatedAt: r.updatedAt, ...(r.scope.also ? { also: r.scope.also } : {}), ...(r.scope.view ? { view: r.scope.view } : {}), ...(r.meet ? { meet: r.meet } : {}), ...(r.grant ? { grant: r.grant } : {}), ...(host ? { host } : {}), ...(former.length ? { formerHolders: former } : {}) });
       } else if (r.t === 'unshare') {
         on.delete(r.id);
       }
     }
     // A form link's grant comes from its own key, not its maker's membership (workspace-protocol#213), so a link
     // whose maker has been removed is taken off here, as one resting on that membership always was.
-    const { removed } = membership(records);
+    const { removed } = state;
     return [...on.values()]
       .filter((l) => l.expiresAt === null || l.expiresAt > now)
       .filter((l) => l.access !== 'form' || !removed.has(l.madeBy as Did))

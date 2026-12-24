@@ -33,7 +33,8 @@ export interface KeyRef {
 }
 
 /** One way to a key: sealed to a device (`to`), or under another key (`under`). Boxes are base64. */
-export type KeyBox = { to: Did; box: string } | { under: KeyRef; box: string };
+/** `by`: on a form's host key box, the member who gave it, as `apply` saw it. */
+export type KeyBox = { to: Did; box: string; by?: Did } | { under: KeyRef; box: string };
 
 /** A content key as the system view keeps it: who minted or added to it, and its boxes. */
 export interface KeyRecord extends KeyRef {
