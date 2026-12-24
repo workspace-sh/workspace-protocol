@@ -73,9 +73,9 @@ relaySuite('Cloudflare (local)', () => startLocal({ RELAY_ADDRESS_CAP: 'off' }))
 test('one address connecting too often is turned away with 4006, before any meeting', async () => {
   const relay = await startLocal();
   try {
-    // 120 a minute are let through; well past that, some are turned away.
+    // 300 a minute are let through; well past that, some are turned away.
     const codes = await Promise.all(
-      Array.from({ length: 160 }, (_, i) =>
+      Array.from({ length: 400 }, (_, i) =>
         new Promise<number>((resolve) => {
           const ws = new WebSocket(`${relay.url}/v${PROTOCOL_VERSION}/pair/${(i + 1).toString(16).padStart(64, '0')}`);
           ws.onclose = (e) => resolve(e.code);
@@ -85,7 +85,7 @@ test('one address connecting too often is turned away with 4006, before any meet
     );
     const busy = codes.filter((c) => c === CLOSE.BUSY).length;
     assert.ok(busy >= 1, `none of ${codes.length} was turned away`);
-    assert.ok(codes.length - busy >= 100, `only ${codes.length - busy} were let through`);
+    assert.ok(codes.length - busy >= 250, `only ${codes.length - busy} were let through`);
   } finally {
     await relay.close();
   }

@@ -90,10 +90,14 @@ only, so it runs with their defaults.
 Form links turned off are kept in `RELAY_OFF_FILE`
 (`relay-off.keys`).
 
-On Cloudflare, one address may open 120 connections a minute (the `ADDRESSES`
-rate limit in `wrangler.toml`; IPv6 is counted by its /64). Over that, the
+On Cloudflare, one address may open 300 connections a minute (the `ADDRESSES`
+rate limit in `wrangler.toml`; IPv6 is counted by its /64). Many people can be
+behind one address, such as a room on one Wi-Fi or a phone network's customers,
+and each needs at least two connections to open and answer a form, so the limit
+leaves room for about 50 of them at once, trying again included. Over it, the
 connection is closed with 4006 before it reaches a Durable Object, so one
-client stuck in a loop can't use up the day's requests. One address may also
+client stuck in a loop uses the day's Durable Object requests more slowly. It
+can still use up a free plan's 100,000 if it keeps on for hours. One address may also
 turn off 10 hosted meetings a minute (`OFFS`). Cloudflare keeps both counts,
 under the address (or its /64), separately in each of its locations. The limits
 are approximate, and its documentation doesn't say when a count is deleted. The
