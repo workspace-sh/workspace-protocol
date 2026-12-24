@@ -137,13 +137,13 @@ function encode(kind: number, relay: string, key: Uint8Array, guestSeed: Uint8Ar
   return zbase32(new Uint8Array([VERSION, kind, ...relayPart, ...key, ...guestSeed, ...b4a.from(id, 'hex')]));
 }
 
-/** The value after `#share=`: from a whole URL, a fragment holding one, or the value itself. */
+/** The value after `#share=` or `#form=` (the address the apps give a form): from a whole URL, a fragment holding one, or the value itself. */
 function valueOf(text: string): string {
   let value = text.trim();
   const hash = value.indexOf('#');
   if (hash !== -1) value = value.slice(hash + 1);
-  const found = value.split('&').find((part) => part.startsWith('share='));
-  return found ? found.slice('share='.length) : value;
+  const found = value.split('&').find((part) => /^(share|form)=/.test(part));
+  return found ? found.slice(found.indexOf('=') + 1) : value;
 }
 
 function decode(text: string): { kind: number; relay: string; key: Uint8Array; guestSeed: Uint8Array; id: string } {
@@ -201,7 +201,7 @@ export function isFormLink(text: string): boolean {
   }
 }
 
-/** Read a form link: the value after `#share=`, or a fragment or whole URL holding one. */
+/** Read a form link: the value after `#form=` or `#share=`, or a fragment or whole URL holding one. */
 export function decodeFormLink(text: string): FormLink {
   const link = decode(text);
   if (link.kind !== FORM) throw new ShareLinkError('this link does not open a form');
