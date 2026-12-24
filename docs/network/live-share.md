@@ -96,7 +96,10 @@ devices already fall back to:
    key. Each opens the next wait when one is taken, ends, or the relay lets it
    go. A wait lasts up to 30 minutes while the device keeps its heartbeat, a
    `ping` every 20 s (`serveWaitMs` in the relay, `SERVE_WAIT_MS` in
-   `@workspace.sh/share`).
+   `@workspace.sh/share`). A device waits only while the file or folder the
+   link shares is in its own folder: one still syncing it, or without the
+   folder, would have nothing to show. A form is answered from the log, so
+   needs no folder.
 3. The browser opens a WebSocket under the same key (`/v1/visit`), and the
    relay pairs it with one device that is waiting.
 4. Both run Noise (`@hyperswarm/secret-stream`) end to end over the pipe, so

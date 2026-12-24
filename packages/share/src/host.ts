@@ -265,6 +265,10 @@ async function rest(ms: number, still: () => boolean): Promise<void> {
   while (still() && Date.now() < until) await new Promise((r) => setTimeout(r, Math.min(1000, until - Date.now())));
 }
 
+/** How often a device without a link's files looks for them, and one waiting for a guest sees they're still there. */
+const ABSENT_WAIT_MS = 2_000;
+const ABSENT_CHECK_MS = 5_000;
+
 /** How long a turned-off link is still answered, to say it was turned off. */
 const TELL_REVOKED_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -290,6 +294,20 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       cmd: access === 'edit' ? SHARE_EDIT : SHARE_READ,
       ...(opts.membership ? { membership: await opts.membership() } : {}),
     }).catch(() => null);
+  }
+
+  /**
+   * Whether what a link covers is in this device's folder: its first path, the file or folder shared. A device
+   * that hasn't it yet (still syncing, or without the folder) would show its guest nothing, so it doesn't wait
+   * for them; another that has it does.
+   */
+  async function holds(scope: ShareScope): Promise<boolean> {
+    const path = scope.paths[0]!;
+    try {
+      return (await opts.fs.size(path)) !== null || (await opts.fs.list(path)) !== null;
+    } catch {
+      return false;
+    }
   }
 
   /** How long a device that can't answer a link waits before asking its membership again. */
@@ -388,7 +406,13 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           await rest(UNPROVEN_WAIT_MS, answered);
           continue;
         }
+        // Waited for only while the files are here; a link turned off is still answered, to say so.
+        if (on && !(await holds(entry.scope))) {
+          await rest(ABSENT_WAIT_MS, answered);
+          continue;
+        }
         const started = now();
+        const gone = setInterval(() => void holds(entry.scope).then((here) => void (on && !here && waiting?.close(1000))), ABSENT_CHECK_MS);
         const conn = await meetAt({
           url: opts.relay,
           keyPair: hostKey,
@@ -403,8 +427,12 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
             entry.stop();
             opts.onLinkOff?.(id);
           },
-        });
+        }).finally(() => clearInterval(gone));
         waiting = null;
+        if (conn && on && !(await holds(entry.scope))) {
+          conn.destroy();
+          continue;
+        }
         if (!conn) {
           // A relay that turned the wait down at once is down or refusing:
           // wait a little longer each time before asking again.
@@ -507,7 +535,12 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           await rest(UNPROVEN_WAIT_MS, answered);
           continue;
         }
+        if (!(await holds(entry.scope))) {
+          await rest(ABSENT_WAIT_MS, answered);
+          continue;
+        }
         const started = now();
+        const gone = setInterval(() => void holds(entry.scope).then((here) => void (!here && waiting?.close(1000))), ABSENT_CHECK_MS);
         const conn = await meetAt({
           url: opts.relay,
           keyPair: hostKeyOf(recorded),
@@ -521,8 +554,12 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
             entry.stop();
             opts.onLinkOff?.(recorded.id);
           },
-        });
+        }).finally(() => clearInterval(gone));
         waiting = null;
+        if (conn && !(await holds(entry.scope))) {
+          conn.destroy();
+          continue;
+        }
         if (!conn) {
           if (now() - started < 1000 && answered()) {
             await new Promise((r) => setTimeout(r, backoff));
