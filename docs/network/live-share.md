@@ -519,6 +519,11 @@ is asked and nothing tracks anyone.
   (`openForm`'s `solvePuzzle`). Without one it is solved where the answer is
   sent from: natively in the app, in JavaScript in a browser, which is
   slower.
+- **A slow device** isn't made to begin again. A challenge is worked out once
+  for each device that set one, for as long as the form is open. When a member
+  lets the connection go first, the page waits for the work without holding
+  another connection. If the try's own time runs out, the visitor is told the
+  check is still going, and the next try waits for the same one.
 - **Refused** answers are told `puzzle`, before anything else in them is
   checked.
 - **Before this.** A member that asks for no puzzle sends no challenge, and a
