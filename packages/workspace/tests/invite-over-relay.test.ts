@@ -84,3 +84,28 @@ test('joined and closed at once, as the apps do, it is opened again and gets eve
     await new Promise((r) => setTimeout(r, 100));
   }
 });
+
+test('met directly and through the relay at once, a device is let in, and the one use is spent once', { timeout: 180_000 }, async (t) => {
+  const net = await require('hyperdht/testnet.js')(3);
+  const relay = await startTestRelay();
+  const base = await mkdtemp(join(tmpdir(), 'ws-invite-both-'));
+  const closers: Array<() => Promise<unknown>> = [];
+  t.after(async () => {
+    for (const c of closers.reverse()) await c().catch(() => {});
+    await relay.close();
+    await net.destroy();
+    await rm(base, { recursive: true, force: true });
+  });
+  const on = (dir: string) => ({ createRuntime: (opts: CreateRuntimeOptions) => createRuntime({ ...opts, storage: join(base, dir) }), bootstrap: net.bootstrap, relays: [relay.url] });
+  const a = await Workspace.create({ ...on('a'), folder: join(base, 'A'), rootSeed: new Uint8Array(32).fill(71), identitySeed: new Uint8Array(32).fill(72) });
+  closers.push(() => a.close());
+  for (let n = 1; n <= 4; n++) {
+    const link = (await a.createInvite({ role: 'editor' })).link;
+    const ask = (dir: string, seed: number) =>
+      Workspace.askToJoin({ ...on(dir), link: `workspace://v1/${a.id}`, folder: join(base, dir), identitySeed: new Uint8Array(32).fill(seed), name: dir, invite: decodeInvite(link.slice(link.indexOf('#invite=') + 8)), timeoutMs: 60_000 });
+    const joined = await ask(`J${n}`, 72 + n);
+    closers.push(() => joined.close());
+    if (n === 4) await assert.rejects(ask('Other', 99), /already been used/, 'another device can’t use it');
+  }
+  assert.equal((await a.listMembers()).filter((m) => m.did !== a.did).length, 4, 'each once');
+});

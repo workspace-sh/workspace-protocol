@@ -394,6 +394,9 @@ export const INVITE_REFUSED: Record<ClaimRefusal, string> = {
  */
 export const UNKNOWN_INVITE_GRACE_MS = 45_000;
 
+/** How long a device let in by an invite can present it again, by another route, and be given the same grant. */
+const JUST_LET_IN_MS = 60_000;
+
 /** Nobody was answering invites for that workspace before the wait ran out. */
 export const NO_ADMIN_FOR_INVITE =
   'no one who can answer that invite is online right now — try again, or ask the person who sent it';
@@ -979,6 +982,8 @@ export class Workspace {
   private readonly fileHashes = new Map<string, { size: number; mtimeMs: number; id: string }>();
   /** What the file pass remembers between runs. See ./files.ts. */
   private readonly fileMemory: FileMemory;
+  /** Devices an invite let in moments ago, by invite and device, each with its grant once it's being made. */
+  private readonly justLetIn = new Map<string, { grant?: Promise<{ ucan: Uint8Array; wrappedKey: Uint8Array }> }>();
   // Root principal + secret are present only for the admin (creator); a
   // plain member opens without them and therefore cannot invite.
   private readonly root: Principal | null;
@@ -1121,8 +1126,11 @@ export class Workspace {
           claimInvite: (invitation, claimer) => this.answerClaim(invitation, claimer),
           inviteChain: (key, signature, claimer) => this.inviteChainFor(key, signature, claimer),
         grantFor: async (recipientDid, admission) => {
-            const envelope = await this.sealAndPersist(recipientDid, admission);
-            return { ucan: envelope.ucan, wrappedKey: envelope.wrappedKey };
+            const seal = () => this.sealAndPersist(recipientDid, admission).then(({ ucan, wrappedKey }) => ({ ucan, wrappedKey }));
+            if (admission.via !== 'invite') return seal();
+            // A device met by two routes at once is let in once, and given the same grant by both.
+            const letIn = this.justLetIn.get(`${admission.inviteId} ${recipientDid}`);
+            return letIn === undefined ? seal() : (letIn.grant ??= seal());
           },
         },
         {
@@ -3512,7 +3520,17 @@ export class Workspace {
     // Claims other devices answered, as the log has them by now: each counts against this device's own.
     const admitted = [...(state.inviteUses.get(leaf.cid) ?? [])].filter((did) => did !== claimer).length;
     this.invites.atMost(leaf.cid, uses - admitted);
-    return { verdict: this.invites.claim(leaf.cid), inviteId: leaf.cid };
+    // The same device presenting it again moments later, by its other route to this one: already let in with it, so
+    // nothing more is spent. Told "already used", it would stop, holding a grant it never looked for.
+    const key = `${leaf.cid} ${claimer}`;
+    if (this.justLetIn.has(key) && !state.removed.has(claimer)) return { verdict: 'ok', inviteId: leaf.cid };
+    const verdict = this.invites.claim(leaf.cid);
+    if (verdict === 'ok') {
+      this.justLetIn.set(key, {});
+      const forget = setTimeout(() => this.justLetIn.delete(key), JUST_LET_IN_MS);
+      if (typeof forget.unref === 'function') forget.unref();
+    }
+    return { verdict, inviteId: leaf.cid };
   }
 
   /**
