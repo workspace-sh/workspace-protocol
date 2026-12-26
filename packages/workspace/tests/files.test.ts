@@ -119,6 +119,22 @@ test('a fresh join fetches everything and deletes nothing', async () => {
   assert.deepEqual(r.deleted, []);
   assert.equal(readFileSync(join(h.folder, 'a/p.jpg'), 'utf8'), 'img');
 });
+test('joined again into a new folder, files still to arrive are not deletions; in the same folder they are', async () => {
+  for (const again of [true, false]) {
+    const state = join(mkdtempSync(join(tmpdir(), 'state-')), 'files.json');
+    const h = host(new Map(), true, state);
+    writeFileSync(join(h.folder, 'keep.jpg'), 'k');
+    writeFileSync(join(h.folder, 'p.jpg'), 'img');
+    const input = {live: [{path: 'p.jpg', ref: refOf('img')}, {path: 'keep.jpg', ref: refOf('k')}], seen: {'p.jpg': [refOf('img').id], 'keep.jpg': [refOf('k').id]}, textExtensions: TEXT};
+    await syncWorkingFiles(h, input);
+    // The app closed; its folder deleted and joined again, or only the one file deleted.
+    const next = again ? host(new Map([[refOf('k').id, bytes('k')]]), true, state) : {...h, memory: newFileMemory(state), hashes: new Map()};
+    if (!again) rmSync(join(h.folder, 'p.jpg'));
+    const r = await settle(next, input);
+    assert.deepEqual(r.deleted, again ? [] : ['p.jpg']);
+    if (again) assert.equal(r.pending, 1, 'waiting for it');
+  }
+});
 test('a fetch cut off leaves nothing recorded, so it is fetched again rather than deleted', async () => {
   const blobs = new Map<string, Uint8Array>();
   const h = host(blobs);

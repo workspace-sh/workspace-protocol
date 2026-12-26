@@ -57,6 +57,21 @@ interface FileState {
   held: Record<string, string>;
   /** Versions this device has seen leave a path, so their return reads as a restore. */
   released: Record<string, string[]>;
+  /** Which folder all this is about (`folderMark`): another made in its place starts with nothing held. */
+  folder?: string;
+}
+
+/**
+ * What tells this workspace folder from another joined later, at the same path or not: its hidden folder, as the
+ * file system knows it. Null where that can't be said.
+ */
+async function folderMark(folder: string): Promise<string | null> {
+  try {
+    const { ino, birthtimeMs } = await stat(`${folder}/.workspace`);
+    return ino ? `${ino}:${Math.round(birthtimeMs || 0)}` : null;
+  } catch {
+    return null;
+  }
 }
 
 /** What the pass keeps between runs for one open workspace. */
@@ -290,13 +305,17 @@ async function put(abs: string, chunks: AsyncIterable<Uint8Array>, id: string): 
   }
 }
 
-async function loadState(memory: FileMemory, hashes: FilesHost['hashes']): Promise<FileState> {
+async function loadState(memory: FileMemory, hashes: FilesHost['hashes'], folder: string): Promise<FileState> {
   if (memory.state !== null) return memory.state;
+  const mark = await folderMark(folder);
   let state: FileState = { held: {}, released: {} };
   if (memory.path !== null) {
     try {
       const saved = JSON.parse(await readFile(memory.path, 'utf8')) as Partial<FileState> & { v?: number; hashes?: Record<string, FileHash> };
-      if (saved.v === 1 && typeof saved.held === 'object' && saved.held !== null) {
+      // Kept for a folder since deleted, and the workspace joined again: what that one held hasn't arrived in this
+      // one yet. Taken as held, every file still to arrive would be recorded deleted, for every member.
+      const elsewhere = saved.folder !== undefined && mark !== null && saved.folder !== mark;
+      if (saved.v === 1 && !elsewhere && typeof saved.held === 'object' && saved.held !== null) {
         state = { held: saved.held, released: saved.released ?? {} };
       }
       // What each file was the last time it was read, so a launch reads only the files that changed while closed.
@@ -310,6 +329,7 @@ async function loadState(memory: FileMemory, hashes: FilesHost['hashes']): Promi
       // None yet, or unreadable. Knowing nothing means fetching, the safe way round.
     }
   }
+  if (mark !== null) state.folder = mark;
   memory.state = state;
   return state;
 }
@@ -364,7 +384,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
   }
   const now = (host.now ?? Date.now)();
   const memory = host.memory;
-  const state = await loadState(memory, host.hashes);
+  const state = await loadState(memory, host.hashes, host.folder);
   const before = JSON.stringify(state);
   // Saved only when they change: a launch then stats each file and reads none it has read before.
   const hashesBefore = memory.savedHashes ?? '';
