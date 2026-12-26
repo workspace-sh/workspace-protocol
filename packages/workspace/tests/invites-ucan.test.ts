@@ -70,9 +70,12 @@ test('an invite is claimed by an invocation, and only within its delegation', { 
   assert.equal(first.verdict, 'ok');
   assert.equal(admin.listInvites().find((i) => i.id === first.inviteId)?.usesLeft, 0);
 
-  // The same claim again is a replay, and a fresh claim finds the invite spent.
+  // The same claim again is a replay. A fresh one from the device just let in (its other route here) is answered as
+  // the first was, nothing more spent; from any other device, the invite is spent.
   assert.notEqual((await answer(good, bob)).verdict, 'ok', 'a copied claim is refused');
-  assert.equal((await answer(await claim(viewer, { did: bob, role: 'viewer' }), bob)).verdict, 'used');
+  assert.equal((await answer(await claim(viewer, { did: bob, role: 'viewer' }), bob)).verdict, 'ok');
+  assert.equal(admin.listInvites().find((i) => i.id === first.inviteId)?.usesLeft, 0);
+  assert.equal((await answer(await claim(viewer, { did: eve, role: 'viewer' }), eve)).verdict, 'used');
 
   // Asking for more than the invite gives is refused: its policy fixes the role.
   const another = (await admin.createInvite({ role: 'viewer' })).link;
