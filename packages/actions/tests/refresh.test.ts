@@ -123,13 +123,12 @@ test("the engine's own client refuses what isn't https, and names a host that do
     assert.deepEqual(gone, { failed: "offline", message: "couldn't reach no-such-host.invalid" });
 });
 
-test("a bundle's actions are read from info.json, roll from the system's seed, and ask for a row", async () => {
+test("an action read from its own file rolls from the system's seed and asks for a row", async () => {
     const edn = `{:id :game/roll :on :tap :needs {:who true :add ["scores.table"]}
  :fn (fn [r env ctx]
        (let [n (+ 1 (rand-int 6))]
          {:keep n :add {:to "scores.table" :row {"who" (get (:member ctx) :name) "roll" n}}}))}`;
-    const info = JSON.stringify({ version: 2, "sh.workspace.client": { version: 1, actions: { "game/roll": edn } } });
-    const doc = { format: "markdown" as const, text: "Roll: <!--[kept game/roll]-->?<!--[kept/end]-->\n", info };
+    const doc = { format: "markdown" as const, text: "Roll: <!--[kept game/roll]-->?<!--[kept/end]-->\n", files: { "actions/game/roll.edn": edn } };
     const grants = { [describe(b, edn).hash]: { who: true, add: ["scores.table"] } };
     const r = await refresh(b, doc, { event: { tap: "m:0" }, now, zone: null, ctx: { member: { id: "m1", name: "Sam" } }, grants, perform, timeoutMs: 5000 });
     assert.match(textOf(r), /-->[1-6]<!--\[kept\/end\]-->/);

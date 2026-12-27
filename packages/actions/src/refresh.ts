@@ -8,8 +8,8 @@ import { runToEnd, type Outcome, type Perform, type PlannedRun, type RowToAdd, t
 
 /** A document, as the format keeps it. A `.table` is refreshed one rows file at a time. */
 export type Doc =
-    /** `info` is a TextBundle's or TextPack's `info.json`, where its actions are kept. */
-    | { format: "markdown"; text: string; info?: string }
+    /** `files` are its action files, path within its assets folder to text: `actions/geo/place.edn`. */
+    | { format: "markdown"; text: string; files?: Record<string, string> }
     | { format: "canvas"; text: string }
     | { format: "table"; schema: string; rows: string };
 

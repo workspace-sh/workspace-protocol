@@ -184,16 +184,18 @@ fn pieces(s: &str) -> Result<Vec<&str>, String> {
 }
 
 /// Every action and kept value in `text`.
+/// A document's action files: path within its assets folder, to text.
+pub type Files = serde_json::Map<String, serde_json::Value>;
+
 pub fn read_doc(text: &str) -> Doc {
     read_doc_with(text, None)
 }
 
-/// As `read_doc`, for the text of a TextBundle or TextPack, whose `info.json`
-/// keeps its actions (`crate::bundle`).
-pub fn read_doc_with(text: &str, info: Option<&str>) -> Doc {
+/// As `read_doc`, with the document's action files (`crate::assets`).
+pub fn read_doc_with(text: &str, files: Option<&Files>) -> Doc {
     let (mut doc, _) = scan(text);
-    if let Some(info) = info {
-        crate::bundle::define(&mut doc, info);
+    if let Some(files) = files {
+        crate::assets::define_files(&mut doc, files);
     }
     doc
 }
@@ -212,16 +214,16 @@ pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, 
     apply_reporting_with(text, None, updates)
 }
 
-/// As `apply_reporting`, for a bundle's text: `info` is its `info.json`,
-/// where the templates of its actions are.
+/// As `apply_reporting`, with the document's action files, where the templates
+/// of its actions are.
 pub fn apply_reporting_with(
     text: &str,
-    info: Option<&str>,
+    files: Option<&Files>,
     updates: &[Update],
 ) -> (String, Vec<String>, Vec<Problem>) {
     let (mut doc, marked) = scan(text);
-    if let Some(info) = info {
-        crate::bundle::define(&mut doc, info);
+    if let Some(files) = files {
+        crate::assets::define_files(&mut doc, files);
     }
     let mut skipped = Vec::new();
     let mut problems = Vec::new();

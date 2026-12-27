@@ -12,12 +12,16 @@ read. Every reader sees the result; only Workspace sees the action.
 ```markdown
 Dublin: <!--[kept geo/place {:q "Dublin"} :at #inst "2026-11-25T09:00:00Z"]-->53.3498, -6.2603<!--[kept/end]-->
 Galway: <!--[kept geo/place {:q "Galway"} :at #inst "2026-11-25T09:00:00Z"]-->53.2707, -9.0568<!--[kept/end]-->
+```
 
-<!--action
+The action itself is in a file beside the document
+([Where the actions are](#where-the-actions-are)), here
+`actions/geo/place.edn`:
+
+```clojure
 {:id :geo/place :on :open :fresh {:days 1}
  :needs {:fetch ["nominatim.openstreetmap.org"]}
  :fn (fn [{:keys [q]} env ctx] …)}
--->
 ```
 
 - **A marker is EDN.** Take `<!--` and `-->` off and what's left is a
@@ -31,7 +35,7 @@ Galway: <!--[kept geo/place {:q "Galway"} :at #inst "2026-11-25T09:00:00Z"]-->53
   ran.** One action defined once serves every place that uses it, each
   with its own inputs: here, a `q` for each city.
 - **Escaping:** an HTML comment can't contain `<!--`, `-->` or `--!>`. In
-  an action block, a writer writes every `<` and `>` inside a string as
+  an action typed into the text as an `<!--action … -->` comment, a writer writes every `<` and `>` inside a string as
   `\u003c` and `\u003e`, which EDN reads back as the same characters,
   and a symbol containing `-->` is refused. The EDN can then never end
   the comment.
@@ -72,29 +76,42 @@ Galway: <!--[kept geo/place {:q "Galway"} :at #inst "2026-11-25T09:00:00Z"]-->53
   Markdown's punctuation is escaped where it would mean something. A line
   break is a hard break, and a space in a heading or a table row.
 
-### TextBundle and TextPack
+### Where the actions are
 
-Decided 27 Dec 2026. A bundle has somewhere other than its text, so its
-actions are kept there: in `info.json`, under this app's identifier, as
-the [TextBundle specification](https://textbundle.org/spec/) has an app
-keep what is its own. The markers stay in the text, around each value,
-exactly as in Markdown.
+Decided 27 Dec 2026. A Markdown document's actions are not in its text.
+Each is a file of its own in the document's assets folder, the one its
+pictures are already in. Only the markers are in the text.
 
-```json
-{ "version": 2, "type": "net.daringfireball.markdown",
-  "sh.workspace.client": { "version": 1,
-    "actions": { "geo/place": "{:id :geo/place :on :open …}" } } }
+```
+Trip.md                      Trip.textbundle/
+Trip.assets/                 ├── info.json
+├── photo.jpg                ├── text.md
+└── actions/                 └── assets/
+    ├── geo/                     ├── photo.jpg
+    │   └── place.edn            └── actions/
+    └── trip/                        ├── geo/
+        └── total.edn                │   └── place.edn
+                                     └── trip/
+                                         └── total.edn
 ```
 
-- **The same shape as `x-actions`** in a `.table` and a canvas: a map from
-  id to EDN.
-- **An action written in the text still works** (typed there, or pasted
-  from a plain file), and is used over the stored one of the same id. A
-  writer moves it to `info.json` (`store`). Its EDN is unchanged, so what
-  a device allowed still stands.
-- **Saving as plain Markdown** writes the actions back at the end of the
-  text (`inline`), since a plain file has nowhere else.
-- **Other apps' keys** in `info.json` are kept as they are.
+A TextPack is the TextBundle, zipped.
+
+- **A file is one action,** named for its id: `:geo/place` is
+  `actions/geo/place.edn`. Its text is exactly what a device allows by
+  its hash. An id's parts are lower case letters, digits, `-`, `_` and `.`.
+- **An action written in the text** (typed, or pasted) still works, and
+  is used over the file of the same id. A writer moves it into its file.
+- **The folder goes with the document.** An app that renames or moves the
+  document renames or moves the folder, and points its picture links at
+  it. A Markdown file copied without its folder keeps its values, which
+  stop updating.
+- **Between the forms,** the folder is renamed: `Trip.assets/` and a
+  bundle's `assets/` hold the same things.
+- **Not promised by others:** the [TextBundle
+  specification](https://textbundle.org/spec/) has other apps keep what
+  is in `info.json`, and says nothing of files in `assets/` the text
+  doesn't link to.
 
 ## `.table`
 

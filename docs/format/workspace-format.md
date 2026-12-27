@@ -39,7 +39,9 @@ tested against, not re-litigated, each time a decision comes up.
    lives under a single hidden `.workspace/` directory — never
    scattered dotfiles next to content, never per-document sidecar
    files. As the metadata surface grows, it grows *inside* that one
-   directory. (The `writeBundleFolder` layout — manifest, attestation,
+   directory. A document's own content is not that machinery: its
+   pictures and its actions sit in its `Name.assets/` folder. (The
+   `writeBundleFolder` layout — manifest, attestation,
    envelopes, store under one directory — is the right shape and stays
    the only metadata surface.)
 

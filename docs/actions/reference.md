@@ -304,7 +304,7 @@ There's no mutation and nothing that outlives a run.
 | Format | `action` | `kept` |
 | --- | --- | --- |
 | Markdown | `<!--action … -->` | `<!--[kept geo/place {:q "Dublin"} :at #inst "2026-11-25T09:00:00Z"]-->53.3498, -6.2603<!--[kept/end]-->`, or a closing marker alone for a value that starts its line ([In files](./in-files.md)) |
-| TextPack and TextBundle | In `info.json`, under `sh.workspace.client` ([In files](./in-files.md)) | The same markers, in the text file |
+| Markdown, TextBundle and TextPack | A file each, in the document's assets folder ([In files](./in-files.md)) | Markers, in the text |
 | JSON Canvas | `"x-actions"` at the top, by id; a text node names its action with `"x-action"` | The node's own `text`, plus `"x-kept"` on the node |
 | `.table` | `"x-actions"` in `schema.json`, by id; a field names its action with `"x-action"` | The cell itself, plus `"x-kept"` in the row |
 | A workspace | Beside its policy, synced through its log | The files it writes |
