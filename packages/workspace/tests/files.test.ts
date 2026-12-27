@@ -495,3 +495,28 @@ test('a document’s action files travel as its pictures do, plain Markdown and 
   await syncWorkingFiles(two, {live: taken.added, seen, textExtensions: TEXT});
   for (const path of paths) assert.equal(readFileSync(join(two.folder, path), 'utf8'), readFileSync(join(one.folder, path), 'utf8'));
 });
+
+test('a moved or removed file takes the folders it emptied in an assets folder with it', async () => {
+  const h = host(new Map([[refOf('a').id, bytes('a')]]));
+  const at = (path: string) => join(h.folder, path);
+  for (const [path, content] of [['Old.assets/actions/geo/place.edn', 'a'], ['Gone.textbundle/assets/actions/t.edn', 'b'], ['Kept.assets/actions/t.edn', 'c'], ['Kept.assets/photo.jpg', 'p'], ['Folder/x.jpg', 'x']] as const) {
+    mkdirSync(join(at(path), '..'), {recursive: true});
+    writeFileSync(at(path), content);
+  }
+  const seen = {
+    'Old.assets/actions/geo/place.edn': [refOf('a').id],
+    'Gone.textbundle/assets/actions/t.edn': [refOf('b').id],
+    'Kept.assets/actions/t.edn': [refOf('c').id],
+    'Kept.assets/photo.jpg': [refOf('p').id],
+    'Folder/x.jpg': [refOf('x').id],
+  };
+  // The log moved the first, keeps the photograph and dropped the rest.
+  await syncWorkingFiles(h, {
+    live: [{path: 'New.assets/actions/geo/place.edn', ref: refOf('a')}, {path: 'Kept.assets/photo.jpg', ref: refOf('p')}],
+    seen: {...seen, 'New.assets/actions/geo/place.edn': [refOf('a').id]},
+    textExtensions: TEXT,
+  });
+  assert.equal(readFileSync(at('New.assets/actions/geo/place.edn'), 'utf8'), 'a');
+  assert.deepEqual([existsSync(at('Old.assets')), existsSync(at('Gone.textbundle'))], [false, false]);
+  assert.deepEqual([existsSync(at('Kept.assets/actions')), existsSync(at('Kept.assets/photo.jpg')), existsSync(at('Folder'))], [false, true, true]);
+});
