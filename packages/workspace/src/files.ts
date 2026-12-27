@@ -40,7 +40,7 @@
 // wanting it, where the same content on a device that hasn't yet applied the
 // deletion is a leftover. The record of what was let go tells them apart.
 
-import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises';
+import { mkdir, open, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from 'fs/promises';
 
 import b4a from 'b4a';
 import { sha256Stream } from '@workspace.sh/p2p-runtime';
@@ -360,6 +360,28 @@ async function saveState(memory: FileMemory, state: FileState, hashes: Record<st
   await rename(temporary, memory.path);
 }
 
+/**
+ * A file moved or removed here can leave its document's assets folder, or its
+ * bundle, holding only empty folders: those go, up to that folder. Nothing that
+ * holds anything else is touched, and no other folder.
+ */
+async function removeEmptied(path: string, placeOf: (path: string) => string): Promise<void> {
+  const parts = path.split('/');
+  const top = parts.findIndex((s) => /\.(assets|textbundle)$/i.test(s));
+  if (top === -1) return;
+  for (let end = parts.length - 1; end > top; end--) {
+    const dir = placeOf(parts.slice(0, end).join('/'));
+    try {
+      const names = await readdir(dir);
+      if (names.some((name) => name !== '.DS_Store')) return;
+      if (names.length > 0) await unlink(`${dir}/.DS_Store`);
+      await rmdir(dir);
+    } catch {
+      return;
+    }
+  }
+}
+
 function release(state: FileState, path: string, id: string): void {
   const ids = state.released[path] ?? [];
   if (!ids.includes(id)) state.released[path] = [...ids, id];
@@ -572,6 +594,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
         const abs = placeOf(path);
         await mkdir(abs.slice(0, abs.lastIndexOf('/')), { recursive: true });
         await rename(placeOf(source), abs);
+        await removeEmptied(source, placeOf);
         leftovers.delete(source);
         host.hashes.delete(source);
         const st = await stat(abs);
@@ -618,6 +641,7 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
   // What the log has dropped, now that nothing wants its content.
   for (const [path, id] of leftovers) {
     await unlink(placeOf(path)).catch(() => {});
+    await removeEmptied(path, placeOf);
     host.hashes.delete(path);
     delete state.held[path];
     release(state, path, id);
