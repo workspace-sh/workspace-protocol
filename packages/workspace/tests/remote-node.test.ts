@@ -450,6 +450,32 @@ test('a handle that is told it can write says so, without reopening', async () =
   }
 });
 
+test('told it can write in the same breath as it opens, before anything here could listen, a handle has heard', async () => {
+  const listeners = new Set<(msg: unknown) => void>();
+  const tell = (msg: unknown) => {
+    for (const cb of [...listeners]) cb(msg);
+  };
+  const transport = {
+    onMessage: (cb: (msg: unknown) => void) => (listeners.add(cb), () => void listeners.delete(cb)),
+    onExit: () => () => {},
+    close: async () => {},
+    // The answer and what follows it, read from the child's output at once.
+    send: (line: string) => {
+      const { id } = JSON.parse(line) as { id: number };
+      queueMicrotask(() => {
+        tell({ event: 'status', handle: 'ws9', peers: 0, announce: 'announced', writable: false });
+        tell({ id, ok: true, result: { handle: 'ws1', id: 'w', did: 'did:key:a', rootDid: 'did:key:b', isAdmin: false, writable: false, length: 0 } });
+        tell({ event: 'status', handle: 'ws1', peers: 1, announce: 'announced', writable: true });
+        tell({ event: 'change', handle: 'ws1', length: 3 });
+      });
+    },
+  };
+  const ws = await RemoteWorkspace.fromTransport(transport as never, { method: 'wsOpen', folder: '/w', identitySeedHex: '' } as never);
+  assert.equal(ws.writable, true);
+  assert.equal(ws.length, 3);
+  assert.equal(listeners.size, 1, 'one listener left: the handle’s own');
+});
+
 test('through a real child, the creating device reopens as an admin and invites', async () => {
   const base = await mkdtemp(join(tmpdir(), 'ws-remote-admin-'));
   const folder = join(base, 'acme.workspace');
