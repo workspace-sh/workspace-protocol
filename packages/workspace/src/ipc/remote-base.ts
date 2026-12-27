@@ -178,10 +178,19 @@ export class RemoteWorkspace {
      */
     ownsTransport = true,
   ): Promise<RemoteWorkspace> {
+    // What the child says between answering this call and there being a
+    // workspace here to hear it: a device that has just joined often gains
+    // write access in that moment, and would read as read-only until the
+    // workspace was next opened.
+    const early: unknown[] = [];
+    const offEarly = transport.onMessage((msg) => {
+      if (typeof msg === 'object' && msg !== null && 'event' in msg) early.push(msg);
+    });
     let info: WsInfoResult;
     try {
       info = (await RemoteWorkspace.rpcOnce(transport, params)) as WsInfoResult;
     } catch (err) {
+      offEarly();
       // The child is already spawned by the time this call is made, and if the
       // call fails nothing else holds a reference to it — no RemoteWorkspace
       // exists to close later. Left running it wedges the singleton native
@@ -202,7 +211,10 @@ export class RemoteWorkspace {
       }
       throw err;
     }
-    return new RemoteWorkspace(transport, info, ownsTransport);
+    const workspace = new RemoteWorkspace(transport, info, ownsTransport);
+    offEarly();
+    for (const msg of early) workspace.handleMessage(msg);
+    return workspace;
   }
 
   /**
