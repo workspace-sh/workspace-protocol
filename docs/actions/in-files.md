@@ -71,8 +71,30 @@ Galway: <!--[kept geo/place {:q "Galway"} :at #inst "2026-11-25T09:00:00Z"]-->53
   a string as itself, a list of numbers or strings joined by `, `.
   Markdown's punctuation is escaped where it would mean something. A line
   break is a hard break, and a space in a heading or a table row.
-- TextBundle and TextPack keep both in their text file, exactly as
-  Markdown does, so the three stay one format for actions.
+
+### TextBundle and TextPack
+
+Decided 27 Dec 2026. A bundle has somewhere other than its text, so its
+actions are kept there: in `info.json`, under this app's identifier, as
+the [TextBundle specification](https://textbundle.org/spec/) has an app
+keep what is its own. The markers stay in the text, around each value,
+exactly as in Markdown.
+
+```json
+{ "version": 2, "type": "net.daringfireball.markdown",
+  "sh.workspace.client": { "version": 1,
+    "actions": { "geo/place": "{:id :geo/place :on :open …}" } } }
+```
+
+- **The same shape as `x-actions`** in a `.table` and a canvas: a map from
+  id to EDN.
+- **An action written in the text still works** (typed there, or pasted
+  from a plain file), and is used over the stored one of the same id. A
+  writer moves it to `info.json` (`store`). Its EDN is unchanged, so what
+  a device allowed still stands.
+- **Saving as plain Markdown** writes the actions back at the end of the
+  text (`inline`), since a plain file has nowhere else.
+- **Other apps' keys** in `info.json` are kept as they are.
 
 ## `.table`
 

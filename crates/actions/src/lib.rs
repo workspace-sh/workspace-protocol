@@ -11,6 +11,7 @@
 
 pub mod action;
 pub mod api;
+pub mod bundle;
 pub mod canvas;
 pub mod json;
 pub mod jsonspan;

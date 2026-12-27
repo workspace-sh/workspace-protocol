@@ -51,6 +51,8 @@ pub const OPS: &[&str] = &[
     "record",
     "check",
     "block",
+    "store",
+    "inline",
     "jsonToEdn",
     "ednToJson",
 ];
@@ -69,6 +71,15 @@ fn dispatch(op: &str, input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<
         "record" => Ok(json!({ "record": print(&record(input)?) })),
         "check" => check_op(input, interrupt),
         "block" => Ok(json!({ "text": markdown::action_block(text(input, "edn")?)? })),
+        "store" | "inline" => {
+            let moved = if op == "store" {
+                crate::bundle::store
+            } else {
+                crate::bundle::inline
+            };
+            let (text, info) = moved(text(input, "text")?, text(input, "info")?)?;
+            Ok(json!({ "text": text, "info": info }))
+        }
         "jsonToEdn" => {
             Ok(json!({ "edn": print(&from_json(input.get("json").unwrap_or(&J::Null))) }))
         }
@@ -142,9 +153,14 @@ fn describe(edn: &str) -> Result<J, String> {
 // Documents
 // ----------------------------------------------------------------------------
 
+/// A bundle's `info.json`, given beside its text.
+fn info(input: &J) -> Option<&str> {
+    input.get("info").and_then(J::as_str)
+}
+
 fn load(input: &J) -> Result<Doc, String> {
     match text(input, "format")? {
-        "markdown" => Ok(markdown::read_doc(text(input, "text")?)),
+        "markdown" => Ok(markdown::read_doc_with(text(input, "text")?, info(input))),
         "canvas" => Ok(canvas::read_doc(text(input, "text")?)),
         "table" => Ok(table::read_doc(
             text(input, "schema")?,
@@ -271,7 +287,7 @@ fn apply_op(input: &J) -> Result<J, String> {
     match text(input, "format")? {
         "markdown" => {
             let (text, skipped, problems) =
-                markdown::apply_reporting(text(input, "text")?, &updates);
+                markdown::apply_reporting_with(text(input, "text")?, info(input), &updates);
             Ok(json!({ "text": text, "skipped": skipped, "problems": problems_json(&problems) }))
         }
         "canvas" => {

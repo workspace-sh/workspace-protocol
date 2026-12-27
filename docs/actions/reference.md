@@ -20,7 +20,7 @@ differs. Decided 25 Nov 2026 unless marked **proposed**.
 | `:fresh` | How long a kept value is good for, in `:seconds`, `:minutes`, `:hours`, `:days`, `:weeks`, `:months` or `:years` | `{:minutes 2}` |
 | `:as` | How its values are shown ([Templates](./templates.md)) | `[:strong value]` |
 | `:needs` | What it may ask for (see [Requests](#requests)) | `{:fetch ["nominatim.openstreetmap.org"]}` |
-| `:commands` | What a person can do to one of its values, in order; a tap runs the first ([Commands](#commands)) | `[[:reveal "Reveal"] [:flag "Flag"]]` |
+| `:commands` | What a person can do to one of its values, in order; a tap runs the first ([Commands](#commands)). Not built yet | `[[:reveal "Reveal"] [:flag "Flag"]]` |
 | `:fn` | The function: `(fn [request env ctx] …)` | |
 
 A key this version doesn't know is kept and ignored, so a later version
@@ -38,8 +38,9 @@ rest.
 | `:action` | The action's id, as a keyword |
 | `:place` | Which kept value this run is for: `"m:0"` (a document's first marker), `"n:<node id>"`, `"r:<row id>:<field>"` |
 | `:last`, `:last-at` | The value kept now, as text in Markdown, and when it was kept, if it has run before |
-| `:places` | Every other place in this document that names this action, each as `{:place "m:3" :request {…} :last "…" :last-at "…"}`. A run may write these too ([Results](#results)). A line-start value whose words no longer match its `:check` isn't listed |
+| `:places` | Not built yet. Every other place in this document that names this action, each as `{:place "m:3" :request {…} :last "…" :last-at "…"}`. A run may write these too ([Results](#results)). A line-start value whose words no longer match its `:check` isn't listed |
 | `:slot` | The moment a clock run is for |
+| `:member`, `:device` | Who is running it: `{:id … :name …}` and the device. Only with `:needs {:who true}`, granted; otherwise absent, from the run's record too. Decided 27 Dec 2026 |
 | `:locale` and others | Whatever the app supplied |
 
 ## Triggers
@@ -109,6 +110,10 @@ device grants it.
 | `(env/ask question)`, `(env/ask question choices)` | Ask the person to confirm or choose, only in a run a tap started ([Asking](#asking)) | `:ask true` |
 | `(env/conn name)` | Use a named connection; the app adds the credential | The connection, in `:conn`: **later** |
 
+Two needs aren't requests. `:who true` puts `:member` and `:device` in
+`ctx`. `:add ["scores.table"]` lets a result add a row to that table
+([Adding a row](#adding-a-row)).
+
 A request comes back as a value, or fails as one: `:offline`,
 `:timeout`, `:denied` or `:error`. A failed run keeps the last kept
 value, marked stale.
@@ -134,7 +139,9 @@ other name stays a string (`(get row "unit price")`).
 ## Commands
 
 What a person can do to a value, named by the action and offered by each
-app in its own way. The format names no gestures. Proposed 21 Dec 2026.
+app in its own way. The format names no gestures. Proposed 21 Dec 2026,
+not built yet. Decided 27 Dec 2026: a document's commands have no icons
+and sit apart from the app's own items, so none can look built in.
 
 ```clojure
 {:id :field/square :on :tap
@@ -161,7 +168,8 @@ app in its own way. The format names no gestures. Proposed 21 Dec 2026.
 
 `env/ask` puts a question on screen, in the app's own way, for a choice
 that's only known during the run. One known beforehand is a command.
-Decided 21 Dec 2026.
+Decided 21 Dec 2026. Asking is built on Linux; the limit to a tap or
+a command isn't built yet.
 
 - **Only a person may start a run that asks:** a tap or a command. A run
   that opening the document, a clock, an edit or a change started is
@@ -182,7 +190,8 @@ Decided 21 Dec 2026.
 ## Randomness
 
 `rand`, `rand-int`, `rand-nth` and `shuffle`, with Clojure's names.
-Decided 21 Dec 2026.
+Decided 21 Dec 2026. Built. Nobody can know a run's numbers before it
+runs.
 
 A run's first use asks the app for a seed, like `env/now`, and needs
 nothing in `:needs`. The app answers with 64 bits from the system's
@@ -211,14 +220,35 @@ seed. A template can't use them.
 | --- | --- |
 | `{:keep v}` | Written into the document: synced, undoable, and marked with where it came from |
 | `{:show v}` | Drawn on this device only, never saved |
-| `{:also {"m:3" v …}}` | Kept in other places of this document that name this action, by their `:place` from `ctx`'s `:places`. Written with `:keep` as one edit, so one undo takes them all back. Decided 21 Dec 2026 |
+| `{:add {:to "scores.table" :row {…}}}` | A row added to a `.table` ([Adding a row](#adding-a-row)). `nil` adds nothing |
+| `{:also {"m:3" v …}}` | Not built yet. Kept in other places of this document that name this action, by their `:place` from `ctx`'s `:places`. Written with `:keep` as one edit, so one undo takes them all back. Decided 21 Dec 2026 |
 
 `:also` may name only places in `:places`, and not the run's own: one
 outside them fails the run as `:refused`, and nothing is written. Each
 value is shown with its own place's template, and each place's marker
 takes the run's time. A run writes no file but its own document.
 
-An action returns either or both.
+An action returns any of these.
+
+## Adding a row
+
+Decided 27 Dec 2026. A result, not a request, so a run that fails adds
+nothing.
+
+- **The table is declared and granted:** `:add ["scores.table"]`, a
+  `.table` by relative path.
+- **Only a person's tap adds.** A run that opening the document, a clock,
+  an edit or a change started is refused, so a table never fills while
+  nobody's looking.
+- **One row a run,** of 1 to 64 fields holding text, numbers, `true`,
+  `false` or `nil`, at most 16 KB in all. `id` and names starting `x-`
+  are the table's own. `:table` names one of several in the file.
+- **The host adds it** with the table's own edit, so it syncs, has
+  history and can be undone like any other row. Two devices adding at
+  once both keep their rows.
+
+It's a record, not proof: whoever can edit the workspace can edit the
+table.
 
 A run that doesn't finish fails, and says why:
 
@@ -261,8 +291,10 @@ A small, pure part of Clojure over EDN values, with Clojure's names:
 
 - Forms: `let`, `if`, `when`, `do`, `and`, `or`, `fn`, `for`.
 - Functions: `=`, `not=`, `<`, `>`, `<=`, `>=`, `+`, `-`, `*`, `/`, `not`, `nil?`, `empty?`, `string?`, `number?`, `map?`, `vector?`, `count`, `first`, `second`, `last`, `rest`, `nth`, `get`, `get-in`, `assoc`, `contains?`, `keys`, `vals`, `vector`, `hash-map`, `concat`, `range`, `str`, `map`, `filter`, `reduce`, `sum`, `min`, `max`, `round`, `parse-number`.
-- Text, with `clojure.string`'s names under `str/` (decided 21 Dec 2026): `subs`, `str/split`, `str/join`, `str/trim`, `str/blank?`, `str/includes?`, `str/starts-with?`, `str/ends-with?`, `str/index-of`, `str/replace`, `str/upper-case`, `str/lower-case`. They count in characters, as `count` does. A separator or pattern is plain text: EDN has no regular expressions.
+- Not built yet: text, with `clojure.string`'s names under `str/` (decided 21 Dec 2026): `subs`, `str/split`, `str/join`, `str/trim`, `str/blank?`, `str/includes?`, `str/starts-with?`, `str/ends-with?`, `str/index-of`, `str/replace`, `str/upper-case`, `str/lower-case`. They count in characters, as `count` does. A separator or pattern is plain text: EDN has no regular expressions.
 - Chance: `rand`, `rand-int`, `rand-nth`, `shuffle` ([Randomness](#randomness)).
+- Lists and whole numbers, with Clojure's names: `conj`, `some`, `every?`, `mod`, `quot`, `abs`, `sort`, `sort-by`, `distinct`. `sort` orders numbers or text, not a mix.
+- Time: `(seconds-between from to)`, whole seconds from one moment to another, each as `env/now` or `:last-at` gives it.
 - A keyword looks itself up in a map: `(:lat r)`.
 
 There's no mutation and nothing that outlives a run.
@@ -272,8 +304,7 @@ There's no mutation and nothing that outlives a run.
 | Format | `action` | `kept` |
 | --- | --- | --- |
 | Markdown | `<!--action … -->` | `<!--[kept geo/place {:q "Dublin"} :at #inst "2026-11-25T09:00:00Z"]-->53.3498, -6.2603<!--[kept/end]-->`, or a closing marker alone for a value that starts its line ([In files](./in-files.md)) |
-| TextPack | The same, in its text file | The same |
-| TextBundle | The same, in its text file | The same |
+| TextPack and TextBundle | In `info.json`, under `sh.workspace.client` ([In files](./in-files.md)) | The same markers, in the text file |
 | JSON Canvas | `"x-actions"` at the top, by id; a text node names its action with `"x-action"` | The node's own `text`, plus `"x-kept"` on the node |
 | `.table` | `"x-actions"` in `schema.json`, by id; a field names its action with `"x-action"` | The cell itself, plus `"x-kept"` in the row |
 | A workspace | Beside its policy, synced through its log | The files it writes |

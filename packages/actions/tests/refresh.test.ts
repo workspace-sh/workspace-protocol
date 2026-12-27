@@ -45,7 +45,7 @@ const textOf = (r: { doc: { format: string; text?: string } }): string => r.doc.
 
 test("describe reads an action without running it", () => {
     const d = describe(b, `{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`);
-    assert.deepEqual(d, { id: "t/x", hash: createHash("sha256").update(`{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`).digest("hex"), on: "edit", of: "isbn", fresh: null, needs: { fetch: [], read: ["a.md"], locate: false, ask: false } });
+    assert.deepEqual(d, { id: "t/x", hash: createHash("sha256").update(`{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`).digest("hex"), on: "edit", of: "isbn", fresh: null, needs: { fetch: [], read: ["a.md"], locate: false, ask: false, who: false, add: [] } });
 });
 
 test("an action this device hasn't granted waits, and the rest run", async () => {
@@ -121,4 +121,20 @@ test("the engine's own client refuses what isn't https, and names a host that do
     assert.deepEqual(await opWithin<Performed>(b, "http", d, 4000), { failed: "error", message: '"http://a.example/" isn\'t an https:// address' });
     const gone = await opWithin<Performed>(b, "http", { ...d, url: "https://no-such-host.invalid/" }, 4000);
     assert.deepEqual(gone, { failed: "offline", message: "couldn't reach no-such-host.invalid" });
+});
+
+test("a bundle's actions are read from info.json, roll from the system's seed, and ask for a row", async () => {
+    const edn = `{:id :game/roll :on :tap :needs {:who true :add ["scores.table"]}
+ :fn (fn [r env ctx]
+       (let [n (+ 1 (rand-int 6))]
+         {:keep n :add {:to "scores.table" :row {"who" (get (:member ctx) :name) "roll" n}}}))}`;
+    const info = JSON.stringify({ version: 2, "sh.workspace.client": { version: 1, actions: { "game/roll": edn } } });
+    const doc = { format: "markdown" as const, text: "Roll: <!--[kept game/roll]-->?<!--[kept/end]-->\n", info };
+    const grants = { [describe(b, edn).hash]: { who: true, add: ["scores.table"] } };
+    const r = await refresh(b, doc, { event: { tap: "m:0" }, now, zone: null, ctx: { member: { id: "m1", name: "Sam" } }, grants, perform, timeoutMs: 5000 });
+    assert.match(textOf(r), /-->[1-6]<!--\[kept\/end\]-->/);
+    assert.equal(r.adds.length, 1);
+    assert.equal(r.adds[0]!.to, "scores.table");
+    assert.equal(r.adds[0]!.row.who, "Sam");
+    assert.ok(Number(r.adds[0]!.row.roll) >= 1 && Number(r.adds[0]!.row.roll) <= 6);
 });

@@ -8,6 +8,7 @@ export {
     type Performed,
     type PlannedRun,
     type Request,
+    type RowToAdd,
     type RunLimits,
     type RunOptions,
     type TableFiles,

@@ -41,6 +41,8 @@ export function hostPerformer(b: ActionsBinding, o: HostOptions): Perform {
                 const proxy = o.proxyFor?.(r.http.url) ?? null;
                 return opWithin<Performed>(b, "http", proxy === null ? r.http : { ...r.http, proxy }, r.http.timeoutMs + 2_000);
             }
+            case "seed":
+                return { value: Array.from(crypto.getRandomValues(new Uint8Array(8)), (n) => n.toString(16).padStart(2, "0")).join("") };
             case "now":
                 return { text: (o.now ?? (() => new Date()))().toISOString() };
             case "format":

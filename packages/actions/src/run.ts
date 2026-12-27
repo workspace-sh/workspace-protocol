@@ -22,6 +22,8 @@ export type Request =
     | { op: "fetch"; url: string; query?: Record<string, unknown>; /** The whole address, query included. */ href: string; http: HttpDescription }
     | { op: "read"; path: string; /** The most it may hold: a larger one is answered as a failure, and not read whole. */ maxBytes: number }
     | { op: "now" }
+    /** 16 hex digits from the system's secure random source. */
+    | { op: "seed" }
     | { op: "format"; as: string; value: unknown }
     | { op: "locate" }
     | { op: "ask"; question: string; choices?: unknown[] };
@@ -58,8 +60,17 @@ export interface PlannedRun {
     slot: string | null;
 }
 
+/** A row an action asks to have added, checked by the engine: the host adds it as any other edit. */
+export interface RowToAdd {
+    /** The `.table`, by path relative to the document. */
+    to: string;
+    /** Which of its tables; the first when not said. */
+    table?: string;
+    row: Record<string, string | number | boolean | null>;
+}
+
 export type Outcome =
-    | { status: "done"; keepEdn: string | null; showEdn: string | null; show: string | null; asked: string }
+    | { status: "done"; keepEdn: string | null; showEdn: string | null; show: string | null; addEdn: string | null; add: RowToAdd | null; asked: string }
     | { status: "failed"; reason: string; message: string; suggestions: string[]; asked: string };
 
 type Step = Outcome | { status: "needs"; requestEdn: string; request: Request; asked: string };
