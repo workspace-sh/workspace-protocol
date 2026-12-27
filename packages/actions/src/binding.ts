@@ -21,6 +21,10 @@ export interface Needs {
     read: string[];
     locate: boolean;
     ask: boolean;
+    /** Whether a run is told who is running it. */
+    who: boolean;
+    /** The `.table`s a run may add a row to. */
+    add: string[];
 }
 
 export interface Described {

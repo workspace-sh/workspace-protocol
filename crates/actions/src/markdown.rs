@@ -184,8 +184,19 @@ fn pieces(s: &str) -> Result<Vec<&str>, String> {
 }
 
 /// Every action and kept value in `text`.
+/// A document's action files: path within its assets folder, to text.
+pub type Files = serde_json::Map<String, serde_json::Value>;
+
 pub fn read_doc(text: &str) -> Doc {
-    let (doc, _) = scan(text);
+    read_doc_with(text, None)
+}
+
+/// As `read_doc`, with the document's action files (`crate::assets`).
+pub fn read_doc_with(text: &str, files: Option<&Files>) -> Doc {
+    let (mut doc, _) = scan(text);
+    if let Some(files) = files {
+        crate::assets::define_files(&mut doc, files);
+    }
     doc
 }
 
@@ -200,7 +211,20 @@ pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
 /// As `apply`, with the places whose template couldn't be used, and why. They
 /// are left as they were too.
 pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, Vec<Problem>) {
-    let (doc, marked) = scan(text);
+    apply_reporting_with(text, None, updates)
+}
+
+/// As `apply_reporting`, with the document's action files, where the templates
+/// of its actions are.
+pub fn apply_reporting_with(
+    text: &str,
+    files: Option<&Files>,
+    updates: &[Update],
+) -> (String, Vec<String>, Vec<Problem>) {
+    let (mut doc, marked) = scan(text);
+    if let Some(files) = files {
+        crate::assets::define_files(&mut doc, files);
+    }
     let mut skipped = Vec::new();
     let mut problems = Vec::new();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -1358,6 +1382,25 @@ fn column(
 }
 
 fn scan(text: &str) -> (Doc, Vec<Marked>) {
+    let (doc, marked, _) = scan_blocks(text);
+    (doc, marked)
+}
+
+/// An action's comment in a document's text: where it is, and what it defines.
+pub(crate) struct Block {
+    pub start: usize,
+    pub end: usize,
+    pub id: String,
+    pub edn: String,
+}
+
+/// The action comments of `text` that define an action: the first of each id.
+pub(crate) fn blocks(text: &str) -> Vec<Block> {
+    scan_blocks(text).2
+}
+
+fn scan_blocks(text: &str) -> (Doc, Vec<Marked>, Vec<Block>) {
+    let mut blocks: Vec<Block> = Vec::new();
     let mut doc = Doc::default();
     let mut marked: Vec<Marked> = Vec::new();
     // An opening marker waiting for its close: where it starts, where its value starts, its parts.
@@ -1434,10 +1477,18 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
                                 a.id
                             ),
                         )),
-                        Ok(a) => doc.actions.push(Defined {
-                            id: a.id,
-                            edn: edn.trim().to_string(),
-                        }),
+                        Ok(a) => {
+                            blocks.push(Block {
+                                start,
+                                end,
+                                id: a.id.clone(),
+                                edn: edn.trim().to_string(),
+                            });
+                            doc.actions.push(Defined {
+                                id: a.id,
+                                edn: edn.trim().to_string(),
+                            })
+                        }
                         Err(e) => doc.problems.push(Problem::new(
                             edn.trim().chars().take(40).collect::<String>(),
                             e.to_string(),
@@ -1553,5 +1604,5 @@ fn scan(text: &str) -> (Doc, Vec<Marked>) {
         );
     }
     doc.places = marked.iter().map(|m| m.place.clone()).collect();
-    (doc, marked)
+    (doc, marked, blocks)
 }

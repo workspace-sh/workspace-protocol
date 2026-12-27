@@ -6,7 +6,7 @@
 use jiff::Timestamp;
 use workspace_edn::Value;
 
-use crate::action::{parse_action, Needs};
+use crate::action::{anonymous, parse_action, Needs};
 use crate::place::{content_hash, Doc, Place, Problem};
 use crate::trigger::Trigger;
 use crate::window::{due, Due};
@@ -139,6 +139,13 @@ fn missing(declared: &Needs, granted: &Needs) -> Needs {
             .collect(),
         locate: declared.locate && !granted.locate,
         ask: declared.ask && !granted.ask,
+        who: declared.who && !granted.who,
+        add: declared
+            .add
+            .iter()
+            .filter(|p| !granted.add.contains(p))
+            .cloned()
+            .collect(),
     }
 }
 
@@ -158,6 +165,13 @@ fn within(declared: &Needs, granted: &Needs) -> Needs {
             .collect(),
         locate: declared.locate && granted.locate,
         ask: declared.ask && granted.ask,
+        who: declared.who && granted.who,
+        add: declared
+            .add
+            .iter()
+            .filter(|p| granted.add.contains(p))
+            .cloned()
+            .collect(),
     }
 }
 
@@ -265,14 +279,21 @@ pub fn plan(
         if let Some(slot) = slot {
             ctx.push((kw("slot"), Value::Str(slot.to_string())));
         }
+        let granted = within(&action.needs, &granted);
+        // Who's running isn't in the run's input, nor so in its record, unless it may know.
+        let ctx = if granted.who {
+            Value::Map(ctx)
+        } else {
+            anonymous(&Value::Map(ctx))
+        };
         out.runs.push(Run {
             key: place.key.clone(),
             action: action.id.clone(),
             hash,
             edn: defined.edn.clone(),
             request: place.inputs.clone(),
-            ctx: Value::Map(ctx),
-            granted: within(&action.needs, &granted),
+            ctx,
+            granted,
             slot,
         });
     }

@@ -4,11 +4,13 @@
 // result, so one failure leaves the others alone and keeps its last value.
 import { describe, op, type ActionsBinding, type Needs } from "./binding.ts";
 import { CHANGE_CHAIN, ChangeLog } from "./changes.ts";
-import { runToEnd, type Outcome, type Perform, type PlannedRun, type RunLimits } from "./run.ts";
+import { runToEnd, type Outcome, type Perform, type PlannedRun, type RowToAdd, type RunLimits } from "./run.ts";
 
 /** A document, as the format keeps it. A `.table` is refreshed one rows file at a time. */
 export type Doc =
-    | { format: "markdown" | "canvas"; text: string }
+    /** `files` are its action files, path within its assets folder to text: `actions/geo/place.edn`. */
+    | { format: "markdown"; text: string; files?: Record<string, string> }
+    | { format: "canvas"; text: string }
     | { format: "table"; schema: string; rows: string };
 
 export type DocEvent = "open" | "tick" | { tap: string } | { edit: string; row?: string } | { change: string };
@@ -73,6 +75,8 @@ interface Planned {
 export interface Refreshed {
     /** The document with every kept value written back. The same object when nothing was. */
     doc: Doc;
+    /** The rows runs asked to have added, for the host to add, in the order they ran. */
+    adds: (RowToAdd & { key: string; action: string })[];
     /** Each run and how it came out. */
     results: { run: PlannedRun; outcome: Outcome; record: string }[];
     /** Places whose value was made for inputs that changed while it ran: left as they were. */
@@ -95,7 +99,7 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
     const depth = changed && o.changes?.cause !== undefined ? o.changes.log.depthOf(o.changes.cause, at) : 0;
     if (changed && depth >= CHANGE_CHAIN && planned.runs.length > 0) {
         const held = planned.runs.map((r) => ({ key: r.key, action: r.action, why: STOPPED, until: null }));
-        return { doc, results, skipped: [], held: [...planned.held, ...held], ungranted: planned.ungranted, problems: planned.problems, stopped: true };
+        return { doc, adds: [], results, skipped: [], held: [...planned.held, ...held], ungranted: planned.ungranted, problems: planned.problems, stopped: true };
     }
     const heldHere: Held[] = [];
     for (const run of planned.runs) {
@@ -137,5 +141,7 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
         out = doc.format === "table" ? { ...doc, rows: applied.rows ?? doc.rows } : { ...doc, text: applied.text ?? doc.text };
     }
     if (out !== doc && o.changes) o.changes.log.noteWrite(o.changes.doc, changed ? depth + 1 : 0, at);
-    return { doc: out, results, skipped, held: [...planned.held, ...heldHere], ungranted: planned.ungranted, problems: planned.problems, stopped: false };
+    // A run that failed, or whose place changed under it, adds nothing.
+    const adds = results.flatMap(({ run, outcome }) => (outcome.status === "done" && outcome.add && !skipped.includes(run.key) ? [{ ...outcome.add, key: run.key, action: run.action }] : []));
+    return { doc: out, adds, results, skipped, held: [...planned.held, ...heldHere], ungranted: planned.ungranted, problems: planned.problems, stopped: false };
 }

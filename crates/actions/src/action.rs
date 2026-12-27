@@ -166,6 +166,10 @@ pub struct Needs {
     pub read: Vec<String>,
     pub locate: bool,
     pub ask: bool,
+    /// Whether the run is told who is running it (`:member`, `:device`).
+    pub who: bool,
+    /// The `.table`s a run may add a row to, by path relative to the document.
+    pub add: Vec<String>,
 }
 
 impl Needs {
@@ -181,9 +185,18 @@ impl Needs {
                 Value::Keyword(k) if k == "read" => needs.read = strings(v, ":needs :read")?,
                 Value::Keyword(k) if k == "locate" => needs.locate = v == &Value::Bool(true),
                 Value::Keyword(k) if k == "ask" => needs.ask = v == &Value::Bool(true),
+                Value::Keyword(k) if k == "who" => needs.who = v == &Value::Bool(true),
+                Value::Keyword(k) if k == "add" => needs.add = strings(v, ":needs :add")?,
                 // A need a later version adds: kept, and never granted by this one.
                 _ => {}
             }
+        }
+        if let Some(path) = needs
+            .add
+            .iter()
+            .find(|p| !relative_path(p) || !p.ends_with(".table"))
+        {
+            return Err(format!("{path:?} isn't a .table inside the workspace"));
         }
         for path in &needs.read {
             if !relative_path(path) {
@@ -201,6 +214,8 @@ impl Needs {
             (kw("read"), list(&self.read)),
             (kw("locate"), Value::Bool(self.locate)),
             (kw("ask"), Value::Bool(self.ask)),
+            (kw("who"), Value::Bool(self.who)),
+            (kw("add"), list(&self.add)),
         ])
     }
 }
@@ -442,6 +457,7 @@ pub fn evaluate(form: &Value, names: &[(String, Value)]) -> Result<Value, String
         steps: 0,
         stack_base: stack_here(),
         asked: vec![],
+        rng: None,
     };
     meter(0);
     let mut evaluated = || {
@@ -497,6 +513,8 @@ pub enum Outcome {
     Done {
         keep: Option<Value>,
         show: Option<Value>,
+        /// A row for the app to add: `{:to "scores.table" :row {…}}`.
+        add: Option<Value>,
         asked: Vec<(Value, Value)>,
     },
     /// Stopped at a request with no answer yet: perform it and run again.
@@ -534,12 +552,23 @@ pub fn run(
         steps: 0,
         stack_base: stack_here(),
         asked: Vec::new(),
+        rng: None,
     };
     let result = m.call_action();
     let asked = std::mem::take(&mut m.asked);
     match result {
         Ok(v) => match result_parts(v) {
-            Ok((keep, show)) => {
+            Ok((keep, show, add)) => {
+                if let Some(add) = &add {
+                    if let Err((reason, message)) = check_add(add, action, input) {
+                        return Outcome::Failed {
+                            reason,
+                            message,
+                            suggestions: vec![],
+                            asked,
+                        };
+                    }
+                }
                 let cap = limits.max_kept_bytes;
                 let large = |v: &Option<Value>, what| {
                     v.as_ref()
@@ -547,7 +576,12 @@ pub fn run(
                         .map(|_| crate::size::too_large(what, cap))
                 };
                 match large(&keep, "what it keeps").or_else(|| large(&show, "what it shows")) {
-                    None => Outcome::Done { keep, show, asked },
+                    None => Outcome::Done {
+                        keep,
+                        show,
+                        add,
+                        asked,
+                    },
                     Some(message) => Outcome::Failed {
                         reason: "limit".into(),
                         message,
@@ -573,32 +607,134 @@ pub fn run(
     }
 }
 
-/// An action returns `{:keep v}`, `{:show v}` or both.
-fn result_parts(v: Val) -> Result<(Option<Value>, Option<Value>), String> {
+/// The parts of a result: what it keeps, what it shows, and a row it adds.
+type Parts = (Option<Value>, Option<Value>, Option<Value>);
+
+/// An action returns `{:keep v}`, `{:show v}`, `{:add {…}}`, or more than one.
+fn result_parts(v: Val) -> Result<Parts, String> {
+    const NONE: &str = "an action returns a map with :keep, :show or :add";
     let entries = match v {
         Val::Data(held) => match own(held) {
             Value::Map(entries) => entries,
-            _ => return Err("an action returns a map with :keep or :show".into()),
+            _ => return Err(NONE.into()),
         },
-        _ => return Err("an action returns a map with :keep or :show".into()),
+        _ => return Err(NONE.into()),
     };
-    let (mut keep, mut show) = (None, None);
+    let (mut keep, mut show, mut add) = (None, None, None);
     for (k, v) in entries {
         match k {
             Value::Keyword(k) if k == "keep" => keep = Some(v),
             Value::Keyword(k) if k == "show" => show = Some(v),
+            // `{:add nil}` adds nothing, so `(when won {…})` can be written.
+            Value::Keyword(k) if k == "add" => add = Some(v).filter(|v| *v != Value::Nil),
             other => {
                 return Err(format!(
-                    "an action returns :keep and :show, not {}",
+                    "an action returns :keep, :show and :add, not {}",
                     print(&other)
                 ))
             }
         }
     }
-    if keep.is_none() && show.is_none() {
-        return Err("an action returns a map with :keep or :show".into());
+    if keep.is_none() && show.is_none() && add.is_none() {
+        return Err(NONE.into());
     }
-    Ok((keep, show))
+    Ok((keep, show, add))
+}
+
+/// The most fields one added row may have, and the most text in all of them.
+const ROW_FIELDS: usize = 64;
+const ROW_BYTES: usize = 16 * 1024;
+
+/// Whether this run may add the row it says: the table is declared and granted,
+/// a person's tap started the run, and the row is plain values.
+fn check_add(add: &Value, action: &Action, input: &Input) -> Result<(), (String, String)> {
+    let failed = |m: &str| Err(("failed".to_string(), m.to_string()));
+    let refused = |m: String| Err(("refused".to_string(), m));
+    const SHAPE: &str =
+        ":add is {:to \"scores.table\" :row {…}}, with :table to name one of several";
+    let Value::Map(entries) = add else {
+        return failed(SHAPE);
+    };
+    let (mut to, mut row) = (None, None);
+    for (k, v) in entries {
+        match (k, v) {
+            (Value::Keyword(k), Value::Str(path)) if k == "to" => to = Some(path),
+            (Value::Keyword(k), Value::Str(_)) if k == "table" => {}
+            (Value::Keyword(k), Value::Map(fields)) if k == "row" => row = Some(fields),
+            _ => return failed(SHAPE),
+        }
+    }
+    let (Some(to), Some(row)) = (to, row) else {
+        return failed(SHAPE);
+    };
+    if !action.needs.add.contains(to) {
+        return refused(format!(
+            "the action doesn't declare adding to {to}; add it to :needs :add"
+        ));
+    }
+    if !input.granted_for(&action.needs).add.contains(to) {
+        return refused(format!("this device hasn't let the action add to {to}"));
+    }
+    // Opening a document, a clock or another file never fills a table while nobody's looking.
+    if field(&input.ctx, "trigger") != Some(&kw("tap")) {
+        return refused("a row is added only by a run a person's tap started".into());
+    }
+    if row.is_empty() || row.len() > ROW_FIELDS {
+        return failed(&format!("a row has from 1 to {ROW_FIELDS} fields"));
+    }
+    let mut bytes = 0;
+    for (name, value) in row {
+        let (Value::Keyword(name) | Value::Str(name)) = name else {
+            return failed("a row's fields are named by keywords or text");
+        };
+        if name == "id" || name.starts_with("x-") {
+            return failed(&format!("{name} is the table's own to write"));
+        }
+        match value {
+            Value::Str(s) => bytes += s.len(),
+            Value::Float(f) if !f.is_finite() => return failed("a row's number must be finite"),
+            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) => {}
+            _ => return failed("a row holds text, numbers, true, false and nil"),
+        }
+        bytes += name.len();
+    }
+    if bytes > ROW_BYTES {
+        return Err((
+            "limit".into(),
+            format!("the row is larger than {} KB", ROW_BYTES / 1024),
+        ));
+    }
+    Ok(())
+}
+
+/// A map's value by name, whether the name is a keyword or text.
+fn field<'a>(map: &'a Value, name: &str) -> Option<&'a Value> {
+    let Value::Map(entries) = map else {
+        return None;
+    };
+    entries
+        .iter()
+        .find(|(k, _)| matches!(k, Value::Keyword(k) | Value::Str(k) if k == name))
+        .map(|(_, v)| v)
+}
+
+/// What says who is running: a run has them only when it's allowed to know.
+pub(crate) const WHO: &[&str] = &["member", "device"];
+
+/// `ctx` without who is running.
+pub(crate) fn anonymous(ctx: &Value) -> Value {
+    match ctx {
+        Value::Map(entries) => Value::Map(
+            entries
+                .iter()
+                .filter(|(k, _)| {
+                    !matches!(k, Value::Keyword(k) | Value::Str(k) if WHO.contains(&k.as_str()))
+                })
+                .cloned()
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// Run an action from text, for the bindings: the action's EDN and an input map,
@@ -710,6 +846,7 @@ pub fn outcome_value(o: &Outcome) -> Value {
         Outcome::Done {
             keep,
             show,
+            add,
             asked: a,
         } => {
             let mut m = vec![(kw("status"), kw("done")), (kw("asked"), asked(a))];
@@ -718,6 +855,9 @@ pub fn outcome_value(o: &Outcome) -> Value {
             }
             if let Some(s) = show {
                 m.push((kw("show"), s.clone()));
+            }
+            if let Some(a) = add {
+                m.push((kw("add"), a.clone()));
             }
             Value::Map(m)
         }
@@ -922,6 +1062,8 @@ struct Machine<'a> {
     steps: u64,
     stack_base: usize,
     asked: Vec<(Value, Value)>,
+    /// The state of this run's chance, once it has a seed.
+    rng: Option<u64>,
 }
 
 const SPECIAL: &[&str] = &["let", "if", "when", "do", "and", "or", "fn", "for"];
@@ -971,15 +1113,34 @@ const BUILTINS: &[&str] = &[
     "vector?",
     "concat",
     "range",
+    "conj",
+    "some",
+    "every?",
+    "mod",
+    "quot",
+    "abs",
+    "sort",
+    "sort-by",
+    "distinct",
+    "rand",
+    "rand-int",
+    "rand-nth",
+    "shuffle",
+    "seconds-between",
 ];
 
 impl<'a> Machine<'a> {
     fn call_action(&mut self) -> R<Val> {
-        let granted = self.input.granted_for(&self.action.needs).to_value();
+        let granted = self.input.granted_for(&self.action.needs);
+        let ctx = if granted.who {
+            self.input.ctx.clone()
+        } else {
+            anonymous(&self.input.ctx)
+        };
         let args = [
             self.copied(&self.input.request)?,
-            self.held(granted)?,
-            self.copied(&self.input.ctx)?,
+            self.held(granted.to_value())?,
+            self.copied(&ctx)?,
         ];
         let closure = Closure {
             params: self.action.params.clone(),
@@ -1660,6 +1821,11 @@ impl<'a> Machine<'a> {
                 );
             }
         };
+        self.requested(request)
+    }
+
+    /// What the app answered to `request`, or a stop for it to perform it.
+    fn requested(&mut self, request: Value) -> R<Val> {
         // Canonical, so a request reads and prints the same wherever it was made, and its recorded answer matches.
         let key = print(&request);
         let request = read(&key).unwrap_or(request);
@@ -1720,6 +1886,27 @@ impl<'a> Machine<'a> {
         }
         // Functions that take a function.
         match name {
+            "some" | "every?" => {
+                let [f, xs] = <[Val; 2]>::try_from(args)
+                    .or_else(|_| fail(format!("{name} takes a function and a list")))?;
+                let xs = self.list(xs)?;
+                for x in items(xs.value()) {
+                    self.step()?;
+                    let x = self.copied(x)?;
+                    let found = self.apply(f.clone(), vec![x])?;
+                    match (name, truthy(&found)) {
+                        ("some", true) => return Ok(found),
+                        ("every?", false) => return self.held(Value::Bool(false)),
+                        _ => {}
+                    }
+                }
+                return self.held(match name {
+                    "every?" => Value::Bool(true),
+                    _ => Value::Nil,
+                });
+            }
+            "sort" | "sort-by" => return self.sorted(name, args),
+            "rand" | "rand-int" | "rand-nth" | "shuffle" => return self.random(name, args),
             "map" | "filter" => {
                 let [f, xs] = <[Val; 2]>::try_from(args)
                     .or_else(|_| fail(format!("{name} takes a function and a list")))?;
@@ -1831,6 +2018,50 @@ impl<'a> Machine<'a> {
                     meter(metered().saturating_sub(counted - now));
                 }
                 return self.made(map, hold);
+            }
+            ("conj", [coll, more @ ..])
+                if matches!(
+                    coll.value(),
+                    Value::Vector(_) | Value::List(_) | Value::Set(_) | Value::Nil
+                ) =>
+            {
+                self.grow(&mut hold, SLOT + coll.bytes() as usize)?;
+                let mut out = items(coll.value()).to_vec();
+                for x in more {
+                    let x = self.part(x.value(), &mut hold)?;
+                    match coll.value() {
+                        // As Clojure: a vector gains at its end, a list at its start.
+                        Value::Vector(_) => out.push(x),
+                        Value::Set(_) => {
+                            self.work(out.len().saturating_mul(SLOT))?;
+                            if !out.iter().any(|y| equal(y, &x)) {
+                                out.push(x);
+                            }
+                        }
+                        _ => {
+                            self.work(out.len().saturating_mul(SLOT))?;
+                            out.insert(0, x);
+                        }
+                    }
+                }
+                let out = match coll.value() {
+                    Value::Vector(_) => Value::Vector(out),
+                    Value::Set(_) => Value::Set(out),
+                    _ => Value::List(out),
+                };
+                return Ok(self.keep(out, hold));
+            }
+            ("distinct", [a]) => {
+                let xs = self.list(Val::Data(a.clone()))?;
+                self.grow(&mut hold, SLOT + xs.bytes() as usize)?;
+                let mut out: Vec<Value> = vec![];
+                for x in items(xs.value()) {
+                    self.work(out.len().saturating_mul(SLOT))?;
+                    if !out.iter().any(|y| equal(y, x)) {
+                        out.push(x.clone());
+                    }
+                }
+                return Ok(self.keep(Value::Vector(out), hold));
             }
             ("concat", _) => {
                 self.grow(&mut hold, SLOT)?;
@@ -2060,8 +2291,179 @@ impl<'a> Machine<'a> {
             },
             ("parse-number", [n @ (Value::Int(_) | Value::Float(_))]) => n.clone(),
             ("parse-number", [_]) => Value::Nil,
+            // As Clojure: `mod` takes the divisor's sign, `quot` drops the fraction.
+            ("mod" | "quot", [Value::Int(a), Value::Int(b)]) => {
+                let (a, b) = (*a, *b);
+                if b == 0 {
+                    return fail("can't divide by zero");
+                }
+                match name {
+                    "quot" => match a.checked_div(b) {
+                        Some(q) => Value::Int(q),
+                        None => return fail("the number is too large"),
+                    },
+                    _ => {
+                        let r = a.checked_rem(b).unwrap_or(0);
+                        Value::Int(if r != 0 && (r < 0) != (b < 0) {
+                            r + b
+                        } else {
+                            r
+                        })
+                    }
+                }
+            }
+            ("mod" | "quot", [a, b]) => {
+                let (a, b) = (number(a)?, number(b)?);
+                if b == 0.0 {
+                    return fail("can't divide by zero");
+                }
+                float_or_int(match name {
+                    "quot" => (a / b).trunc(),
+                    _ => a - b * (a / b).floor(),
+                })
+            }
+            ("abs", [Value::Int(n)]) => match n.checked_abs() {
+                Some(n) => Value::Int(n),
+                None => return fail("the number is too large"),
+            },
+            ("abs", [x]) => Value::Float(number(x)?.abs()),
+            // Whole seconds from one moment to another: env/now, :last-at, a kept time.
+            ("seconds-between", [from, to]) => {
+                Value::Int(moment(to)?.as_second() - moment(from)?.as_second())
+            }
             _ => return fail(format!("{name} can't take {}", said(args))),
         })
+    }
+
+    /// `(sort xs)` and `(sort-by f xs)`: smallest first, numbers or text, equal ones as they were.
+    fn sorted(&mut self, name: &str, args: Vec<Val>) -> R<Val> {
+        let mut args = args.into_iter();
+        let by = match name {
+            "sort-by" => args.next(),
+            _ => None,
+        };
+        let (Some(xs), None) = (args.next(), args.next()) else {
+            return fail(match name {
+                "sort-by" => "sort-by takes a function and a list",
+                _ => "sort takes a list",
+            });
+        };
+        let xs = self.list(xs)?;
+        let mut hold = self.hold();
+        self.grow(&mut hold, SLOT + xs.bytes() as usize)?;
+        let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(items(xs.value()).len());
+        for x in items(xs.value()) {
+            self.step()?;
+            let key = match &by {
+                Some(f) => {
+                    let item = self.copied(x)?;
+                    let key = self.apply(f.clone(), vec![item])?;
+                    self.put(key, &mut hold)?
+                }
+                None => x.clone(),
+            };
+            pairs.push((key, x.clone()));
+        }
+        let numbers = pairs.iter().all(|(k, _)| number(k).is_ok());
+        let text = pairs.iter().all(|(k, _)| matches!(k, Value::Str(_)));
+        if !(numbers || text) {
+            return fail("sort orders numbers, or text, not both or anything else");
+        }
+        // About n log n comparisons, counted before they're made.
+        let n = pairs.len();
+        self.work(
+            n.saturating_mul(n.max(2).ilog2() as usize)
+                .saturating_mul(SLOT),
+        )?;
+        pairs.sort_by(|(a, _), (b, _)| match (a, b) {
+            (Value::Str(a), Value::Str(b)) => a.cmp(b),
+            _ => number(a)
+                .ok()
+                .zip(number(b).ok())
+                .and_then(|(a, b)| a.partial_cmp(&b))
+                .unwrap_or(std::cmp::Ordering::Equal),
+        });
+        let out = pairs.into_iter().map(|(_, x)| x).collect();
+        Ok(self.keep(Value::Vector(out), hold))
+    }
+
+    /// The next 64 bits of this run's chance (SplitMix64). The first use asks
+    /// the app for a seed, so the run's record holds it and replays exactly.
+    fn next_random(&mut self) -> R<u64> {
+        let state = match self.rng {
+            Some(state) => state,
+            None => {
+                let seed = self.requested(Value::Map(vec![(kw("op"), kw("seed"))]))?;
+                let seed = self.data(seed)?;
+                match seed.value() {
+                    Value::Str(s) if s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                        u64::from_str_radix(s, 16).unwrap_or(0)
+                    }
+                    _ => return fail("the app's seed isn't 16 hex digits"),
+                }
+            }
+        };
+        let state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.rng = Some(state);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Ok(z ^ (z >> 31))
+    }
+
+    /// From 0 up to `n - 1`, each equally likely. `n` is more than 0.
+    fn random_below(&mut self, n: u64) -> R<u64> {
+        let limit = u64::MAX - (u64::MAX % n);
+        loop {
+            self.step()?;
+            let x = self.next_random()?;
+            if x < limit {
+                return Ok(x % n);
+            }
+        }
+    }
+
+    fn random(&mut self, name: &str, args: Vec<Val>) -> R<Val> {
+        let held: Vec<Data> = args.into_iter().map(|a| self.data(a)).collect::<R<_>>()?;
+        match (name, held.as_slice()) {
+            ("rand", rest) if rest.len() <= 1 => {
+                let top = match rest.first() {
+                    Some(n) => number(n.value())?,
+                    None => 1.0,
+                };
+                let unit = (self.next_random()? >> 11) as f64 / (1u64 << 53) as f64;
+                self.held(Value::Float(unit * top))
+            }
+            ("rand-int", [n]) => match n.value() {
+                &Value::Int(n) if n > 0 => {
+                    let x = self.random_below(n as u64)?;
+                    self.held(Value::Int(x as i64))
+                }
+                _ => fail("rand-int takes a whole number more than 0"),
+            },
+            ("rand-nth", [xs]) => {
+                let xs = self.list(Val::Data(xs.clone()))?;
+                let n = items(xs.value()).len();
+                if n == 0 {
+                    return fail("rand-nth needs a list with something in it");
+                }
+                let i = self.random_below(n as u64)? as usize;
+                self.copied(&items(xs.value())[i])
+            }
+            // Fisher–Yates, from the last item down.
+            ("shuffle", [xs]) => {
+                let xs = self.list(Val::Data(xs.clone()))?;
+                let mut hold = self.hold();
+                self.grow(&mut hold, SLOT + xs.bytes() as usize)?;
+                let mut out = items(xs.value()).to_vec();
+                for i in (1..out.len()).rev() {
+                    let j = self.random_below(i as u64 + 1)? as usize;
+                    out.swap(i, j);
+                }
+                Ok(self.keep(Value::Vector(out), hold))
+            }
+            _ => fail(format!("{name} was given the wrong arguments")),
+        }
     }
 
     /// A list to go through: a map as its `[key value]` pairs, which are made; nil as none.
@@ -2108,6 +2510,13 @@ impl Input {
                 .collect(),
             locate: declared.locate && self.granted.locate,
             ask: declared.ask && self.granted.ask,
+            who: declared.who && self.granted.who,
+            add: declared
+                .add
+                .iter()
+                .filter(|p| self.granted.add.contains(p))
+                .cloned()
+                .collect(),
         }
     }
 }
@@ -2359,22 +2768,47 @@ pub(crate) fn closest(name: &str, known: &[String]) -> Vec<String> {
         .collect();
     scored.sort();
     scored.dedup_by(|a, b| a.1 == b.1);
+    // Only the closest: a farther one beside it is noise.
+    let best = scored.first().map(|(d, _)| *d);
+    scored.retain(|(d, _)| Some(*d) == best);
     scored.into_iter().take(3).map(|(_, k)| k.clone()).collect()
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    // Two rows back, for two letters swapped, which is one slip ("cuont").
+    let mut before: Vec<usize> = vec![0; b.len() + 1];
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for i in 1..=a.len() {
-        let mut prev = row[0];
-        row[0] = i;
+        let mut next = vec![i; b.len() + 1];
         for j in 1..=b.len() {
-            let cur = row[j];
-            row[j] = (row[j] + 1)
-                .min(row[j - 1] + 1)
-                .min(prev + usize::from(a[i - 1] != b[j - 1]));
-            prev = cur;
+            next[j] = (row[j] + 1)
+                .min(next[j - 1] + 1)
+                .min(row[j - 1] + usize::from(a[i - 1] != b[j - 1]));
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                next[j] = next[j].min(before[j - 2] + 1);
+            }
         }
+        before = std::mem::replace(&mut row, next);
     }
     row[b.len()]
+}
+
+/// A moment: RFC 3339 text, or `#inst` of it.
+fn moment(v: &Value) -> R<jiff::Timestamp> {
+    let text = match v {
+        Value::Str(s) => Some(s.as_str()),
+        Value::Tagged(tag, inner) if tag == "inst" => match inner.as_ref() {
+            Value::Str(s) => Some(s.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    match text.and_then(|s| s.parse::<jiff::Timestamp>().ok()) {
+        Some(t) => Ok(t),
+        None => fail(format!(
+            "{} isn't a moment in time",
+            said(std::slice::from_ref(v))
+        )),
+    }
 }

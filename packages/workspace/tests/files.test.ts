@@ -480,3 +480,18 @@ test('a picture still arriving is named as the .table library names files being 
   assert.equal(during.length, 1);
   assert.ok(during[0]!.endsWith('.tmp'), during[0]);
 });
+test('a document’s action files travel as its pictures do, plain Markdown and bundle alike', async () => {
+  const blobs = new Map<string, Uint8Array>();
+  const paths = ['Trip.assets/actions/geo/place.edn', 'Trip.textbundle/assets/actions/trip/total.edn'];
+  const one = host(blobs);
+  for (const path of paths) {
+    mkdirSync(join(one.folder, path, '..'), {recursive: true});
+    writeFileSync(join(one.folder, path), `{:id :${path.endsWith('place.edn') ? 'geo/place' : 'trip/total'}}`);
+  }
+  const taken = await syncWorkingFiles(one, {live: [], seen: {}, textExtensions: TEXT});
+  assert.deepEqual(taken.added.map(f => f.path).sort(), paths);
+  const two = host(blobs);
+  const seen = Object.fromEntries(taken.added.map(f => [f.path, [f.ref.id]]));
+  await syncWorkingFiles(two, {live: taken.added, seen, textExtensions: TEXT});
+  for (const path of paths) assert.equal(readFileSync(join(two.folder, path), 'utf8'), readFileSync(join(one.folder, path), 'utf8'));
+});

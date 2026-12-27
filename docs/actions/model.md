@@ -15,7 +15,8 @@ and WASI HTTP later. Highly likely, not decided.
   - `env/read`, `env/write`: files by relative path (`env/write` proposed).
   - `env/conn`: a named connection; the host attaches the credential.
   - `env/locate`, `env/now`.
-  - `env/ask`: confirm or choose, on screen.
+  - `env/ask`: confirm or choose, on screen, only in a run a tap started
+    ([Asking](./reference.md#asking)).
 - `ctx`: this run. The trigger, where in the document, who and which
   device, locale, its timeout, the last kept value.
 
@@ -52,7 +53,9 @@ content, in the document it's in (decided 30 Nov 2026):
 
 - `show`: drawn on this device only, never saved.
 - `keep`: written into the document. Synced, undoable, and marked with
-  where it came from.
+  where it came from. With `also`, the same run keeps values in other
+  places of the document that name the same action, as one edit
+  ([Results](./reference.md#results)).
 
 **Effects are recorded, then applied.** A run produces a run record (its
 inputs, what it fetched, what it was told, its result), and the write is
