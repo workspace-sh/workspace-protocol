@@ -46,10 +46,11 @@ import b4a from 'b4a';
 import { sha256Stream } from '@workspace.sh/p2p-runtime';
 
 import { CHUNK_BYTES, MAX_BLOB_BYTES, type BlobRef } from './blobs.ts';
-import type { SyncFilesInput, SyncFilesResult, TrackedFile } from './files-types.ts';
+import type { ConflictChoice, FileConflict, SyncFilesInput, SyncFilesResult, TrackedFile } from './files-types.ts';
+import { actionFileOf, isReadableAction, namesAction } from './named-actions.ts';
 import { isWatchablePath } from './paths.ts';
 
-export type { SyncFilesInput, SyncFilesResult, TrackedFile };
+export type { ConflictChoice, FileConflict, SyncFilesInput, SyncFilesResult, TrackedFile };
 
 /** What this device knows of its own folder, kept across restarts. */
 interface FileState {
@@ -59,6 +60,10 @@ interface FileState {
   released: Record<string, string[]>;
   /** Which folder all this is about (`folderMark`): another made in its place starts with nothing held. */
   folder?: string;
+  /** Changes held for the person to resolve, by action file. */
+  conflicts?: Record<string, FileConflict>;
+  /** What the person chose for each, until a pass has done it. */
+  decisions?: Record<string, ConflictChoice>;
 }
 
 /**
@@ -125,6 +130,8 @@ const CHUNK_STALL_MS = 20_000;
 const ABSENCE_CONFIRM_MS = 10_000;
 /** An interrupted fetch's temporary file older than this is removed. */
 const STALE_TEMPORARY_MS = 60 * 60 * 1000;
+/** An action file is small: one larger than this isn't read to see whether it's broken. */
+const ACTION_BYTES = 1024 * 1024;
 const TEMPORARY_PREFIX = '.tmp-';
 
 /** Whether this path could hold a shared file: content, not hidden, and not a `.table`. */
@@ -316,7 +323,7 @@ async function loadState(memory: FileMemory, hashes: FilesHost['hashes'], folder
       // one yet. Taken as held, every file still to arrive would be recorded deleted, for every member.
       const elsewhere = saved.folder !== undefined && mark !== null && saved.folder !== mark;
       if (saved.v === 1 && !elsewhere && typeof saved.held === 'object' && saved.held !== null) {
-        state = { held: saved.held, released: saved.released ?? {} };
+        state = { held: saved.held, released: saved.released ?? {}, conflicts: saved.conflicts ?? {}, decisions: saved.decisions ?? {} };
       }
       // What each file was the last time it was read, so a launch reads only the files that changed while closed.
       if (saved.v === 1 && typeof saved.hashes === 'object' && saved.hashes !== null) {
@@ -360,13 +367,71 @@ async function saveState(memory: FileMemory, state: FileState, hashes: Record<st
   await rename(temporary, memory.path);
 }
 
+/** The document naming the action file at `path`, or null: any other file, no such document here, or one that doesn't name it. */
+async function namingDocument(path: string, placeOf: (path: string) => string): Promise<string | null> {
+  const action = actionFileOf(path);
+  if (action === null) return null;
+  let documents: string[];
+  if (Array.isArray(action.documents)) documents = action.documents;
+  else {
+    const bundle = action.documents.textIn;
+    const names = await readdir(placeOf(bundle)).catch(() => [] as string[]);
+    documents = names.filter((name) => /^text\.[^.]+$/i.test(name)).map((name) => `${bundle}/${name}`);
+  }
+  for (const document of documents) {
+    try {
+      // Evicted to iCloud: what it says can't be known, so it is taken to name it.
+      const st = await stat(placeOf(document));
+      if (st.size > 0 && st.blocks === 0) return document;
+      if (namesAction(await readFile(placeOf(document), 'utf8'), action.id)) return document;
+    } catch (e) {
+      // Not there names nothing; there and unreadable is left alone, as if it did.
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') return document;
+    }
+  }
+  return null;
+}
+
+/** Whether `chunks`, an action file's content, can be read. Too large to look at counts as readable. */
+async function readableChunks(chunks: AsyncIterable<Uint8Array>): Promise<boolean> {
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of chunks) {
+    size += chunk.byteLength;
+    if (size > ACTION_BYTES) return true;
+    parts.push(b4a.from(chunk));
+  }
+  return isReadableAction(b4a.concat(parts));
+}
+
+/** The changes a workspace is holding for the person. */
+export async function fileConflicts(folder: string, memory: FileMemory, hashes: FilesHost['hashes']): Promise<FileConflict[]> {
+  const state = await loadState(memory, hashes, folder);
+  return Object.values(state.conflicts ?? {}).sort((a, b) => a.path.localeCompare(b.path));
+}
+
+/** Say what to do with a held change. The next file pass does it. */
+export async function resolveFileConflict(
+  folder: string,
+  memory: FileMemory,
+  hashes: FilesHost['hashes'],
+  path: string,
+  choice: ConflictChoice,
+): Promise<void> {
+  const state = await loadState(memory, hashes, folder);
+  if (state.conflicts?.[path] === undefined) throw new Error(`nothing is held for ${path}`);
+  if (choice !== 'put-back' && choice !== 'remove') throw new Error(`a conflict is resolved by put-back or remove, not ${String(choice)}`);
+  state.decisions = { ...state.decisions, [path]: choice };
+  await saveState(memory, state, hashesOf(hashes, Object.keys(state.held)));
+}
+
 function release(state: FileState, path: string, id: string): void {
   const ids = state.released[path] ?? [];
   if (!ids.includes(id)) state.released[path] = [...ids, id];
 }
 
 export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): Promise<SyncFilesResult> {
-  const result: SyncFilesResult = { added: [], storedAgain: [], moved: [], deleted: [], fetched: 0, removed: 0, pending: 0, tooLarge: [], packedTables: [], changedTables: [] };
+  const result: SyncFilesResult = { added: [], storedAgain: [], moved: [], deleted: [], fetched: 0, removed: 0, pending: 0, tooLarge: [], packedTables: [], changedTables: [], conflicts: [] };
   const live = new Map(input.live.map(file => [file.path, file.ref]));
   const scan = await scanFolder(host.folder, input.unpacked ?? {});
   result.packedTables = scan.packed;
@@ -438,6 +503,38 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     }
   }
 
+  // Changes held for the person, found afresh each pass: one the document no
+  // longer names, or that was put right by hand, is simply no longer held.
+  const wasHeld = state.conflicts ?? {};
+  const decisions = { ...state.decisions };
+  const conflicts: Record<string, FileConflict> = {};
+  const hold = (path: string, document: string, kind: FileConflict['kind'], from: FileConflict['from']): void => {
+    conflicts[path] = { path, document, kind, from };
+    // Looked at once more: a document's own write may still be on its way to the folder.
+    if (wasHeld[path] === undefined) result.againInMs = Math.min(result.againInMs ?? ABSENCE_CONFIRM_MS, ABSENCE_CONFIRM_MS);
+  };
+  for (const [path, held] of Object.entries(wasHeld)) if (isUnsure(path, unsure)) conflicts[path] = held;
+  for (const [path, choice] of Object.entries(decisions)) {
+    if (present.has(path) || wasHeld[path] === undefined) continue;
+    // Put back: as one this device never had, so it is fetched. Removed: no need to see it missing twice.
+    if (choice === 'put-back') delete state.held[path];
+    else memory.absentSince.set(path, 0);
+  }
+
+  /** A change the person wants undone, or kept in the log for everyone: the file here, stored and recorded again. */
+  const putIntoLog = async (path: string, id: string): Promise<void> => {
+    const stored = await host.writeChunks(fileChunks(placeOf(path), false), { id, size: host.hashes.get(path)?.size ?? 0 }, path);
+    result.added.push({ path, ref: stored });
+    state.held[path] = id;
+  };
+  const removeHere = async (path: string, id: string): Promise<void> => {
+    await unlink(placeOf(path)).catch(() => {});
+    host.hashes.delete(path);
+    delete state.held[path];
+    release(state, path, id);
+    result.removed++;
+  };
+
   // Files the log no longer has and this device no longer does either: done
   // with, and remembered as let go in case the same content comes back.
   for (const [path, id] of Object.entries(state.held)) {
@@ -473,6 +570,8 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
       if (held !== id) continue;
       // A move to where other people hold the path is a new file there, sealed for them.
       if (!(await reusableFor(live.get(path), to))) continue;
+      // An action its document still names hasn't moved, as far as the document can tell.
+      if ((await namingDocument(path, placeOf)) !== null) continue;
       missing.delete(path);
       memory.absentSince.delete(path);
       return path;
@@ -517,6 +616,17 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     }
     if (input.seen[path]?.includes(id)) {
       if (ref !== undefined) {
+        // An edit from elsewhere that would leave a named action unreadable doesn't replace it.
+        const document = host.canWrite && state.held[path] === id ? await namingDocument(path, placeOf) : null;
+        if (document !== null && !(await readableChunks(host.readChunks(ref, CHUNK_STALL_MS)).catch(() => true))) {
+          const choice = decisions[path];
+          if (choice === 'put-back') await putIntoLog(path, id).catch(() => hold(path, document, 'unreadable', 'elsewhere'));
+          else if (choice === 'remove') {
+            await removeHere(path, id);
+            result.deleted.push(path);
+          } else hold(path, document, 'unreadable', 'elsewhere');
+          continue;
+        }
         await fetchInto(path, ref);
         continue;
       }
@@ -527,6 +637,20 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
       }
     }
     if (!host.canWrite) continue;
+
+    // An edit made outside the app that leaves a named action unreadable isn't shared.
+    if (ref !== undefined) {
+      const document = await namingDocument(path, placeOf);
+      if (document !== null && !(await readableChunks(fileChunks(placeOf(path), true)).catch(() => true))) {
+        const choice = decisions[path];
+        if (choice === 'put-back') await fetchInto(path, ref);
+        else if (choice === 'remove') {
+          await removeHere(path, id);
+          result.deleted.push(path);
+        } else hold(path, document, 'unreadable', 'here');
+        continue;
+      }
+    }
 
     // The same content, gone from where it was: a move, not a new file.
     if (ref === undefined) {
@@ -552,15 +676,35 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     }
   }
 
+  // A removal from elsewhere of an action a document here still names leaves the file, until the person says.
+  for (const [path, id] of [...leftovers]) {
+    if (!host.canWrite || live.has(path) || state.held[path] !== id) continue;
+    const document = await namingDocument(path, placeOf);
+    if (document === null) continue;
+    const choice = decisions[path];
+    if (choice === 'remove') continue;
+    leftovers.delete(path);
+    if (choice === 'put-back') await putIntoLog(path, id).catch(() => hold(path, document, 'removed', 'elsewhere'));
+    else hold(path, document, 'removed', 'elsewhere');
+  }
+
   for (const [path, ref] of live) {
     if (present.has(path) || isUnsure(path, unsure) || !isSharedFilePath(path, input.textExtensions)) continue;
     if (missing.has(path)) {
       // Seen missing twice, some time apart, before the whole group is told.
       const since = memory.absentSince.get(path);
-      if (since === undefined) memory.absentSince.set(path, now);
-      else if (now - since >= ABSENCE_CONFIRM_MS) {
-        result.deleted.push(path);
-        memory.absentSince.delete(path);
+      const document = decisions[path] === 'remove' ? null : await namingDocument(path, placeOf);
+      // A named action already held stays held, across launches too.
+      if (document !== null && wasHeld[path]?.from === 'here') hold(path, document, 'removed', 'here');
+      else if (since === undefined) {
+        memory.absentSince.set(path, now);
+        if (document !== null) result.againInMs = Math.min(result.againInMs ?? ABSENCE_CONFIRM_MS, ABSENCE_CONFIRM_MS);
+      } else if (now - since >= ABSENCE_CONFIRM_MS) {
+        if (document !== null) hold(path, document, 'removed', 'here');
+        else {
+          result.deleted.push(path);
+          memory.absentSince.delete(path);
+        }
       }
       continue;
     }
@@ -624,6 +768,11 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     changedAt(path);
     result.removed++;
   }
+
+  state.conflicts = conflicts;
+  result.conflicts = Object.values(conflicts);
+  // Those chosen before this pass began are done with; one chosen while it ran waits for the next.
+  for (const [path, choice] of Object.entries(decisions)) if (state.decisions?.[path] === choice) delete state.decisions[path];
 
   // Fingerprints of the files on disk now: what was fetched or renamed is on disk too.
   const onDisk = new Set(present.keys());

@@ -1071,6 +1071,11 @@ export class WorkspaceChild {
         const { live, seen, textExtensions, unpacked } = params;
         return this.require(params.handle).syncFiles({ live, seen, textExtensions, ...(unpacked === undefined ? {} : { unpacked }) });
       }
+      case 'wsFileConflicts':
+        return { conflicts: await this.require(params.handle).fileConflicts() };
+      case 'wsResolveFile':
+        await this.require(params.handle).resolveFileConflict(params.path, params.choice);
+        return {};
       case 'wsWriteBlob':
         return this.require(params.handle).writeBlob(hexToBytes(params.bytesHex), params.paths ? { paths: params.paths } : {});
       case 'wsReadBlob':

@@ -6,6 +6,24 @@ export interface TrackedFile {
   ref: { v: 1; id: string; size: number; chunks: number[]; contentType?: string; log?: string };
 }
 
+/**
+ * A change that takes away an action a document still names: its file removed,
+ * or left unreadable, outside the app. It is neither shared nor undone until the
+ * person says which.
+ */
+export interface FileConflict {
+  /** The action file. */
+  path: string;
+  /** The document that names it. */
+  document: string;
+  kind: 'removed' | 'unreadable';
+  /** Whether the change was made to this device's folder, or arrived from another. */
+  from: 'here' | 'elsewhere';
+}
+
+/** `put-back`: the action stays, everywhere. `remove`: it goes, for everyone. */
+export type ConflictChoice = 'put-back' | 'remove';
+
 export interface SyncFilesInput {
   /** The files the log holds now. */
   live: TrackedFile[];
@@ -46,4 +64,6 @@ export interface SyncFilesResult {
   packedTables: string[];
   /** Single-file `.table`s whose unpacked folder this pass wrote in or removed from: pack each again. */
   changedTables: string[];
+  /** Held for the person to resolve (`resolveFileConflict`); the next pass applies the choice. */
+  conflicts: FileConflict[];
 }
