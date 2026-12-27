@@ -110,6 +110,9 @@ export function watchWorkingTree(
   // emitting events during that sleep — without this, one save produces two
   // concurrent settles and two reports.
   const settling = new Set<string>();
+  // Paths that appeared, went or were renamed, not only changed: a folder
+  // among them may have arrived with files in it.
+  const renamed = new Set<string>();
   // Last reported content digest per path. A change that leaves the bytes
   // identical is not a change: reporting it would append a redundant entry
   // to an append-only log, which is the echo problem in miniature.
@@ -133,18 +136,19 @@ export function watchWorkingTree(
   const settle = async (relPath: string): Promise<void> => {
     timers.delete(relPath);
     if (stopped) return;
+    const appeared = renamed.delete(relPath);
     // Coalesce: a settle already running for this path will re-read the file
     // when it finishes, so a second one would only duplicate the work.
     if (settling.has(relPath)) return;
     settling.add(relPath);
     try {
-      await settleInner(relPath);
+      await settleInner(relPath, appeared);
     } finally {
       settling.delete(relPath);
     }
   };
 
-  const settleInner = async (relPath: string): Promise<void> => {
+  const settleInner = async (relPath: string, appeared: boolean): Promise<void> => {
 
     const absPath = join(folder, ...relPath.split('/'));
 
@@ -157,7 +161,12 @@ export function watchWorkingTree(
       let size: number;
       try {
         const st = await stat(absPath);
-        if (st.isDirectory()) return; // directories are not documents
+        if (st.isDirectory()) {
+          // Not a document itself. One moved in whole is a single event, for
+          // the folder: nothing else says there are files in it.
+          if (appeared) await scheduleWithin(relPath);
+          return;
+        }
         size = st.size;
         lastModified = st.mtimeMs;
       } catch (err) {
@@ -204,13 +213,32 @@ export function watchWorkingTree(
     );
   };
 
-  const watcher = watch(folder, { recursive: true }, (_event, filename) => {
+  /** Have every file under a folder looked at, as if the host had reported each. */
+  const scheduleWithin = async (dir: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(join(folder, ...dir.split('/')), { withFileTypes: true });
+    } catch {
+      return; // gone again, or not readable
+    }
+    for (const entry of entries) {
+      if (stopped) return;
+      const relPath = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) {
+        // As in listWorkingTree: whether anything under it could be reported.
+        if (isWatchablePath(`${relPath}/x`)) await scheduleWithin(relPath);
+      } else if (isWatchablePath(relPath)) schedule(relPath);
+    }
+  };
+
+  const watcher = watch(folder, { recursive: true }, (event, filename) => {
     if (stopped || !filename) return;
     // Normalise to `/` so a workspace-relative path means the same thing on
     // every host — it becomes a document key, and the same workspace on
     // another device must agree about it.
     const relPath = String(filename).split(sep).join('/');
     if (!isWatchablePath(relPath)) return;
+    if (event === 'rename') renamed.add(relPath);
     schedule(relPath);
   });
 
