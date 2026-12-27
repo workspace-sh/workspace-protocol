@@ -92,7 +92,7 @@ fn edn(input: &J, key: &str) -> Result<Value, String> {
 }
 
 fn needs_json(n: &Needs) -> J {
-    json!({ "fetch": n.fetch, "read": n.read, "locate": n.locate, "ask": n.ask })
+    json!({ "fetch": n.fetch, "read": n.read, "locate": n.locate, "ask": n.ask, "who": n.who, "add": n.add })
 }
 
 fn needs_of(j: Option<&J>) -> Needs {
@@ -116,6 +116,8 @@ fn needs_of(j: Option<&J>) -> Needs {
         read: list("read"),
         locate: flag("locate"),
         ask: flag("ask"),
+        who: flag("who"),
+        add: list("add"),
     }
 }
 
@@ -376,12 +378,15 @@ fn run_op(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String> {
         Outcome::Done {
             keep,
             show,
+            add,
             asked: a,
         } => json!({
             "status": "done",
             "keepEdn": keep.as_ref().map(print),
             "showEdn": show.as_ref().map(print),
             "show": show.as_ref().map(markdown::plain_text),
+            "addEdn": add.as_ref().map(print),
+            "add": add.as_ref().map(to_json),
             "asked": asked(a),
         }),
         Outcome::Needs { request, asked: a } => {
@@ -743,7 +748,7 @@ fn record(input: &J) -> Result<Value, String> {
     let mut result = Vec::new();
     match text(outcome, "status")? {
         "done" => {
-            for (name, key) in [("keep", "keepEdn"), ("show", "showEdn")] {
+            for (name, key) in [("keep", "keepEdn"), ("show", "showEdn"), ("add", "addEdn")] {
                 if outcome.get(key).is_some_and(J::is_string) {
                     result.push((k(name), edn(outcome, key)?));
                 }
@@ -783,13 +788,18 @@ fn check_op(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String>
         interrupt,
     );
     let got = match &outcome {
-        Outcome::Done { keep, show, .. } => {
+        Outcome::Done {
+            keep, show, add, ..
+        } => {
             let mut m = Vec::new();
             if let Some(v) = keep {
                 m.push((k("keep"), v.clone()));
             }
             if let Some(v) = show {
                 m.push((k("show"), v.clone()));
+            }
+            if let Some(v) = add {
+                m.push((k("add"), v.clone()));
             }
             Value::Map(m)
         }

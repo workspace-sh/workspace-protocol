@@ -61,7 +61,7 @@ fn an_action_without_its_grant_waits_and_the_rest_run() {
     assert_eq!(p["runs"][0]["action"], "trip/total");
     assert_eq!(
         p["ungranted"],
-        json!([{ "action": "geo/place", "hash": trip(json!({ "geo/place": 1 })).as_object().unwrap().keys().next(), "fetch": ["nominatim.openstreetmap.org"], "read": [], "locate": false, "ask": false, "keys": ["m:0"] }])
+        json!([{ "action": "geo/place", "hash": trip(json!({ "geo/place": 1 })).as_object().unwrap().keys().next(), "fetch": ["nominatim.openstreetmap.org"], "read": [], "locate": false, "ask": false, "who": false, "add": [], "keys": ["m:0"] }])
     );
 }
 

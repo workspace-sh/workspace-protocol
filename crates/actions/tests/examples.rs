@@ -97,7 +97,10 @@ fn example_1_asks_then_keeps_the_coordinates() {
         Limits::default(),
         &mut never(),
     );
-    let Outcome::Done { keep, show, asked } = second else {
+    let Outcome::Done {
+        keep, show, asked, ..
+    } = second
+    else {
         panic!("{second:?}")
     };
     assert_eq!(keep, Some(v(r#"["53.3498" "-6.2603"]"#)));
