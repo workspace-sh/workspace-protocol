@@ -46,8 +46,8 @@ The action itself is in a file beside the document
   read, a value is written as HTML: `<strong>42</strong>`, `&lt;`, and a
   line break as `<br>`. A template that needs lines of its own can't go
   there.
-- **Code is never read.** A marker or an action inside a fenced block or
-  an inline code span is text about actions, so a document can explain
+- **Code is never read.** A marker or an action inside a fenced or indented
+  block, or an inline code span, is text about actions, so a document can explain
   them without running anything.
 - **A value that starts its line has no opening marker** (decided
   29 Nov 2026). Markdown reads a line that begins with a comment as HTML,

@@ -36,8 +36,8 @@
 //!
 //! A marker may leave out its time: that's a place an action hasn't run for
 //! yet, as a person writes one. Markers and actions inside code (a fenced
-//! block, or an inline span) are text about actions, not actions, and are
-//! never read.
+//! or indented block, or an inline span) are text about actions, not actions,
+//! and are never read.
 
 use workspace_edn::{print, read, Value};
 
@@ -1185,6 +1185,96 @@ fn classify(body: &str) -> Comment<'_> {
     }
 }
 
+/// A line's depth in quotes, how many columns in its text starts after them,
+/// and that text.
+fn indent_of(line: &str) -> (usize, usize, &str) {
+    let mut rest = line;
+    let mut quotes = 0;
+    loop {
+        let inner = rest.trim_start_matches(' ');
+        match inner.strip_prefix('>') {
+            Some(after) if rest.len() - inner.len() < 4 => {
+                quotes += 1;
+                rest = after.strip_prefix(' ').unwrap_or(after);
+            }
+            _ => break,
+        }
+    }
+    let mut columns = 0;
+    for (at, c) in rest.char_indices() {
+        match c {
+            ' ' => columns += 1,
+            '\t' => columns += 4 - columns % 4,
+            _ => return (quotes, columns, &rest[at..]),
+        }
+    }
+    (quotes, columns, "")
+}
+
+/// How far in a list item's own text is from where its marker starts.
+fn list_text_at(body: &str) -> Option<usize> {
+    let digits = body.chars().take_while(char::is_ascii_digit).count();
+    let marker = if (1..=9).contains(&digits) && body[digits..].starts_with(['.', ')']) {
+        digits + 1
+    } else if digits == 0 && body.starts_with(['-', '*', '+']) {
+        1
+    } else {
+        return None;
+    };
+    let after = &body[marker..];
+    let spaces = after.len() - after.trim_start_matches(' ').len();
+    match spaces {
+        0 if !after.is_empty() => None,
+        1..=4 => Some(marker + spaces),
+        _ => Some(marker + 1),
+    }
+}
+
+/// Whether the line starting at `at` is in an indented code block: four columns
+/// past the text of whatever holds it, and not a paragraph's next line.
+fn in_indented_code(text: &str, at: usize) -> bool {
+    let line = text[at..].split('\n').next().unwrap_or("");
+    let (quotes, columns, _) = indent_of(line);
+    if columns < 4 {
+        return false;
+    }
+    // The list item that holds the line, if one does: how far in its text is.
+    let before = || text[..at].lines().rev().map(indent_of);
+    let mut least = columns;
+    let mut held = 0;
+    for (q, c, body) in before() {
+        if q != quotes {
+            break;
+        }
+        if body.is_empty() {
+            continue;
+        }
+        match list_text_at(body) {
+            Some(to) if c + to <= least => {
+                held = c + to;
+                break;
+            }
+            None if c == 0 => break,
+            _ => least = least.min(c),
+        }
+    }
+    let code = held + 4;
+    if columns < code {
+        return false;
+    }
+    // A paragraph runs on however far in its next line is: there's code only
+    // after a blank line, a heading or a fence, or at the start.
+    for (q, c, body) in before() {
+        if q != quotes || body.is_empty() {
+            return true;
+        }
+        if c < code {
+            return body.starts_with('#') || fence(body).is_some();
+        }
+    }
+    true
+}
+
 /// A fence's character and length, if `line` opens or closes one.
 fn fence(line: &str) -> Option<(char, usize)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
@@ -1430,6 +1520,10 @@ fn scan_blocks(text: &str) -> (Doc, Vec<Marked>, Vec<Block>) {
                     continue;
                 }
                 (None, None) => {}
+            }
+            if line.contains("<!--") && in_indented_code(text, i) {
+                i = (end + 1).min(text.len());
+                continue;
             }
         }
         let rest = &text[i..];
