@@ -147,6 +147,35 @@ test('a nested file reports a workspace-relative path', async () => {
   });
 });
 
+// One rename to the host, which names only the folder. A file manager moves a
+// folder this way whenever both places are on one volume.
+test('a folder moved in whole reports the files in it, and nothing that is never shared', async () => {
+  await withFolder(async folder => {
+    const outside = join(folder, '..', 'forms');
+    await mkdir(join(outside, 'survey.table', 'tables', 'answers'), { recursive: true });
+    await mkdir(join(outside, 'node_modules', 'x'), { recursive: true });
+    await writeFile(join(outside, 'read me.md'), 'hello\n');
+    await writeFile(join(outside, 'survey.table', 'tables', 'answers', 'schema.json'), '{}\n');
+    await writeFile(join(outside, 'node_modules', 'x', 'index.md'), 'no\n');
+    const wanted = ['forms/read me.md', 'forms/survey.table/tables/answers/schema.json'];
+    const seen = await collect(folder, () => rename(outside, join(folder, 'forms')), seen =>
+      wanted.every(p => seen.some(c => c.path === p)));
+    assert.deepEqual(seen.map(c => c.path).sort(), wanted);
+    assert.equal(text(seen.find(c => c.path === wanted[0])!.bytes), 'hello\n');
+  });
+});
+
+test('a folder renamed reports its files where they are now', async () => {
+  await withFolder(async folder => {
+    await mkdir(join(folder, 'old'));
+    await writeFile(join(folder, 'old', 'a.md'), 'kept\n');
+    const seen = await collect(folder, () => rename(join(folder, 'old'), join(folder, 'new')), seen =>
+      seen.some(c => c.path === 'new/a.md') && seen.some(c => c.bytes === null));
+    assert.equal(text(seen.find(c => c.path === 'new/a.md')?.bytes ?? null), 'kept\n');
+    assert.ok(seen.some(c => c.path === 'old' && c.bytes === null), JSON.stringify(seen.map(c => c.path)));
+  });
+});
+
 test('a deleted file reports null bytes', async () => {
   await withFolder(async folder => {
     await writeFile(join(folder, 'gone.md'), 'here\n');
