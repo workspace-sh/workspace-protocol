@@ -54,6 +54,8 @@ const WORDS: Record<FormUnavailableReason, string> = {
   unavailable: 'The form can’t be reached just now. Try again in a while.',
   puzzle: 'This answer couldn’t be checked. Send it again.',
   own: 'Only this device could take your answer just now, and it doesn’t take its own, so that nothing says who sent it. Try again when someone else who can edit is online.',
+  busy: 'Lots of people are answering this form. Yours is waiting its turn.',
+  extra: 'This form asks for one more check before it takes an answer.',
   checking: 'This device is still working on the form’s check against spam. Send your answer again once it’s done.',
 };
 
@@ -81,6 +83,13 @@ export interface OpenFormOptions {
    * undefined to have it solved here after all.
    */
   solvePuzzle?: (challenge: PuzzleChallenge) => Promise<string | undefined>;
+  /**
+   * Told when a member is there and has as many visitors as it takes, and
+   * again (false) once one lets this one in. Meanwhile it goes on trying.
+   */
+  onQueued?: (queued: boolean) => void;
+  /** The longest to go on waiting for a turn, past `timeoutMs`: ten minutes unless said. */
+  queueMs?: number;
   socket?: RelaySocketFactory;
   now?: () => number;
 }
@@ -114,8 +123,14 @@ export interface OpenForm {
    * and this gives up with `checking`: the next `add` waits for that one
    * rather than begin another. `puzzle` may be a promise of the payload, for
    * a page whose widget is still working on it.
+   *
+   * `extra` is the payload for `extraPuzzle(entry)`. Without it, a form that
+   * asks for one has it solved here, unless `solveExtra` is false: then this
+   * gives up with `extra`, for a page that asks the person first.
    */
-  add(answer: Uint8Array, opts?: { entry?: string; timeoutMs?: number; puzzle?: string | Promise<string | undefined> }): Promise<{ entry: string }>;
+  add(answer: Uint8Array, opts?: { entry?: string; timeoutMs?: number; puzzle?: string | Promise<string | undefined>; extra?: string; solveExtra?: boolean }): Promise<{ entry: string }>;
+  /** The second, harder proof of work, for the answer `entry` alone: any member serving the link takes its solution. */
+  extraPuzzle(entry: string, opts?: { timeoutMs?: number }): Promise<PuzzleChallenge>;
 }
 
 const random = (n: number): Uint8Array => {
@@ -130,7 +145,9 @@ export function newEntryId(): string {
 }
 
 /** Reasons that may be gone in a moment, or on another member's device. */
-const PASSING: readonly FormUnavailableReason[] = ['offline', 'unavailable', 'own'];
+const PASSING: readonly FormUnavailableReason[] = ['offline', 'unavailable', 'own', 'busy'];
+/** How long a visitor told a member is busy waits before it tries again, at first and at most. */
+const BUSY_PAUSE_MS = { first: 1_000, most: 5_000 };
 
 /** Open a form link: the value after `#share=`, or a URL holding one. */
 export async function openForm(share: string | FormLink, opts: OpenFormOptions = {}): Promise<OpenForm> {
@@ -184,7 +201,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       maxBytes: MAX_CONNECTION_BYTES,
       ...(opts.socket ? { socket: opts.socket } : {}),
     });
-    if (!conn) throw new FormUnavailable(off ? 'revoked' : busy ? 'unavailable' : 'offline');
+    if (!conn) throw new FormUnavailable(off ? 'revoked' : busy ? 'busy' : 'offline');
     return new Promise<{ data: Uint8Array; met: Met }>((resolve, reject) => {
       let asked: string | null = null;
       let met: Met | null = null;
@@ -228,12 +245,17 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
           if (!b4a.equals(conn.remotePublicKey, link.host)) return fail('offline');
           if (typeof header.now === 'number' && Number.isSafeInteger(header.now)) ahead = header.now - now();
           met = { puzzle };
+          queued(false);
           const { header: req, data: body } = await request(made!, met);
           asked = req.t;
           message.send(frame(req, body ?? null));
           return;
         }
         if (asked === 'form' && header.t === 'form' && data.length <= MAX_FORM_BYTES) return finish(() => resolve({ data: new Uint8Array(data), met: met! }));
+        if (asked === 'extra' && header.t === 'extra' && isPuzzleChallenge(header.puzzle)) {
+          const { puzzle } = header;
+          return finish(() => resolve({ data: new Uint8Array(0), met: { puzzle } }));
+        }
         if (asked === 'add' && header.t === 'added') return finish(() => resolve({ data: new Uint8Array(0), met: met! }));
         // Anything else is not this protocol.
         fail('offline');
@@ -244,10 +266,23 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
     });
   }
 
-  /** Try until it's done, the member says no, or `timeoutMs` has passed. */
+  let waitingTurn = false;
+  const queued = (is: boolean): void => {
+    if (is === waitingTurn) return;
+    waitingTurn = is;
+    opts.onQueued?.(is);
+  };
+
+  /**
+   * Try until it's done, the member says no, or `timeoutMs` has passed since
+   * the last sign of one: a member that says it's busy is there, so its
+   * visitors go on waiting their turn, for `queueMs` in all.
+   */
   async function trying<T>(timeoutMs: number, once: (left: number) => Promise<T>): Promise<T> {
-    const until = now() + timeoutMs;
+    let until = now() + timeoutMs;
+    const last = until + (opts.queueMs ?? 10 * 60_000);
     let pause = 500;
+    let busyPause = BUSY_PAUSE_MS.first;
     for (;;) {
       // By a member's clock, once one has been met: this device's may be wrong.
       if (ahead !== null && link.expiresAt != null && theirs() >= link.expiresAt) throw new FormUnavailable('expired');
@@ -255,7 +290,15 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
         return await once(Math.max(until - now(), 1));
       } catch (error) {
         const reason = error instanceof FormUnavailable ? error.reason : 'unavailable';
+        if (reason === 'busy' && now() < last) {
+          queued(true);
+          await new Promise((r) => setTimeout(r, busyPause * (0.5 + Math.random())));
+          until = now() + timeoutMs;
+          busyPause = Math.min(busyPause * 1.5, BUSY_PAUSE_MS.most);
+          continue;
+        }
         if (!PASSING.includes(reason) || now() + pause >= until) {
+          queued(false);
           // Nobody to ask, and the link's end has passed by the only clock there is: the likelier reason.
           if (reason === 'offline' && ahead === null && link.expiresAt != null && now() >= link.expiresAt) throw new FormUnavailable('expired');
           throw error instanceof FormUnavailable ? error : new FormUnavailable(reason);
@@ -309,16 +352,32 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
     return there !== undefined && theirs() < there.until ? there : begin(challenge, solve(challenge));
   };
 
+  // The second proof of each answer that needed one, kept while the form is open: a try made again sends the same.
+  const extras = new Map<string, Work>();
+  const extraFor = async (entry: string, timeoutMs: number): Promise<PuzzleChallenge> =>
+    (
+      await trying(timeoutMs, (left) =>
+        ask(
+          () => asLink(link.grant!, link.guestSeed),
+          link.guestSeed,
+          () => Promise.resolve({ header: { t: 'extra', entry } }),
+          left,
+        ),
+      )
+    ).met.puzzle!;
+
   return {
     questions: asked.data,
     visitor,
     expiresAt: link.expiresAt ?? null,
     puzzle: asked.met.puzzle,
-    async add(answer, { entry = newEntryId(), timeoutMs = 60_000, puzzle } = {}) {
+    extraPuzzle: (entry, { timeoutMs = 30_000 } = {}) => extraFor(entry, timeoutMs),
+    async add(answer, { entry = newEntryId(), timeoutMs = 60_000, puzzle, extra, solveExtra = true } = {}) {
       if (answer.length > MAX_FORM_BYTES) throw new FormUnavailable('invalid', 'This answer is too large to send.');
       if (!ENTRY_ID.test(entry)) throw new Error('an entry’s id is 16 to 64 letters, digits, - or _');
       const bytes = new Uint8Array(answer);
       if (puzzle !== undefined && asked.met.puzzle !== null) begin(asked.met.puzzle, Promise.resolve(puzzle));
+      if (extra !== undefined) extras.set(entry, { proof: Promise.resolve(extra), done: true, until: Infinity });
       let notTaken = 0;
       /** The work the last connection waited for. */
       let waitingFor = null as Work | null;
@@ -333,6 +392,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
           left = Math.max(left - (now() - from), 1);
         }
         waitingFor = null;
+        const more = await extras.get(entry)?.proof;
         let sentFor: string | null = null;
         const request = async (asker: FormAsker, met: Met) => {
           let proof: string | undefined;
@@ -342,7 +402,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
             sentFor = met.puzzle.parameters.data.purpose;
           }
           return {
-            header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, theirs()), 'base64'), ...(proof === undefined ? {} : { puzzle: proof }) },
+            header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, theirs()), 'base64'), ...(proof === undefined ? {} : { puzzle: proof }), ...(more === undefined ? {} : { extra: more }) },
             data: bytes,
           };
         };
@@ -356,6 +416,18 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
           if (error instanceof FormUnavailable && error.reason === 'puzzle') {
             if (sentFor !== null) works.delete(sentFor);
             if (notTaken++ < 2) throw new FormUnavailable('unavailable');
+          }
+          // One more is asked for: its own challenge is worked out as any other, and the answer sent again with it.
+          if (error instanceof FormUnavailable && error.reason === 'extra') {
+            if (sentFor !== null) works.delete(sentFor);
+            // One was sent, and wasn't taken: it ran out, or was for another answer.
+            const again = extras.delete(entry);
+            if (solveExtra && !(again && notTaken++ >= 2)) {
+              const work = workFor(await extraFor(entry, left));
+              extras.set(entry, work);
+              waitingFor = work;
+              throw new FormUnavailable('unavailable');
+            }
           }
           throw error;
         }
@@ -372,6 +444,6 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
 /**
  * The most key derivations a page spends on one challenge: the busiest
  * default with room to spare (4 × 140 Argon2id tries; 8 × 40 000 SHA-256 ones
- * from members before).
+ * from members before), and the most a second, harder one asks (EXTRA_WORK).
  */
 const MOST_PUZZLE_WORK = { 'ARGON2ID': 2_000, 'SHA-256': 1_000_000 } as const;

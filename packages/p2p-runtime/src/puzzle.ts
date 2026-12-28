@@ -128,6 +128,15 @@ export const PUZZLE_WORK = { min: 60, max: 140 };
 /** Every ten solutions taken in the last ten minutes add the base work again, up to four times the base. */
 export const PUZZLE_LOAD = { windowS: 600, step: 10, most: 4 };
 export const PUZZLE_TTL_S = 30 * 60;
+/**
+ * The second, harder puzzle a form can ask for, ten times the first: worked
+ * out from one try timed in WebAssembly and published processor scores, a
+ * second or two on a new phone, 4 to 7 on a cheap one and up to 12 on one from
+ * 2019. Set by the slow ones. `EXTRA_MOST_LOAD` is the most it grows under
+ * load, so it stays under what a page will spend on one challenge.
+ */
+export const EXTRA_WORK = { min: 900, max: 1_100 };
+export const EXTRA_MOST_LOAD = 1.75;
 
 const encoder = new TextEncoder();
 

@@ -17,7 +17,7 @@ import b4a from 'b4a';
 import sodium from 'sodium-universal';
 import { hostedMeetKey, meetAt, turnMeetingOff, type RelaySocket, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 import { didFromPublicKey, keyPairFromSeed, publicKeyFromDid } from '@workspace.sh/p2p-runtime/did';
-import { puzzles } from '@workspace.sh/p2p-runtime/puzzle';
+import { EXTRA_MOST_LOAD, EXTRA_WORK, PUZZLE_LOAD, puzzles } from '@workspace.sh/p2p-runtime/puzzle';
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 
@@ -36,6 +36,7 @@ import {
   issueFormGrant,
   issueGuestGrant,
   memberProof,
+  sayBusy,
   serveForm,
   serveShare,
   type Access,
@@ -89,6 +90,8 @@ export interface SharingOptions {
    * taken. `false` asks none (for tests that aren't about it).
    */
   formPuzzle?: false | { work?: { min: number; max: number }; load?: { windowS: number; step: number; most: number }; ttlS?: number };
+  /** The second, harder puzzle's work, for tests. */
+  formExtra?: { work: { min: number; max: number } };
   socket?: RelaySocketFactory;
   now?: () => number;
 }
@@ -117,6 +120,10 @@ export const FORM_POOL = 48;
 /** New connections to one form link: this many at once, then FORM_RATE a second. */
 export const FORM_BURST = 40;
 export const FORM_RATE = 5;
+/** Visitors met at one form link, a second, those told to wait among them: enough that a crowd hears at once that it's a queue. */
+export const FORM_MET_RATE = 20;
+/** Visitors met and not yet let in or told to wait, at once. */
+const FORM_MEETING = 32;
 
 /** A form link, as the workspace records it. */
 export interface RecordedForm {
@@ -692,6 +699,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
 
     const places = pool.link();
     const rate = new Rate(FORM_BURST, FORM_RATE);
+    const met = new Rate(FORM_BURST, FORM_MET_RATE);
     // This device's own challenges for this link: named for both, so only this device takes their solutions
     // (each is taken once, and that is remembered here), and signed with a key derived from this device's seed,
     // which no other device or visitor holds. The device is named by a tag only it can make (from its seed and the
@@ -710,10 +718,33 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
             now,
           });
 
-    /** Wait at the relay for one visitor and serve them. Resolves as soon as one is paired, so the next wait starts then. */
-    const next = (release: () => void): Promise<'paired' | 'nobody'> =>
+    // The second, harder puzzle a form can ask for: for one entry, and signed with a key made from the link's own,
+    // which every device serving it holds, so whichever takes the answer can check it. Nothing is remembered of the
+    // ones taken: a solution is only ever good for the entry it names, which is added once.
+    const extraKey = hmac(sha256, b4a.from(recorded.host, 'hex') as Uint8Array, new TextEncoder().encode('workspace-sh/form-extra/v1'));
+    const extraOf = (entry: string) => {
+      const work = opts.formExtra?.work ?? EXTRA_WORK;
+      // It rises with the first one's, and by less.
+      const most = PUZZLE_LOAD.most - 1;
+      const by = 1 + (Math.min(most, (puzzle?.factor() ?? 1) - 1) / most) * (EXTRA_MOST_LOAD - 1);
+      return puzzles({ key: extraKey, purpose: `form-extra:${recorded.id}:${entry}`, random, now, work: { min: Math.round(work.min * by), max: Math.round(work.max * by) } });
+    };
+    const extra = { issue: (entry: string) => extraOf(entry).issue(), check: (payload: unknown, entry: string) => extraOf(entry).check(payload) };
+
+    // Meetings the relay has made whose visitor hasn't been let in, or told to wait, yet.
+    const meeting = new Set<symbol>();
+    let metOne: (() => void) | null = null;
+
+    /**
+     * Wait at the relay for one visitor. Resolves as soon as one is paired, so the next wait starts then. The
+     * visitor is served if there's a place for it now, and otherwise told that this device is busy: it's here, and
+     * the visitor's turn will come.
+     */
+    const next = (): Promise<'paired' | 'nobody'> =>
       new Promise((resolve) => {
         let socket: RelaySocket | null = null;
+        const me = Symbol();
+        let release: (() => void) | null = null;
         void meetAt({
           url: opts.relay,
           // As the link's own key, at its hosted meeting: the relay lets this device wait there only with proof of it.
@@ -730,6 +761,10 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           maxBytes: MAX_CONNECTION_BYTES,
           onPaired: () => {
             if (socket) waits.delete(socket);
+            meeting.add(me);
+            // Settled as it arrives: the ones after it find the place taken.
+            if (rate.wait(now()) === 0) release = places.tryTake();
+            if (release) rate.spend(now());
             resolve('paired');
           },
           socket: (url) => {
@@ -741,6 +776,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
           .then(async (conn) => {
             if (!conn) return;
             if (stopped || closed || !(await mayEdit()) || stopped || closed) return void conn.destroy();
+            if (release === null) return void (await sayBusy(conn));
             const one = serveForm({
               connection: conn,
               checker,
@@ -753,16 +789,21 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
               expiresAt: recorded.expiresAt,
               ...(opts.formTimings ? { timings: opts.formTimings } : {}),
               ...(puzzle ? { puzzle } : {}),
+              extra,
               now,
             });
             served.add(one);
+            meeting.delete(me);
+            metOne?.();
             await one.ended;
             served.delete(one);
           })
           .catch(() => {})
           .finally(() => {
             if (socket) waits.delete(socket);
-            release();
+            release?.();
+            meeting.delete(me);
+            metOne?.();
             resolve('nobody');
           });
       });
@@ -788,7 +829,7 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
       stop() {
         stopped = true;
         halt.now();
-        places.close();
+        metOne?.();
         for (const socket of waits) {
           try {
             socket.close(1000);
@@ -803,16 +844,13 @@ export async function startSharing(opts: SharingOptions): Promise<Sharing> {
     serving.done = (async () => {
       let backoff = 1000;
       while (answered()) {
-        const release = await places.take();
-        if (release === null) break;
-        await halt.sleep(rate.wait(now()));
-        if (!answered()) {
-          release();
-          break;
-        }
+        // Those with no place are told so, up to a rate of its own: that costs a handshake and a word, and no more.
+        while (meeting.size >= FORM_MEETING && answered()) await new Promise<void>((r) => (metOne = r));
+        await halt.sleep(met.wait(now()));
+        if (!answered()) break;
         const started = now();
-        if ((await next(release)) === 'paired') {
-          rate.spend(now());
+        if ((await next()) === 'paired') {
+          met.spend(now());
           backoff = 1000;
         } else if (now() - started < 1000 && answered()) {
           // A relay that turned the wait down at once is down or refusing.
@@ -869,16 +907,11 @@ async function keepServing(open: Set<ServedShare>, served: ServedShare): Promise
 /** The places this device's form links are served in: one that is each link's own, and FORM_POOL shared between them. */
 class FormPool {
   private shared = 0;
-  private readonly waiting = new Set<() => void>();
 
-  private freed(): void {
-    for (const look of [...this.waiting]) look();
-  }
-
-  link(): { take(): Promise<(() => void) | null>; close(): void } {
+  /** A link's places: one of them, to be given back, or null when there's none now. */
+  link(): { tryTake(): (() => void) | null } {
     let own = false;
     let open = 0;
-    let closed = false;
     const tryTake = (): (() => void) | null => {
       const mine = !own;
       if (open >= FORM_CONNECTIONS || (!mine && this.shared >= FORM_POOL)) return null;
@@ -892,26 +925,9 @@ class FormPool {
         open--;
         if (mine) own = false;
         else this.shared--;
-        this.freed();
       };
     };
-    return {
-      take: () =>
-        new Promise((resolve) => {
-          const look = () => {
-            const release = closed ? null : tryTake();
-            if (release === null && !closed) return false;
-            this.waiting.delete(look);
-            resolve(release);
-            return true;
-          };
-          if (!look()) this.waiting.add(look);
-        }),
-      close: () => {
-        closed = true;
-        this.freed();
-      },
-    };
+    return { tryTake };
   }
 }
 

@@ -483,7 +483,7 @@ export class WorkspaceChild {
         resolve(answer);
       };
       this.addAsks.set(addId, answered);
-      const evt: ShareAddEvent = { event: 'shareAdd', handle, addId, path, view, entryId: entry.id, bytesHex: bytesToHex(entry.bytes), by: entry.by };
+      const evt: ShareAddEvent = { event: 'shareAdd', handle, addId, path, view, entryId: entry.id, bytesHex: bytesToHex(entry.bytes), by: entry.by, extra: entry.extra };
       this.send(evt);
     });
   }

@@ -786,3 +786,87 @@ test('a check that takes longer than a member waits is finished, and the answer 
   assert.equal(t.rows.size, 1);
   assert.equal(solves, 1, 'worked out once, however many connections it took');
 });
+
+// A device with as many visitors as it takes says so, and they wait their turn.
+
+test('more people than a device takes at once are told it is busy, wait their turn, and every answer is added once', async () => {
+  const { t, link, made } = await published({ formPuzzle: false });
+  // Every place on the link, held by visitors who say hello and then nothing.
+  const holding = [];
+  for (let i = 0; i < FORM_CONNECTIONS; i++) holding.push(await letIn(link, null));
+  const told: boolean[] = [];
+  const sending = Array.from({ length: 6 }, async (_, i) => {
+    const form = await openForm(made.fragment, { timeoutMs: 1_500, onQueued: (q) => told.push(q) });
+    return form.add(bytes(`answer ${i}`), { timeoutMs: 1_500 });
+  });
+  const all = Promise.all(sending);
+  await wait(2_500);
+  assert.ok(told.filter(Boolean).length === 6, `${told.length} told, past the time each gives a device that isn't there`);
+  assert.equal(t.rows.size, 0);
+  for (const one of holding) one.close();
+  await all;
+  assert.equal(told.filter((q) => !q).length, told.filter(Boolean).length, 'and told once it was let in');
+  assert.deepEqual([...t.rows.values()].map((r) => r.text).sort(), Array.from({ length: 6 }, (_, i) => `answer ${i}`));
+});
+
+test('a visitor that waits for its turn gives up in the end, saying it was busy, and one with nobody there says so', async () => {
+  const { link, made, serving } = await published({ formPuzzle: false });
+  const holding = [];
+  for (let i = 0; i < FORM_CONNECTIONS; i++) holding.push(await letIn(link, null));
+  await assert.rejects(openForm(made.fragment, { timeoutMs: 1_000, queueMs: 1_500 }), fails('busy'));
+  for (const one of holding) one.close();
+  serving.stop();
+  await wait(100);
+  await assert.rejects(openForm(made.fragment, { timeoutMs: 1_000 }), fails('offline'));
+});
+
+// The second, harder proof of work.
+
+/** A form that asks for it, as an application would say. */
+const strict = (t: ReturnType<typeof table>): FormHost => ({ ...t.host, add: async (path, view, entry) => (entry.extra ? t.host.add(path, view, entry) : 'extra') });
+const small = { formExtra: { work: { min: 4, max: 6 } }, formPuzzle: { work: { min: 1, max: 2 } } };
+const solved = async (challenge: PuzzleChallenge) => puzzlePayload(challenge, (await solvePuzzle(challenge, 2_000))!);
+
+async function asksMore(over: Partial<SharingOptions> = {}) {
+  const t = table();
+  const ann = await member(ANN, strict(t), { ...small, ...over });
+  const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt: null });
+  await ann.serveForm(made);
+  return { t, ann, made };
+}
+
+test('a form that asks for the second proof refuses an answer without it, whatever sent it, and takes one with it', async () => {
+  const { t, made } = await asksMore();
+  const form = await openForm(made.fragment, opts);
+  const entry = newEntryId();
+  await assert.rejects(form.add(bytes('hello'), { ...opts, entry, solveExtra: false }), fails('extra'));
+  assert.equal(t.rows.size, 0);
+  const extra = await solved(await form.extraPuzzle(entry));
+  await form.add(bytes('hello'), { ...opts, entry, extra, solveExtra: false });
+  assert.equal(t.rows.size, 1);
+});
+
+test('its solution is for one answer: another answer sent with it is refused', async () => {
+  const { t, made } = await asksMore();
+  const form = await openForm(made.fragment, opts);
+  const extra = await solved(await form.extraPuzzle(newEntryId()));
+  await assert.rejects(form.add(bytes('another'), { ...opts, extra, solveExtra: false }), fails('extra'));
+  // Nor is the first proof taken in its place.
+  const first = await solved(form.puzzle!);
+  await assert.rejects(form.add(bytes('another'), { ...opts, extra: first, solveExtra: false }), fails('extra'));
+  assert.equal(t.rows.size, 0);
+});
+
+test('a visitor that isn’t a page works it out by itself, and any device serving the link takes it', async () => {
+  const { t, made } = await asksMore();
+  const form = await openForm(made.fragment, opts);
+  const entry = newEntryId();
+  const extra = await solved(await form.extraPuzzle(entry));
+  // The device that set it goes, and another takes the answer.
+  await open.at(-1)!.close();
+  const ben = await member(BEN, strict(t), small);
+  await ben.serveForm(made);
+  await form.add(bytes('to Ben'), { ...opts, entry, extra, solveExtra: false });
+  await form.add(bytes('by itself'), opts);
+  assert.deepEqual([...t.rows.values()].map((r) => r.text).sort(), ['by itself', 'to Ben']);
+});
