@@ -358,8 +358,8 @@ serves only a few connections at a time.
 
 | From | Frame | |
 |---|---|---|
-| visitor | `hello` | the chain its key holds for what it is about to ask |
-| member | `member` | the member's own chain from the workspace's root |
+| visitor | `hello` | the chain its key holds for what it is about to ask, and, before an answer, that answer's `entry` |
+| member | `member` | its time, to the minute, and a proof of work's challenge |
 | visitor | `form` | an invocation of `/workspace/files/read/form`, `{share}` |
 | member | `form` | the questions |
 | visitor | `add` | an invocation of `/workspace/files/edit/add`, `{share, entry, digest}`, and the answer's bytes beside it |
@@ -372,11 +372,11 @@ Each state, and what it follows:
 |---|---|---|
 | Making a link | The member delegates the two commands from its own membership, refused if that doesn't cover them | [Delegation § Command](https://github.com/ucan-wg/delegation#command), [§ Policy](https://github.com/ucan-wg/delegation#policy); [spec § Attenuation](https://github.com/ucan-wg/spec#attenuation) |
 | Asking for the questions | The connection is made with the link's key, which signs the invocation | [Invocation § Proofs](https://github.com/ucan-wg/invocation#proofs) |
-| Becoming a visitor | The page makes a key of its own, and the link's key delegates `/workspace/files/edit/add` to it with the same policy, for minutes | [spec § Attenuation](https://github.com/ucan-wg/spec#attenuation), [Delegation § Principal Alignment](https://github.com/ucan-wg/delegation#principal-alignment) |
+| Becoming a visitor | The page makes a key of its own, and the link's key delegates `/workspace/files/edit/add` to it with the same policy, until the link ends | [spec § Attenuation](https://github.com/ucan-wg/spec#attenuation), [Delegation § Principal Alignment](https://github.com/ucan-wg/delegation#principal-alignment) |
 | Who is serving | The member shows its chain, and the visitor checks it before sending anything typed ([Who answers](#who-answers)) | [Delegation § Token Validation](https://github.com/ucan-wg/delegation#token-validation), on receipt of a delegation |
 | Adding an answer | The connection is made with the visitor's key, which signs the invocation; the member checks the chain, the policy against the arguments, time, revocation and replay, then that `digest` is the SHA-256 of the bytes it received | [Invocation § Arguments](https://github.com/ucan-wg/invocation#arguments), [§ Proof Chains](https://github.com/ucan-wg/invocation#proof-chains); [spec § Replay Attack Prevention](https://github.com/ucan-wg/spec#replay-attack-prevention) |
 | Trying again after a lost answer | The same `entry` in a new invocation, with a new nonce. The application says it has that entry already, and the visitor is told `added` | [Invocation § Nonce](https://github.com/ucan-wg/invocation#nonce): the invocation is new, the work is not |
-| Expired | Refused by the member's clock, whatever the visitor's says | [spec § Time Bounds](https://github.com/ucan-wg/spec#time-bounds) |
+| Expired | Refused by the member's clock. The visitor dates what it signs by the member's time, never by its own clock, which can be wrong | [spec § Time Bounds](https://github.com/ucan-wg/spec#time-bounds) |
 | Turned off | `/ucan/revoke` of both delegations, in the log; refused from the next check on, in the middle of a connection too. The relay is told as well (`/v1/off`), and then meets nobody under the link's meeting key again | [Revocation § Store](https://github.com/ucan-wg/revocation#store) |
 | The one who made it is removed | Their membership is revoked, and the link's chain runs through it, so the link stops | [Revocation § Scope](https://github.com/ucan-wg/revocation#scope) |
 | Closed | The application says the form takes no more answers. The link stays on, and its next visitor is told the same | not UCAN's: a condition outside the policy language is part of execution ([Delegation § Semantic Conditions](https://github.com/ucan-wg/delegation#semantic-conditions)) |
@@ -397,10 +397,26 @@ policy is read.
 with the answer. A page that keeps its key can show later that it is the same
 visitor, which is what changing or deleting an answer will need.
 
+**A device doesn't take its own answer.** A member can answer a form through
+its link, so that the answer is anonymous. The relay may give it the very
+device it is sending from, and whoever takes an answer writes it into the log
+as themselves. So a visitor says which `entry` it is about to send, the
+application says whether that is one it is sending (`FormHost.own`), and if so
+the visitor is told `own` before a proof of work is asked for. It tries again,
+for another device. With no other online, the answer isn't taken, and the
+sender is told. This covers one device: a person's other device can still take
+it.
+
+**Nothing says what the visitor's clock reads.** Its delegation ends with the
+link, and its request is dated by the time in `member`. A clock some seconds
+out would otherwise tell one visitor's answers from everyone else's. The
+answer's own time is the application's to keep as coarse.
+
 Reasons a visitor can be given, and no others: `expired`, `revoked`, `closed`,
 `clock` (its clock is minutes out), `refused` (not a request this link allows),
 `invalid` and `changed` (from the application: the answer doesn't fit the form,
-or the questions are different now), `unavailable`. The application's words
+or the questions are different now), `unavailable`, `puzzle`, and `own` (below).
+The application's words
 never reach a visitor, only one of these.
 
 ### What a visitor can and can't learn

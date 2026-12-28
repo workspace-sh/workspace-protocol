@@ -81,6 +81,7 @@ import type {
   ShareSaveEvent,
   ShareFormEvent,
   ShareAddEvent,
+  ShareOwnEvent,
 } from './protocol.ts';
 
 /**
@@ -258,6 +259,7 @@ export class WorkspaceChild {
   /** Forms and answers waiting for the app, by the id each event carries. */
   private formAsks = new Map<number, (answer: Uint8Array | 'closed' | null) => void>();
   private addAsks = new Map<number, (answer: FormAdded) => void>();
+  private ownAsks = new Map<number, (own: boolean) => void>();
   private nextFormId = 1;
 
   constructor(
@@ -294,6 +296,7 @@ export class WorkspaceChild {
           forms: {
             form: (path, view) => this.askAppForForm(this.formHandle(made), `${folder}/${path}`, view),
             add: (path, view, entry) => this.askAppToAdd(this.formHandle(made), `${folder}/${path}`, view, entry),
+            own: (entry) => this.askAppIfOwn(this.formHandle(made), entry),
           },
         }),
       };
@@ -481,6 +484,23 @@ export class WorkspaceChild {
       };
       this.addAsks.set(addId, answered);
       const evt: ShareAddEvent = { event: 'shareAdd', handle, addId, path, view, entryId: entry.id, bytesHex: bytesToHex(entry.bytes), by: entry.by };
+      this.send(evt);
+    });
+  }
+
+  /** Ask the app whether it is sending this answer itself. */
+  private askAppIfOwn(handle: string | null, entryId: string): Promise<boolean> {
+    if (handle === null) return Promise.resolve(false);
+    const ownId = this.nextFormId++;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => answered(false), FORM_ANSWER_MS);
+      const answered = (own: boolean) => {
+        clearTimeout(timer);
+        this.ownAsks.delete(ownId);
+        resolve(own);
+      };
+      this.ownAsks.set(ownId, answered);
+      const evt: ShareOwnEvent = { event: 'shareOwn', handle, ownId, entryId };
       this.send(evt);
     });
   }
@@ -1198,6 +1218,10 @@ export class WorkspaceChild {
       }
       case 'wsShareAddAnswer': {
         this.addAsks.get(params.addId)?.(FORM_ADDED.includes(params.result) ? params.result : 'unavailable');
+        return {};
+      }
+      case 'wsShareOwnAnswer': {
+        this.ownAsks.get(params.ownId)?.(params.own === true);
         return {};
       }
       case 'wsShareRevoke': {

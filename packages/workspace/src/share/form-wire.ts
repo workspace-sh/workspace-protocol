@@ -2,13 +2,20 @@
 // the share protocol's frames (wire.ts), and one request for each connection
 // (docs/network/live-share.md, "Opening and answering").
 //
-//   visitor → member   { t: 'hello' }           + the chain its key holds
-//   member  → visitor  { t: 'member', puzzle? } + the member's own chain
+//   visitor → member   { t: 'hello', entry? }   + the chain its key holds
+//   member  → visitor  { t: 'member', now, puzzle? }
 //   visitor → member   { t: 'form', inv }
 //   member  → visitor  { t: 'form' }            + the questions
 //   visitor → member   { t: 'add', inv, puzzle? } + the answer
 //   member  → visitor  { t: 'added' }
 //   member  → visitor  { t: 'no', reason }      then the connection ends
+//
+// `entry`, from a visitor about to add one, lets a device refuse an answer it
+// is itself sending (`own`) before anything is asked of the visitor.
+//
+// `now` is the member's clock, to the minute, which the visitor signs its request by: the
+// visitor's own clock is never used, so it can be wrong, and says nothing of
+// whose device it is.
 //
 // `puzzle` (workspace-protocol#181): a member that asks for a proof of work
 // sends a challenge with every `member` (p2p-runtime/puzzle), and takes an
@@ -27,7 +34,7 @@ export const MAX_FORM_BYTES = 256 * 1024;
 export const MAX_CONNECTION_BYTES = 512 * 1024;
 
 /** Everything a visitor can be told in place of what it asked for. */
-export const FORM_REASONS = ['expired', 'revoked', 'closed', 'clock', 'refused', 'invalid', 'changed', 'unavailable', 'puzzle'] as const;
+export const FORM_REASONS = ['expired', 'revoked', 'closed', 'clock', 'refused', 'invalid', 'changed', 'unavailable', 'puzzle', 'own'] as const;
 export type FormReason = (typeof FORM_REASONS)[number];
 
 /** An answer, as the application is given it. */
@@ -54,6 +61,13 @@ export interface FormHost {
    * visitor's. `changed`: the questions are different now.
    */
   add(path: string, view: string, entry: FormEntry): Promise<FormAdded>;
+  /**
+   * Whether this very device is sending `entry` (a member answering an
+   * anonymous form through its link). It then doesn't take it: whoever takes
+   * an answer signs it into the log, which would put the sender's name to it.
+   * The visitor tries again, for another device. Absent: none are its own.
+   */
+  own?(entry: string): Promise<boolean>;
 }
 
 export const FORM_ADDED = ['added', 'already', 'closed', 'invalid', 'changed', 'unavailable'] as const;
