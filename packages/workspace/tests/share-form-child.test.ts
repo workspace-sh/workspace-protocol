@@ -84,6 +84,7 @@ test('a form link, made by one member, answered through another, moved, and turn
   /** The table, as two devices that sync would both have it: an answer is a row named by its entry. */
   const rows = new Map<string, { text: string; by: string; on: string }>();
   const app = (name: string) => {
+    const sending = new Set<string>();
     const asked: string[] = [];
     const host: FormHost = {
       async form(path, view) {
@@ -97,8 +98,9 @@ test('a form link, made by one member, answered through another, moved, and turn
         rows.set(entry.id, { text: new TextDecoder().decode(entry.bytes), by: entry.by, on: name });
         return 'added';
       },
+      own: async (entry) => sending.has(entry),
     };
-    return { asked, host };
+    return { asked, host, sending };
   };
 
   let a = await open(aFolder, 'a-store', A, ROOT);
@@ -171,6 +173,11 @@ test('a form link, made by one member, answered through another, moved, and turn
   const second = await form.add(new TextEncoder().encode('two'), { timeoutMs: 30_000 });
   assert.equal(rows.get(second.entry)?.on, 'B');
   assert.deepEqual(new Set(appB.asked), new Set([`add ${join(bFolder, 'Old/Intake 2026.table')} view-1`]));
+  // B's own answer, with only B there: its app is asked, and it isn't taken.
+  appB.sending.add('from-b-itself-0001');
+  const byB = await RemoteWorkspace.formLink(b.transport, { op: 'add', link: link.fragment, answerHex: hex(new TextEncoder().encode('mine')), entry: 'from-b-itself-0001', timeoutMs: 5_000 });
+  assert.deepEqual([byB.ok, !byB.ok && byB.reason], [false, 'own']);
+  assert.equal(rows.has('from-b-itself-0001'), false);
 
   // B can't turn off what A made. A can, after starting again.
   await assert.rejects(b.ws.revokeShare(link.id), /only whoever made this link/);

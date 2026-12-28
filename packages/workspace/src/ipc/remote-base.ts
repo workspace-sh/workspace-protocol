@@ -39,6 +39,7 @@ import type {
   ShareSaveEvent,
   ShareFormEvent,
   ShareAddEvent,
+  ShareOwnEvent,
   WsShareResult,
   WsLinkSharesResult,
   FormLinkResult,
@@ -826,6 +827,13 @@ export class RemoteWorkspace {
     await this.rpc({ method: 'wsShareAddAnswer', addId: evt.addId, result });
   }
 
+  private async answerShareOwn(evt: ShareOwnEvent): Promise<void> {
+    const own = await Promise.resolve()
+      .then(() => this.formHost?.own?.(evt.entryId) ?? false)
+      .catch(() => false);
+    await this.rpc({ method: 'wsShareOwnAnswer', ownId: evt.ownId, own });
+  }
+
   /** Sync once with whoever is online, then report. See `Workspace.syncOnce`. */
   async sync(opts: { timeoutMs: number }): Promise<WsSyncResult> {
     return (await this.rpc({ method: 'wsSync', handle: this.handle, timeoutMs: opts.timeoutMs })) as WsSyncResult;
@@ -851,7 +859,7 @@ export class RemoteWorkspace {
   private handleMessage(msg: unknown): void {
     if (!msg || typeof msg !== 'object') return;
     if ('event' in msg) {
-      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent | RequestEvent | RequestEndedEvent | ShareSaveEvent | ShareFormEvent | ShareAddEvent;
+      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent | RequestEvent | RequestEndedEvent | ShareSaveEvent | ShareFormEvent | ShareAddEvent | ShareOwnEvent;
       if (evt.event === 'shareSave' && evt.handle === this.handle) {
         void this.answerShareSave(evt).catch(() => {});
         return;
@@ -862,6 +870,10 @@ export class RemoteWorkspace {
       }
       if (evt.event === 'shareAdd' && evt.handle === this.handle) {
         void this.answerShareAdd(evt).catch(() => {});
+        return;
+      }
+      if (evt.event === 'shareOwn' && evt.handle === this.handle) {
+        void this.answerShareOwn(evt).catch(() => {});
         return;
       }
       if (evt.event === 'status' && evt.handle === this.handle) {

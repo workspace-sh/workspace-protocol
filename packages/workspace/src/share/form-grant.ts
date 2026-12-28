@@ -43,9 +43,6 @@ export const SHARE_FORM = `${SHARE_READ}/form`;
 /** Add an answer. */
 export const SHARE_ADD = `${SHARE_EDIT}/add`;
 
-/** How long the link's delegation to a visitor's key lasts: each try makes its own. */
-export const VISITOR_TTL_S = 600;
-
 /** The largest chain or request a member reads: a grant is at most 12 KiB. */
 export const MAX_TOKENS_BYTES = 64 * 1024;
 
@@ -113,8 +110,11 @@ export async function asLink(grant: Uint8Array, guestSeed: Uint8Array): Promise<
   return { key, chain: await chainIn(grant, key.did(), SHARE_FORM) };
 }
 
-/** A visitor's own key, to add an answer: the link's key delegates to it, narrowed the same way. */
-export async function asVisitor(opts: { grant: Uint8Array; guestSeed: Uint8Array; visitorSeed: Uint8Array; share: string; now?: number }): Promise<FormAsker> {
+/**
+ * A visitor's own key, to add an answer: the link's key delegates to it, narrowed the same way. It lasts as long
+ * as the link does, whoever makes it: an end counted from the visitor's clock would say what that clock says.
+ */
+export async function asVisitor(opts: { grant: Uint8Array; guestSeed: Uint8Array; visitorSeed: Uint8Array; share: string }): Promise<FormAsker> {
   const link = await principalFromSeed(opts.guestSeed);
   const key = await principalFromSeed(opts.visitorSeed);
   const chain = await chainIn(opts.grant, link.did(), SHARE_ADD);
@@ -124,7 +124,7 @@ export async function asVisitor(opts: { grant: Uint8Array; guestSeed: Uint8Array
     subject: chain[0]!.subject as Did,
     cmd: SHARE_ADD,
     policy: policyFor(opts.share),
-    expiration: Math.floor((opts.now ?? Date.now()) / 1000) + VISITOR_TTL_S,
+    expiration: chain[0]!.expiration ?? null,
   });
   return { key, chain: [...chain, hop] };
 }

@@ -53,6 +53,7 @@ const WORDS: Record<FormUnavailableReason, string> = {
   changed: 'The questions have changed. Open the form again.',
   unavailable: 'The form can’t be reached just now. Try again in a while.',
   puzzle: 'This answer couldn’t be checked. Send it again.',
+  own: 'Only this device could take your answer just now, and it doesn’t take its own, so that nothing says who sent it. Try again when someone else who can edit is online.',
   checking: 'This device is still working on the form’s check against spam. Send your answer again once it’s done.',
 };
 
@@ -129,7 +130,7 @@ export function newEntryId(): string {
 }
 
 /** Reasons that may be gone in a moment, or on another member's device. */
-const PASSING: readonly FormUnavailableReason[] = ['offline', 'unavailable'];
+const PASSING: readonly FormUnavailableReason[] = ['offline', 'unavailable', 'own'];
 
 /** Open a form link: the value after `#share=`, or a URL holding one. */
 export async function openForm(share: string | FormLink, opts: OpenFormOptions = {}): Promise<OpenForm> {
@@ -156,11 +157,16 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
   interface Met {
     puzzle: PuzzleChallenge | null;
   }
+  /** How far the last member met is ahead of this device's clock, in milliseconds: null before one is. */
+  let ahead: number | null = null;
+  /** The time by the member's clock: what's signed is dated by it, never by this device's. */
+  const theirs = (): number => now() + (ahead ?? 0);
   async function ask(
     asker: () => Promise<FormAsker>,
     seed: Uint8Array,
     request: (asker: FormAsker, met: Met) => Promise<{ header: Header; data?: Uint8Array }>,
     timeoutMs: number,
+    entry?: string,
   ): Promise<{ data: Uint8Array; met: Met }> {
     // Turned off at the relay: nothing there will ever answer it again.
     let off = false;
@@ -202,7 +208,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
       let made: FormAsker | null = null;
       async function hello(): Promise<void> {
         made = await asker();
-        message.send(frame({ t: 'hello' }, helloOf(made)));
+        message.send(frame(entry === undefined ? { t: 'hello' } : { t: 'hello', entry }, helloOf(made)));
       }
       async function receive(bytes: Uint8Array): Promise<void> {
         const { header, data } = unframe(bytes);
@@ -220,6 +226,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
           // the member, or the workspace, is asked for or shown.
           // Not the link's key: nothing is sent to it, and another connection may find one.
           if (!b4a.equals(conn.remotePublicKey, link.host)) return fail('offline');
+          if (typeof header.now === 'number' && Number.isSafeInteger(header.now)) ahead = header.now - now();
           met = { puzzle };
           const { header: req, data: body } = await request(made!, met);
           asked = req.t;
@@ -242,12 +249,17 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
     const until = now() + timeoutMs;
     let pause = 500;
     for (;;) {
-      if (link.expiresAt != null && now() >= link.expiresAt) throw new FormUnavailable('expired');
+      // By a member's clock, once one has been met: this device's may be wrong.
+      if (ahead !== null && link.expiresAt != null && theirs() >= link.expiresAt) throw new FormUnavailable('expired');
       try {
         return await once(Math.max(until - now(), 1));
       } catch (error) {
         const reason = error instanceof FormUnavailable ? error.reason : 'unavailable';
-        if (!PASSING.includes(reason) || now() + pause >= until) throw error instanceof FormUnavailable ? error : new FormUnavailable(reason);
+        if (!PASSING.includes(reason) || now() + pause >= until) {
+          // Nobody to ask, and the link's end has passed by the only clock there is: the likelier reason.
+          if (reason === 'offline' && ahead === null && link.expiresAt != null && now() >= link.expiresAt) throw new FormUnavailable('expired');
+          throw error instanceof FormUnavailable ? error : new FormUnavailable(reason);
+        }
       }
       // Not all at once, when many visitors lost the same member.
       await new Promise((r) => setTimeout(r, pause * (0.5 + Math.random() / 2)));
@@ -259,7 +271,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
     ask(
       () => asLink(link.grant!, link.guestSeed),
       link.guestSeed,
-      async (asker) => ({ header: { t: 'form', inv: b4a.toString(await formRequest(asker, link.id, now()), 'base64') } }),
+      async (asker) => ({ header: { t: 'form', inv: b4a.toString(await formRequest(asker, link.id, theirs()), 'base64') } }),
       left,
     ),
   );
@@ -294,7 +306,7 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
   /** The work that will answer a member's challenge: what's there already for that device, or begun now. */
   const workFor = (challenge: PuzzleChallenge): Work => {
     const there = works.get(challenge.parameters.data.purpose);
-    return there !== undefined && now() < there.until ? there : begin(challenge, solve(challenge));
+    return there !== undefined && theirs() < there.until ? there : begin(challenge, solve(challenge));
   };
 
   return {
@@ -330,12 +342,12 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
             sentFor = met.puzzle.parameters.data.purpose;
           }
           return {
-            header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, now()), 'base64'), ...(proof === undefined ? {} : { puzzle: proof }) },
+            header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, theirs()), 'base64'), ...(proof === undefined ? {} : { puzzle: proof }) },
             data: bytes,
           };
         };
         try {
-          await ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed, share: link.id, now: now() }), visitorSeed, request, left);
+          await ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed, share: link.id }), visitorSeed, request, left, entry);
           // Taken, and taken once: another answer has another challenge.
           if (sentFor !== null) works.delete(sentFor);
         } catch (error) {

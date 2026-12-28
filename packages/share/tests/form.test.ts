@@ -16,7 +16,7 @@ import { puzzlePayload, solvePuzzle, type PuzzleChallenge } from '@workspace.sh/
 import { createEnvelope } from '@workspace.sh/portable-bootstrap';
 import { containerDecode, containerEncode, delegate, principalFromSeed, readDelegation, type Did } from '@workspace.sh/ucan-boundary';
 import { connect, decodeFormLink, newEntryId, openForm, type FormAdded, type FormHost, type FormLink, type FormUnavailable } from '@workspace.sh/workspace/share';
-import { addRequest, asLink, asVisitor, formRequest, helloOf, SHARE_ADD } from '../../workspace/src/share/form-grant.ts';
+import { addRequest, asLink, asVisitor, formChecker, formRequest, helloOf, SHARE_ADD } from '../../workspace/src/share/form-grant.ts';
 import { FORM_PROTOCOL } from '../../workspace/src/share/form-wire.ts';
 import { SHARE_PROTOCOL, frame, unframe, type Header } from '../../workspace/src/share/wire.ts';
 
@@ -226,6 +226,86 @@ test('two members serve one link, and an entry sent to both arrives once', async
   assert.equal(text((await openForm(made.fragment, opts)).questions), '{"questions":["Name?"]}');
 });
 
+test('a device leaves an answer it is sending to another, and with no other the answer isn’t taken', async () => {
+  const rows = new Map<string, string>();
+  const own = new Set<string>();
+  const seen: string[] = [];
+  const on = (name: string, mine?: Set<string>): FormHost => ({
+    form: async () => bytes('{}'),
+    add: async (_path, _view, entry) => (rows.set(entry.id, name), 'added'),
+    ...(mine ? { own: async (entry) => (seen.push(entry), mine.has(entry)) } : {}),
+  });
+  const ann = await member(ANN, on('ann', own));
+  const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt: null });
+  await ann.serveForm(made);
+
+  // Only the sender's own device is there.
+  const entry = newEntryId();
+  own.add(entry);
+  const form = await openForm(made.fragment, opts);
+  await assert.rejects(form.add(bytes('x'), { entry, timeoutMs: 4_000 }), fails('own'));
+  assert.equal(rows.size, 0);
+  assert.ok(seen.length > 0 && seen.every((e) => e === entry), 'asked by the answer’s id');
+
+  // Somebody else's answer it takes as ever.
+  const other = await form.add(bytes('y'), { timeoutMs: 8_000 });
+  assert.equal(rows.get(other.entry), 'ann');
+
+  // Ben's device is there too: every one of Ann's own goes to him, whichever is met first.
+  const ben = await member(BEN, on('ben'));
+  await ben.serveForm(made);
+  assert.equal((await form.add(bytes('x'), { entry, timeoutMs: 20_000 })).entry, entry);
+  for (let i = 0; i < 4; i++) {
+    const next = newEntryId();
+    own.add(next);
+    await (await openForm(made.fragment, opts)).add(bytes('x'), { entry: next, timeoutMs: 20_000 });
+  }
+  for (const id of own) assert.equal(rows.get(id), 'ben');
+});
+
+test('a visitor’s clock can be days out, and nothing sent says what it reads', async () => {
+  const { t, made, serving, link } = await published({}, Math.floor(Date.now() / 1000) * 1000 + 3_600_000);
+  for (const off of [3 * 86_400_000 + 13_000, -3 * 86_400_000 - 13_000]) {
+    const form = await openForm(made.fragment, { ...opts, now: () => Date.now() + off });
+    await form.add(bytes(`${off}`), { timeoutMs: 20_000 });
+  }
+  assert.equal(t.rows.size, 2);
+  serving.stop();
+  await wait(300);
+
+  // A member whose clock is a year behind, by hand: everything the visitor signs is dated by that clock.
+  const theirs = Date.now() - 365 * 86_400_000;
+  const heard: { header: Header; data: Uint8Array }[] = [];
+  const met = meetAt({ url: link.relay, keyPair: keyPairFromSeed(new Uint8Array(b4a.from(made.host, 'hex'))), key: made.meet, role: 'host', timeoutMs: 8_000 }).then((conn) => {
+    conn!.on('error', () => {});
+    const channel = Protomux.from(conn!).createChannel({ protocol: FORM_PROTOCOL })!;
+    const message = channel.addMessage({
+      encoding: c.raw,
+      onmessage: (b: Uint8Array) => {
+        const said = unframe(b4a.from(b));
+        heard.push(said);
+        if (said.header.t === 'link?') message.send(frame({ t: 'link', expiresAt: null }, made.grant));
+        else if (said.header.t === 'hello') message.send(frame({ t: 'member', now: theirs }, new Uint8Array(0)));
+        else message.send(frame({ t: 'form' }, bytes('{}')));
+      },
+    });
+    channel.open();
+  });
+  const visiting = openForm(made.fragment, { ...opts, now: () => Date.now() + 98_765_000 });
+  await met;
+  await visiting;
+  const asked = heard.find((h) => h.header.t === 'form')!;
+  const checker = await formChecker({ rootDid: didFromPublicKey(link.host) as Did, share: link.id, guest: made.guest, grant: made.grant, expiresAt: made.expiresAt });
+  const inv = new Uint8Array(b4a.from(asked.header.inv as string, 'base64'));
+  // Taken only by a clock that reads what the member's does.
+  assert.equal((await checker.form(inv, made.guest, theirs - 300_000)).ok, false);
+  assert.equal((await checker.form(inv, made.guest, theirs + 300_000)).ok, false);
+  assert.deepEqual(await checker.form(inv, made.guest, theirs), { ok: true });
+  // The visitor's own delegation ends when the link does, and not at a time counted from its clock.
+  const asker = await asVisitor({ grant: made.grant, guestSeed: link.guestSeed, visitorSeed: seed(9), share: link.id });
+  assert.equal(asker.chain.at(-1)!.expiration, made.expiresAt! / 1000);
+});
+
 test('closed, expired, and turned off: before opening, and between opening and sending', async () => {
   const { t, made, serving } = await published();
   const form = await openForm(made.fragment, opts);
@@ -339,7 +419,10 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
     assert.match(String((ch.parameters.data as { purpose: string }).purpose), new RegExp(`^form:${link.id}:[0-9a-f]{16}$`));
     assert.equal(JSON.stringify(ch).includes(didFromSeed(ANN)), false);
   }
-  const bare = frames.map(({ header: { puzzle: _puzzle, ...rest } }) => rest);
+  // The member's time, to the minute: nothing finer of its clock.
+  const times = frames.flatMap((f) => (f.header.t === 'member' ? [f.header.now as number] : []));
+  assert.ok(times.length === 2 && times.every((at) => at % 60_000 === 0));
+  const bare = frames.map(({ header: { puzzle: _puzzle, now: _now, ...rest } }) => rest);
   assert.deepEqual(bare, [{ t: 'member' }, { t: 'form' }, { t: 'member' }, { t: 'no', reason: 'invalid' }], 'and not one field more');
   assert.equal(text(frames[1]!.data), '{"questions":["Name?"]}');
   const everything = [...frames.map((f) => `${JSON.stringify(f.header)}\n${text(f.data)}`), made.fragment, ...containerDecode(link.grant!).map((d) => text(d))].join('\n');

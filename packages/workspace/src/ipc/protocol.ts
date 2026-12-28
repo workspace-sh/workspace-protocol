@@ -44,7 +44,8 @@ export type Event =
   | AskCodeEvent
   | ShareSaveEvent
   | ShareFormEvent
-  | ShareAddEvent;
+  | ShareAddEvent
+  | ShareOwnEvent;
 
 /**
  * A visitor to a form link wants its questions (docs/network/live-share.md,
@@ -76,6 +77,17 @@ export interface ShareAddEvent {
   bytesHex: Hex;
   /** The visitor's DID, whose key signed it. */
   by: string;
+}
+/**
+ * A visitor is about to send answer `entryId` to a form. The app answers with
+ * `wsShareOwnAnswer` and this `ownId`: whether it is sending that answer
+ * itself, and so must leave it to another device.
+ */
+export interface ShareOwnEvent {
+  event: 'shareOwn';
+  handle: string;
+  ownId: number;
+  entryId: string;
 }
 /**
  * A guest of a live share saved a shared file (`wsShare`). The app saves it as
@@ -256,6 +268,7 @@ export type Method =
   | 'wsShareForms'
   | 'wsShareFormAnswer'
   | 'wsShareAddAnswer'
+  | 'wsShareOwnAnswer'
   | 'formLink';
 
 export type { FormAdded };
@@ -546,7 +559,9 @@ export type Params =
    * before, by the same visitor. `invalid`: it doesn't fit the form, or the
    * entry is another visitor's. `changed`: the questions are different now.
    */
-  | { method: 'wsShareAddAnswer'; addId: number; result: FormAdded };
+  | { method: 'wsShareAddAnswer'; addId: number; result: FormAdded }
+  /** The app's answer to a `shareOwn` event. */
+  | { method: 'wsShareOwnAnswer'; ownId: number; own: boolean };
 
 // Per-method response result shapes.
 export interface WsInfoResult {

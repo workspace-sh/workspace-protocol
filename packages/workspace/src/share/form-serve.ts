@@ -12,7 +12,7 @@ import { didFromPublicKey } from '@workspace.sh/p2p-runtime/did';
 import type { Did } from '@workspace.sh/ucan-boundary';
 
 import { FORM_ADDED, FORM_PROTOCOL, MAX_FORM_BYTES, type FormHost, type FormReason } from './form-wire.ts';
-import type { FormChecker } from './form-grant.ts';
+import { ENTRY_ID, type FormChecker } from './form-grant.ts';
 import { frame, unframe, type Header } from './wire.ts';
 import b4a from 'b4a';
 
@@ -159,13 +159,18 @@ export function serveForm(opts: ServeFormOptions): ServedForm {
       if (why) return end(why);
       const checked = await opts.checker.hello(b4a.from(data), peer, now());
       if (!checked.ok) return end(checked.reason);
+      // Its own answer: refused before a proof of work is asked for, and the visitor looks for another device.
+      if (checked.op === 'add' && typeof header.entry === 'string' && ENTRY_ID.test(header.entry) && opts.host.own) {
+        const { entry } = header;
+        if ((await answerOf(() => opts.host.own!(entry as string))) === true) return end('own');
+      }
       allowed = checked.op;
       // Issued with the reply to hello, on every connection: the questions' visitor solves it while filling the form in.
       const puzzle = opts.puzzle ? await opts.puzzle.issue() : undefined;
       state = 'request';
       // Too slow isn't refused: the page tries again, with what it has solved by then.
       within(timings.requestMs, () => end('unavailable'));
-      return send(puzzle === undefined ? { t: 'member' } : { t: 'member', puzzle }, opts.proof);
+      return send({ t: 'member', now: Math.floor(now() / 60_000) * 60_000, ...(puzzle === undefined ? {} : { puzzle }) }, opts.proof);
     }
     if (state !== 'request' || header.t !== allowed || typeof header.inv !== 'string') return end('refused');
     state = 'answering';
