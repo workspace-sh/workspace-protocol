@@ -3669,9 +3669,13 @@ export class Workspace {
     for (const device of via.keys()) dids.add(device);
     dids.delete(this.did);
     dids.delete(this.rootDid);
-    // When each joined: its first admission the log dates (whole seconds).
+    // When each joined: its first admission the log dates since it was last removed (whole seconds).
     const joined = new Map<Did, number>();
-    for (const r of await systemRecords(this.base)) if (r.t === 'member' && r.at !== undefined && !joined.has(r.did)) joined.set(r.did, r.at * 1000);
+    const gone = new Set<Did>();
+    for (const r of await systemRecords(this.base)) {
+      if (r.t === 'remove') gone.add(r.did);
+      if (r.t === 'member' && r.at !== undefined && (gone.delete(r.did) || !joined.has(r.did))) joined.set(r.did, r.at * 1000);
+    }
     const members: Member[] = [...dids].map((did) => {
       const record = this.members.of(did);
       const removedAt = this.revoked.removal(did) === undefined ? undefined : this.revoked.removedAt(did);
@@ -3702,6 +3706,11 @@ export class Workspace {
     // What it may do: the role asked for, or the invite's, carried as the commands of its delegations.
     const admitAs = role ?? (admission.via === 'invite' ? this.invites.get(admission.inviteId)?.role : undefined) ?? 'editor';
     const path = admission.via === 'invite' ? this.invites.get(admission.inviteId)?.path : undefined;
+    // Let back in after a removal: how it got in the first time no longer says how it is in now.
+    if (this.members.of(recipientDid) !== undefined) {
+      await this.base.update();
+      if (membership(await systemRecords(this.base)).removed.has(recipientDid)) this.members.forget(recipientDid);
+    }
     if (path !== undefined) return this.admitToPathByInvite(recipientDid, admission, path, admitAs);
     if (!this.root) {
       // Checked before the record below: a device that can't admit someone has let no one in.

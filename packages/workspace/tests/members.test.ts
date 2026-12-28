@@ -27,6 +27,17 @@ test('keeps the FIRST admission, since that is how the person got in', () => {
   assert.equal(store.of(A)?.at, 1000);
 });
 
+test('forgets a removed device, so letting it in again records that admission', () => {
+  let changes = 0;
+  const store = new MemberStore([], () => changes++);
+  store.record(A, { via: 'invite', inviteId: 'i1' }, 1000);
+  store.forget(A);
+  store.record(A, { via: 'invite', inviteId: 'i2' }, 2000);
+  assert.deepEqual(store.of(A), { did: A, at: 2000, admission: { via: 'invite', inviteId: 'i2' } });
+  store.forget(B);
+  assert.equal(changes, 3, 'forgetting a device with no record wrote');
+});
+
 test('tells an owner when there is something new to keep, and only then', () => {
   let changes = 0;
   const store = new MemberStore([], () => changes++);
