@@ -41,7 +41,7 @@ export class MemberStore {
   /**
    * Record that `did` was let in, and how.
    *
-   * The FIRST admission is the one kept. Sharing again with a device that is
+   * The FIRST admission since any removal is the one kept. Sharing again with a device that is
    * already a member re-seals its envelope, but how that person got in is
    * still how they first got in — and that is what someone looking for the
    * wrong person needs to see.
@@ -50,6 +50,11 @@ export class MemberStore {
     if (this.records.has(did)) return;
     this.records.set(did, { did, at: now, admission });
     this.onChange();
+  }
+
+  /** Forget how `did` got in: it was removed, so letting it in again is a new admission. */
+  forget(did: Did): void {
+    if (this.records.delete(did)) this.onChange();
   }
 
   /** What is known about how `did` got in, or undefined if it predates the record. */
