@@ -637,6 +637,11 @@ export function containerEncode(tokens: readonly Uint8Array[], as: 'bytes' | 'te
   return out;
 }
 
+/** Whether bytes say they are a container this module writes, by their first byte. Whether they hold one is for `containerDecode`. */
+export function isContainer(bytes: Uint8Array): boolean {
+  return bytes[0] === RAW;
+}
+
 /** The tokens in a container, as bytes. Compressed containers aren't read. */
 export function containerDecode(container: Uint8Array | string): Uint8Array[] {
   let header: number;
