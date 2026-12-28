@@ -106,6 +106,7 @@ import {
   delegate,
   invocationContainer,
   invoke,
+  isContainer,
   principalFromSeed,
   proofCids,
   chainFor,
@@ -470,6 +471,14 @@ export const LINKED_DEVICE_CANNOT_GRANT = 'a device that joined on another devic
 
 export const NO_ADMIN_ONLINE =
   "no one in that workspace is answering requests to join right now — try again, or ask someone in it for an invite link";
+
+/**
+ * Said when a folder's own record is in a format this version doesn't read:
+ * whole, but written by another version. Never said for a folder that is
+ * missing, damaged, busy or locked, so an application may act on it (set the
+ * folder aside and start again) without risking one that would open later.
+ */
+export const UNREADABLE_FORMAT = 'this workspace was written by another version of Workspace, in a format this one cannot read';
 
 export type { JoinStage } from './types.ts';
 
@@ -1752,10 +1761,16 @@ export class Workspace {
     const bundle = await readBundleFolder(opts.folder);
     const manifest: Manifest = bundle.manifest;
     if (!manifest.logs) {
-      throw new Error('workspace manifest has no log keys — cannot open (created by an older writer?)');
+      throw new Error(UNREADABLE_FORMAT);
     }
 
     const selfDid = didFromSeed(opts.identitySeed);
+    // Every grant this device holds here starts as no container does. Bytes
+    // cut short or empty are damage, not another format.
+    const own = bundle.envelopes.filter((e) => e.recipient === selfDid);
+    if (own.length > 0 && own.every((e) => e.ucan.length > 0 && !isContainer(e.ucan))) {
+      throw new Error(UNREADABLE_FORMAT);
+    }
     const selfSecretKey = keyPairFromSeed(opts.identitySeed).secretKey;
 
     // Consume the bundle: verify attestation, find our envelope, recover K0_org.

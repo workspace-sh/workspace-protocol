@@ -29,7 +29,7 @@ import {
 import { principalFromSeed, readChain, replayStore } from '@workspace.sh/ucan-boundary';
 
 import { fakeBases } from './fake-base.ts';
-import { JOIN_CANCELLED, NO_ACCESS, NO_MEMBER_ONLINE, NOT_FOUND, NOT_YET_A_WRITER, Workspace, rootDidFromLink, type JoinStage } from '../src/index.ts';
+import { JOIN_CANCELLED, NO_ACCESS, NO_MEMBER_ONLINE, NOT_FOUND, NOT_YET_A_WRITER, UNREADABLE_FORMAT, Workspace, rootDidFromLink, type JoinStage } from '../src/index.ts';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -1245,4 +1245,37 @@ test('a device says whose it is with the certificate from that person’s own wo
       await Promise.all([admin.close(), bob.close(), person.close()]);
     });
   });
+});
+
+test('open says a folder is in another format only when it is whole and its grant starts as no container does', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'ws-format-'));
+  try {
+    const createRuntime = makeRuntimeFactory();
+    const seed = new Uint8Array(32).fill(41);
+    const made = await Workspace.create({ createRuntime, folder, name: 'Mine', rootSeed: new Uint8Array(32).fill(42), identitySeed: seed });
+    await made.close();
+    const bundle = await readBundleFolder(folder);
+    const open = () => Workspace.open({ createRuntime, folder, identitySeed: seed }).then(
+      async (ws) => (await ws.close(), 'opened'),
+      (error: Error) => error.message,
+    );
+    const withGrant = async (ucan: Uint8Array) => {
+      await rm(join(folder, '.workspace'), { recursive: true });
+      await writeBundleFolder({ ...bundle, envelopes: bundle.envelopes.map((e) => ({ ...e, ucan })) }, folder);
+      return open();
+    };
+    const grant = bundle.envelopes[0]!.ucan;
+
+    // As grants were kept before containers: a CBOR array of delegations, here of one.
+    assert.equal(await withGrant(new Uint8Array([0x81, 0x41, 0x00])), UNREADABLE_FORMAT);
+    // Damage isn't another format: cut short, and empty.
+    assert.notEqual(await withGrant(grant.slice(0, 20)), UNREADABLE_FORMAT);
+    assert.notEqual(await withGrant(new Uint8Array(0)), UNREADABLE_FORMAT);
+    assert.equal(await withGrant(grant), 'opened');
+    // Nor is a folder that isn't there.
+    await rm(join(folder, '.workspace'), { recursive: true });
+    assert.notEqual(await open(), UNREADABLE_FORMAT);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
 });
