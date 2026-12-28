@@ -493,8 +493,14 @@ device:
 | The questions, an answer | 256 KiB each |
 | The application's answer | waited for 30 s |
 
-Visitors beyond these wait their turn at the relay, whose own limit is 16
-waiting under one key, and the page tries again. A flood can keep a link's
+A visitor beyond these is told `busy` as its connection opens, before
+anything is asked of either side: the member is there, and the visitor's turn
+will come. That costs the member a handshake and one message, for up to 20
+visitors a second, let in or not. The visitor goes on trying by itself, with
+the same entry, for up to ten minutes past its usual time, and is told of the
+wait (`openForm`'s `onQueued`). Past that rate visitors wait at the relay,
+whose own limit is 16 waiting under one key; one it turns away for that is
+`busy` too. `offline` is only ever a link with nobody there. A flood can keep a link's
 places busy and slow it for everyone using that link. It can't take another
 link's place, nor the view and edit links' or the workspace's own
 connections, which don't draw on these. The relay counts connections too, by
@@ -556,6 +562,20 @@ is asked and nothing tracks anyone.
   go on as they did. A page from before, reaching a member that asks, is
   refused with a reason it doesn't know, which it shows as unavailable;
   reloading the page fixes it.
+- **A second, harder puzzle** when the form asks for one. The application says
+  so by answering `extra` to an answer that hasn't it (`FormEntry.extra`); the
+  protocol knows nothing of the form. The visitor asks for the challenge by
+  its answer's entry (`extra`, in place of `form` or `add`), and sends the
+  solution beside the first. It takes 900 to 1,100 tries, ten times the first,
+  and up to 1.75 times that while a link is flooded, which stays under the
+  2,000 a visitor will spend on one challenge. It is signed with a key derived
+  from the link's own, so any device serving the link takes it: a page solves
+  it while the form is filled in, and may be answered by another device by the
+  time it is sent. It is good for the one entry it names, and an entry is
+  added once, so sending it twice, or to two devices, gains nothing. The first
+  puzzle stays as it was: one solution, one device, one answer. A visitor that
+  isn't a page with a person at it solves the second by itself when it is
+  refused with `extra`.
 - **Members answering in the app** through the workspace's own log are asked
   nothing. One sending through the link, as a visitor does (Anonymous
   Answers), solves the challenge in the app.
@@ -570,7 +590,7 @@ members'. It then gets two events, each answered once:
 | Event | Answer |
 |---|---|
 | `shareForm`: the questions of this view of this table | `wsShareFormAnswer`: the bytes, `closed`, or neither if it can't say |
-| `shareAdd`: add this answer (`entryId`, the bytes, the visitor's DID) | `wsShareAddAnswer`: `added`, `already`, `closed`, `invalid`, `changed` or `unavailable` |
+| `shareAdd`: add this answer (`entryId`, the bytes, the visitor's DID, whether it came with the second puzzle's solution) | `wsShareAddAnswer`: `added`, `already`, `closed`, `invalid`, `changed`, `unavailable` or `extra` |
 
 Two members can be asked to add the same entry, when a visitor's first try was
 saved and its answer lost. So a row made from an answer is named by its

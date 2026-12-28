@@ -305,7 +305,7 @@ export interface MeetAtOptions {
   onPaired?: () => void;
   /** Called, before meetAt resolves null, when the hosted meeting has been turned off. */
   onOff?: () => void;
-  /** Called, before meetAt resolves null, when the relay says this address connects too often. */
+  /** Called, before meetAt resolves null, when the relay says this address connects too often, or as many visitors as it holds are waiting already. */
   onBusy?: () => void;
   /** The most bytes the other end may send, over the whole connection: past it, the connection is dropped. */
   maxBytes?: number;
@@ -390,7 +390,8 @@ export function meetAt(opts: MeetAtOptions): Promise<RelayedConnection | null> {
     ws.onerror = () => finish(null);
     ws.onclose = (ev) => {
       if (!settled && ev?.code === RELAY_OFF) opts.onOff?.();
-      if (!settled && ev?.code === RELAY_BUSY) opts.onBusy?.();
+      // A visitor's place at a hosted meeting is a queue: full, it's those before it that are waiting, not nobody there.
+      if (!settled && (ev?.code === RELAY_BUSY || (ev?.code === RELAY_FULL && opts.role === 'visit'))) opts.onBusy?.();
       finish(null);
     };
     ws.onmessage = (ev) => {

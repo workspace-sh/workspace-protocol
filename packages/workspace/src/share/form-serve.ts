@@ -66,8 +66,41 @@ export interface ServeFormOptions {
     issue(): Promise<unknown>;
     check(payload: unknown): Promise<{ ok: boolean }>;
   };
+  /** The second, harder proof of work, for one entry: asked for by a visitor, and checked on its answer. Absent, none is given. */
+  extra?: {
+    issue(entry: string): Promise<unknown>;
+    check(payload: unknown, entry: string): Promise<{ ok: boolean }>;
+  };
   timings?: Partial<FormTimings>;
   now?: () => number;
+}
+
+/**
+ * Tell a visitor this device is here and has as many as it takes: said as
+ * the channel opens, before anything is asked of either side.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function sayBusy(conn: any): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      conn.destroy();
+      resolve();
+    };
+    const timer = setTimeout(done, 3_000);
+    conn.on('close', done);
+    conn.on('error', () => {});
+    const channel = Protomux.from(conn).createChannel({
+      protocol: FORM_PROTOCOL,
+      onopen: () => {
+        message.send(frame({ t: 'no', reason: 'busy' satisfies FormReason }));
+        conn.end();
+      },
+      onclose: done,
+    })!;
+    const message = channel.addMessage({ encoding: c.raw, onmessage: () => {} });
+    channel.open();
+  });
 }
 
 export interface ServedForm {
@@ -172,6 +205,11 @@ export function serveForm(opts: ServeFormOptions): ServedForm {
       within(timings.requestMs, () => end('unavailable'));
       return send({ t: 'member', now: Math.floor(now() / 60_000) * 60_000, ...(puzzle === undefined ? {} : { puzzle }) }, opts.proof);
     }
+    if (state === 'request' && header.t === 'extra' && opts.extra && typeof header.entry === 'string' && ENTRY_ID.test(header.entry)) {
+      state = 'answering';
+      const puzzle = await opts.extra.issue(header.entry);
+      return answer({ t: 'extra', puzzle });
+    }
     if (state !== 'request' || header.t !== allowed || typeof header.inv !== 'string') return end('refused');
     state = 'answering';
     clearTimeout(timer);
@@ -196,7 +234,8 @@ export function serveForm(opts: ServeFormOptions): ServedForm {
     const checked = await opts.checker.add(invocation, peer, entry, now());
     if (!checked.ok) return end(checked.reason);
     const { path, view } = opts.at();
-    const added = await answerOf(() => opts.host.add(path, view, { id: checked.entry, bytes: entry, by: peer }));
+    const extra = opts.extra !== undefined && header.extra !== undefined && (await opts.extra.check(header.extra, checked.entry)).ok;
+    const added = await answerOf(() => opts.host.add(path, view, { id: checked.entry, bytes: entry, by: peer, extra }));
     // Added now or before: the same to the visitor.
     if (added === 'added' || added === 'already') return answer({ t: 'added' });
     return end(FORM_ADDED.find((r) => r === added) === undefined ? 'unavailable' : (added as FormReason));

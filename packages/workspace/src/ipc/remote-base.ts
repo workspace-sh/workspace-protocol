@@ -822,7 +822,7 @@ export class RemoteWorkspace {
 
   private async answerShareAdd(evt: ShareAddEvent): Promise<void> {
     const result = await Promise.resolve()
-      .then(() => this.formHost?.add(evt.path, evt.view, { id: evt.entryId, bytes: hexToBytes(evt.bytesHex), by: evt.by as Did }) ?? 'unavailable')
+      .then(() => this.formHost?.add(evt.path, evt.view, { id: evt.entryId, bytes: hexToBytes(evt.bytesHex), by: evt.by as Did, extra: evt.extra }) ?? 'unavailable')
       .catch(() => 'unavailable' as const);
     await this.rpc({ method: 'wsShareAddAnswer', addId: evt.addId, result });
   }

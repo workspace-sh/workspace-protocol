@@ -77,6 +77,8 @@ export interface ShareAddEvent {
   bytesHex: Hex;
   /** The visitor's DID, whose key signed it. */
   by: string;
+  /** Whether it came with the second, harder proof of work: a form that asks for one is answered `extra` without. */
+  extra: boolean;
 }
 /**
  * A visitor is about to send answer `entryId` to a form. The app answers with
