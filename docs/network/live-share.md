@@ -484,6 +484,11 @@ other end is the host key its link names, before sending anything typed. A
 member sends no chain of its own: holding the host key, from the log only
 members read, is the proof.
 
+A device that knows it was removed, or may no longer edit, answers no visitor:
+it stops waiting for them, and leaves the link on for the members who do. Its
+visitors are told nobody is there, not that an answer was added which no
+member would have.
+
 An editor who is removed may have kept the host key's seed. Turning the link
 off ends it for them too: the relay meets nobody there again, whoever asks, and
 any device that may edit tells it so, again on each run until it has. Removing a
