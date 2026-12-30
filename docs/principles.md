@@ -55,6 +55,28 @@ are and whoever they are. It never depends on one company, one service
 or one jurisdiction staying friendly. A workspace keeps working, and
 stays readable, if any service, Workspace's included, disappears.
 
+## For everyone, and safe by default
+
+This has to be useful to everyone, and safe for the person with the most
+to lose: someone who has left an old name behind, or a relationship, or
+who was told to install this by an employer. Protection is what happens
+when nobody chooses anything, not a setting to find.
+
+- **Ask first.** Permission is asked for at each step, in words anyone can
+  follow, and forgiveness is never the plan.
+- **Only the name a person uses now is shown.** Nobody is met by one they
+  didn't choose.
+- **People can take back what they gave.** Someone who answered a form
+  can have their answers erased, without an account and whoever they are.
+- **Say only what's true.** Where something can't be promised, that is
+  said beforehand.
+- **The many aren't punished for the few.** Misuse is answered by knowing
+  who did what and being able to act on it, not by taking things away from
+  everybody.
+
+It takes more work, and the work is done first. A design that can't meet
+this waits.
+
 ## Formats outlive their tools
 
 - **People can read them,** at least to an extent, with ordinary tools:
