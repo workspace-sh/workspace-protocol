@@ -956,6 +956,7 @@ export class WorkspaceChild {
           return { ok: true, ...(await ws.erasures(params.stamp)) } satisfies WsEraseResult;
         }
         if (params.op === 'sent') return { ok: true, sent: await ws.sentValues(need(params.ids, 'ids')) } satisfies WsEraseResult;
+        if (params.op === 'by') return { ok: true, by: await ws.sentBy(need(params.did, 'a member') as Did) } satisfies WsEraseResult;
         if (params.op === 'done') await ws.eraseDone(need(params.ids, 'ids'));
         else if (params.op === 'own') await ws.eraseSent(need(params.path, 'a path'), need(params.entry, 'an entry id'));
         else {

@@ -695,6 +695,11 @@ export class RemoteWorkspace {
     await this.rpc({ method: 'wsErase', handle: this.handle, op: 'done', ids: [...cids] });
   }
 
+  /** The answers a member sent by name. */
+  async sentBy(did: string): Promise<Array<{ path: string; form: string; entry: string }>> {
+    return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'by', did })) as WsEraseResult).by ?? [];
+  }
+
   /** Where the answers members sent under these ids are, as they sent them. */
   async sentValues(entries: readonly string[]): Promise<Array<{ path: string; entry: string; refs: ValueRef[] }>> {
     return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'sent', ids: [...entries] })) as WsEraseResult).sent ?? [];

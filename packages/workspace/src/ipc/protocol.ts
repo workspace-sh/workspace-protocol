@@ -466,12 +466,13 @@ export type Params =
    * Erasing from tables for good (../erase.ts): whether this device's member may on a path (`may`), erase (`erase`, with
    * the entry that ends the values it was in, as `wsWrite` takes one), erase an answer they sent (`own`), what has been
    * erased (`list`, with the `stamp` it was last answered with, which answers with no list where nothing changed), say
-   * that this device has carried some out (`done`), and where the answers members sent are (`sent`).
+   * that this device has carried some out (`done`), where the answers members sent are (`sent`), and which answers a member (`did`) sent by name (`by`).
    */
   | {
       method: 'wsErase';
       handle: string;
-      op: 'may' | 'erase' | 'own' | 'list' | 'done' | 'sent';
+      op: 'may' | 'erase' | 'own' | 'list' | 'done' | 'sent' | 'by';
+      did?: string;
       path?: string;
       reason?: EraseReason;
       at?: number;
@@ -785,6 +786,7 @@ export interface WsEraseResult {
   /** Absent where the stamp asked with is still the one. */
   erasures?: Erasure[];
   sent?: Array<{ path: string; entry: string; refs: ValueRef[] }>;
+  by?: Array<{ path: string; form: string; entry: string }>;
 }
 
 type OmitEach<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;

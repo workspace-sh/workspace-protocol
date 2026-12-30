@@ -4210,6 +4210,11 @@ export class Workspace {
     await this.base.update();
   }
 
+  /** The answers a member sent by name, whichever of their devices sent them. */
+  async sentBy(did: Did): Promise<Array<{ path: string; form: string; entry: string }>> {
+    return (await this.formRecords()).flatMap((r) => (r.t === 'form-entry' && (r.author === did || r.device === did) ? [{ path: r.path, form: r.form, entry: r.entry }] : []));
+  }
+
   /** Where the answers members sent under these ids are, as they sent them: what is over with an answer that is erased. */
   async sentValues(entries: readonly string[]): Promise<Array<{ path: string; entry: string; refs: ValueRef[] }>> {
     const wanted = new Set(entries);
