@@ -118,6 +118,7 @@
     "corestore": "7.9.2",
     "hypercore": "11.40.3",
     "hypercore-crypto": "3.7.0",
+    "hypercore-storage": "3.4.0",
     "hyperswarm": "4.17.0",
     "protomux": "^3.11.0",
     "protomux-wakeup": "2.9.0",

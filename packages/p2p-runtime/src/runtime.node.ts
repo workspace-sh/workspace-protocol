@@ -41,6 +41,7 @@ import Autobase from 'autobase';
 import ProtomuxWakeup from 'protomux-wakeup';
 
 import type {
+  BaseHead,
   BaseNode,
   BaseOptions,
   ConnectionAuth,
@@ -56,11 +57,14 @@ import type {
   RequestHandling,
   SignedRecord,
   TopicId,
+  ValuesOptions,
+  ValuesStore,
 } from './types.ts';
 import { MAX_REQUEST_BYTES, REQUEST_TIMEOUT_MS } from './types.ts';
 import { didFromPublicKey } from './did.ts';
 import { sha256 } from './hash.ts';
 import { flushLogToDir, hydrateLogFromDir } from './transport-form.ts';
+import { openValuesStore, type NodeValuesStore } from './values-store.ts';
 import { routeOf, type PeerRoute } from './route.ts';
 import { meet, meetAt, type RelaySocket, type RelaySocketFactory } from './relay.ts';
 
@@ -1056,6 +1060,24 @@ class NodeBase implements MultiLog {
     return new Uint8Array(await this.base.view.system.get(index));
   }
 
+  async holds(view: 'data' | 'system', index: number): Promise<boolean> {
+    return (await this.base.view[view].has(index)) as boolean;
+  }
+
+  heads(): BaseHead[] {
+    return (this.base.heads() as Array<{ key: Uint8Array; length: number }>).map((h) => ({ key: hex(h.key), length: h.length }));
+  }
+
+  async includes(heads: readonly BaseHead[]): Promise<boolean> {
+    const system = this.base.system;
+    if (!system) return heads.length === 0;
+    for (const h of heads) {
+      const taken = (await system.get(b4a.from(h.key, 'hex'), { onlyActive: false })) as { length: number } | null;
+      if (taken === null || taken.length < h.length) return false;
+    }
+    return true;
+  }
+
   async append(block: Uint8Array, opts: { optimistic?: boolean } = {}): Promise<void> {
     await this.base.append(b4a.from(block), opts.optimistic ? { optimistic: true } : undefined);
   }
@@ -1160,6 +1182,8 @@ export class NodeRuntime implements P2PRuntime {
   // cache beside the main store, never inside a workspace folder.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private captureStore: any = null;
+  /** What the workspace's log points to, kept where it can be erased: see values-store.ts. */
+  private values: NodeValuesStore | null = null;
   private opened = false;
   private bootstrap: Array<{ host: string; port: number }> | undefined;
   /** The device's swarm, shared with every other workspace open on it. */
@@ -1799,6 +1823,26 @@ export class NodeRuntime implements P2PRuntime {
   private replicate(conn: any): void {
     const stream = this.store.replicate(conn);
     this.wakeup.addStream(stream);
+    this.values?.meet(stream);
+    this.replicating.add(stream);
+    stream.once('close', () => this.replicating.delete(stream));
+  }
+
+  /** Streams the store replicates over now: a values store opened later meets those too. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private readonly replicating = new Set<any>();
+
+  async openValues(key: LogKey, opts: ValuesOptions): Promise<ValuesStore> {
+    if (!this.opened) throw new Error('Runtime not ready');
+    if (this.values !== null) throw new Error('this runtime has its values store open already');
+    const base = this.bases.get(key);
+    if (base === undefined) throw new Error('a values store follows a base that is open');
+    // Inside the main store's folder: whoever deletes that, or leaves it out of a backup, does the same with this.
+    const id = this.scope === undefined ? null : sha256(b4a.from(this.scope));
+    this.values = await openValuesStore(join(this.storagePath, 'values'), this.store.primaryKey as Uint8Array, base, id, opts);
+    openStores.add(this.values);
+    for (const stream of this.replicating) this.values.meet(stream);
+    return this.values;
   }
 
   async createBase(opts: BaseOptions): Promise<MultiLog> {
@@ -1913,6 +1957,11 @@ export class NodeRuntime implements P2PRuntime {
   }
 
   async close(): Promise<void> {
+    if (this.values !== null) {
+      openStores.delete(this.values);
+      await this.values.close().catch(() => {});
+      this.values = null;
+    }
     for (const base of this.bases.values()) {
       try {
         await base.close();
@@ -1998,10 +2047,16 @@ export class NodeRuntime implements P2PRuntime {
     const b = other.store.replicate(false);
     this.wakeup.addStream(a);
     other.wakeup.addStream(b);
+    for (const [runtime, stream] of [[this, a], [other, b]] as const) {
+      runtime.values?.meet(stream);
+      runtime.replicating.add(stream);
+    }
     a.pipe(b).pipe(a);
     return async () => {
       a.destroy();
       b.destroy();
+      this.replicating.delete(a);
+      other.replicating.delete(b);
     };
   }
 }

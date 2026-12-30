@@ -90,6 +90,68 @@ export interface Log {
   close(): Promise<void>;
 }
 
+/** Blocks one after another in a values log: one value's, or several values'. */
+export interface ValueRange {
+  readonly first: number;
+  readonly count: number;
+}
+
+/**
+ * One writer's values (values-store.ts): what the workspace's log points to
+ * rather than holds, so that it can be erased. Unlike a `Log`, blocks are
+ * fetched only when named, reading never waits, and blocks can be cleared.
+ */
+export interface ValuesLog {
+  readonly key: LogKey;
+  /** Whether it is this device's own. */
+  readonly writable: boolean;
+  readonly length: number;
+  /** Blocks appended since it was opened, still here, that no peer has been sent. */
+  readonly unshared: number;
+  /** Whether something cleared is still in the folder, which couldn't be written to. */
+  readonly clearing: boolean;
+  /** Append blocks one after another, each under 4,096 bytes. Returns the first one's index. */
+  append(blocks: readonly Uint8Array[]): Promise<number>;
+  /** A block, or null when it isn't on this device: it is never waited for. */
+  get(index: number): Promise<Uint8Array | null>;
+  /** Whether all of a range is on this device, and whether any of it is. */
+  has(range: ValueRange): Promise<boolean>;
+  holdsAny(range: ValueRange): Promise<boolean>;
+  /** Everything to fetch and keep. Replaces the last list; a block that arrives and isn't in it is cleared. */
+  want(ranges: readonly ValueRange[]): void;
+  /**
+   * Erase blocks from this device: cleared, their bytes compacted away, and
+   * the folder's files that hold them deleted. Carried on with at the next
+   * open if the process stops.
+   */
+  clear(ranges: readonly ValueRange[]): Promise<void>;
+  /** Delete the folder's files that hold any of these. False when the folder can't be written to. */
+  dropFiles(ranges: readonly ValueRange[]): Promise<boolean>;
+  /** Take in the folder's files of these values that this device lacks. Returns how many it could. */
+  readFolder(live: readonly ValueRange[]): Promise<number>;
+  /** Write the folder's files of these values that it lacks and this device has. Returns how many. */
+  writeFolder(live: readonly ValueRange[]): Promise<number>;
+  /** Hear of each block that arrives from a peer. */
+  onArrived(cb: (index: number) => void): () => void;
+}
+
+export interface ValuesStore {
+  /** This device's own values log of that name: the same one each time. */
+  create(name: string): Promise<ValuesLog>;
+  open(key: LogKey): Promise<ValuesLog>;
+}
+
+export interface ValuesOptions {
+  /** Where the folder's copy is kept, a directory for each log; null for none. */
+  dir: string | null;
+  /**
+   * Resolves once this device has cleared everything its base says to. Asked
+   * on each connection when the base has got as far as the peer's: values are
+   * lent to the peer after that, and not before.
+   */
+  settled(): Promise<void>;
+}
+
 /** A P2P runtime — created once per app, owns identity + storage + swarm. */
 export interface P2PRuntime {
   /**
@@ -122,6 +184,12 @@ export interface P2PRuntime {
 
   /** Open an existing base by its key. Writable once its writers add this device. */
   openBase?(key: LogKey, opts: BaseOptions): Promise<MultiLog>;
+
+  /**
+   * Open the store for the values that the base `key` (already open) points
+   * to. Once for each runtime. Optional, like bases.
+   */
+  openValues?(key: LogKey, opts: ValuesOptions): Promise<ValuesStore>;
 
   /**
    * Join a discovery topic. Replicates any logs the runtime knows about.
@@ -558,6 +626,12 @@ export interface BaseOptions {
   apply: BaseApply;
 }
 
+/** How much of one writer's log a base has taken in: up to `length`. */
+export interface BaseHead {
+  readonly key: LogKey;
+  readonly length: number;
+}
+
 /** A multi-writer log: every writer's blocks in one agreed order. */
 export interface MultiLog {
   /** The base's key, hex: its first writer's input core. */
@@ -582,6 +656,17 @@ export interface MultiLog {
    * peer can know its length before it holds every block.
    */
   readonly systemHeld?: number;
+  /**
+   * Whether a block of a view is on this device, so reading it waits for
+   * nobody. Asked block by block: a view this device has built and not yet
+   * written out counts none of it as held from the first. Absent where every
+   * block is.
+   */
+  holds?(view: 'data' | 'system', index: number): Promise<boolean>;
+  /** Where the base has got to: the last block taken in of each writer no other block follows. Absent for fakes. */
+  heads?(): BaseHead[];
+  /** Whether the base has taken in every one of these. */
+  includes?(heads: readonly BaseHead[]): Promise<boolean>;
   /**
    * Append a block to this device's input core. `optimistic` appends one
    * before this device is a writer; `apply` decides whether it counts.

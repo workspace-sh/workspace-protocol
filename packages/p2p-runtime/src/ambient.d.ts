@@ -120,5 +120,11 @@ declare module 'hypercore/lib/messages.js' {
   export const wire: { data: any; [k: string]: any };
 }
 
+// RocksDB's keys as hypercore-storage lays them out: what one log's part of a
+// store runs from and to (values-store.ts).
+declare module 'hypercore-storage/lib/keys.js' {
+  export const core: { data(pointer: number): Uint8Array; [k: string]: unknown };
+}
+
 declare module 'autobase';
 declare module 'protomux-wakeup';

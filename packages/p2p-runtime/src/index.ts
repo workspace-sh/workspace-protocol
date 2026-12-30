@@ -20,6 +20,11 @@ export type {
   BaseOptions,
   BaseView,
   MultiLog,
+  BaseHead,
+  ValueRange,
+  ValuesLog,
+  ValuesOptions,
+  ValuesStore,
 } from './types.ts';
 // Values, not types: a caller that speaks the request protocol needs the same
 // limits the runtime enforces rather than a second opinion about them.
