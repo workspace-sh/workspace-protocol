@@ -19,7 +19,13 @@ pub enum Event {
     /// Time passed: only clocks are checked.
     Tick,
     /// Someone tapped a place's mark.
-    Tap(String),
+    Tap {
+        key: String,
+        /// The `:id` of the element that was tapped, when it was on one.
+        part: Option<String>,
+        /// The command chosen from the value's menu; `None` is a plain tap.
+        command: Option<String>,
+    },
     /// A field, or a named piece of text, changed; in a table, in that row.
     Edit { name: String, row: Option<String> },
     /// Another file changed, by path relative to the document.
@@ -104,7 +110,7 @@ fn fires(trigger: &Trigger, event: &Event, place: &Place) -> (bool, bool) {
     match (trigger, event) {
         (Trigger::Open, Event::Open) => (true, false),
         (Trigger::At(_) | Trigger::Cron(..), Event::Open | Event::Tick) => (true, false),
-        (Trigger::Tap | Trigger::None, Event::Tap(key)) => (*key == place.key, false),
+        (Trigger::Tap | Trigger::None, Event::Tap { key, .. }) => (*key == place.key, false),
         // A format that records what a value was made from sees an edit
         // whenever it's made, by any app: the record no longer matches.
         (Trigger::Edit(name), Event::Open) if place.from.is_some() => {
@@ -186,6 +192,19 @@ pub fn plan(
     grants: &dyn Fn(&str) -> Needs,
     base_ctx: &Value,
 ) -> Plan {
+    plan_with(doc, event, now, local_zone, grants, base_ctx, &|_| None)
+}
+
+/// `plan`, with what this device put aside for each place's next run.
+pub fn plan_with(
+    doc: &Doc,
+    event: &Event,
+    now: Timestamp,
+    local_zone: Option<&str>,
+    grants: &dyn Fn(&str) -> Needs,
+    base_ctx: &Value,
+    state: &dyn Fn(&Place) -> Option<Value>,
+) -> Plan {
     let mut out = Plan {
         problems: doc.problems.clone(),
         ..Plan::default()
@@ -201,8 +220,19 @@ pub fn plan(
         let Ok(action) = parse_action(&defined.edn) else {
             continue;
         };
-        let (fired, for_new_inputs) = fires(&action.on, event, place);
-        if !fired {
+        // An action with commands answers a tap, whatever else it runs on.
+        let tapped = [Trigger::Tap];
+        let triggers = match event {
+            Event::Tap { .. } if !action.commands.is_empty() => &tapped,
+            _ => action.on.each(),
+        };
+        let fired: Vec<(&Trigger, bool)> = triggers
+            .iter()
+            .map(|t| (t, fires(t, event, place)))
+            .filter(|(_, (fired, _))| *fired)
+            .map(|(t, (_, for_new_inputs))| (t, for_new_inputs))
+            .collect();
+        if fired.is_empty() {
             continue;
         }
         let last = match place.at.as_deref().map(str::parse::<Timestamp>) {
@@ -219,22 +249,34 @@ pub fn plan(
             }
             None => None,
         };
-        let fresh = action.fresh.as_deref().filter(|_| !for_new_inputs);
-        let slot = match due(&action.on, fresh, last, now, local_zone) {
-            Ok(Due::Now { slot }) => slot,
-            Ok(Due::Later { until, why }) => {
-                out.held.push(Held {
-                    key: place.key.clone(),
-                    action: action.id.clone(),
-                    why: why.into(),
-                    until,
-                });
-                continue;
+        // The first of them that's due runs it; held back only when every one is.
+        let mut ready = None;
+        let mut held = None;
+        let mut wrong = None;
+        for (on, for_new_inputs) in fired {
+            let fresh = action.fresh.as_deref().filter(|_| !for_new_inputs);
+            match due(on, fresh, last, now, local_zone) {
+                Ok(Due::Now { slot }) => {
+                    ready = Some((on, slot));
+                    break;
+                }
+                Ok(Due::Later { until, why }) => {
+                    held.get_or_insert(Held {
+                        key: place.key.clone(),
+                        action: action.id.clone(),
+                        why: why.into(),
+                        until,
+                    });
+                }
+                Err(message) => {
+                    wrong.get_or_insert(Problem::new(action.id.clone(), message));
+                }
             }
-            Err(message) => {
-                out.problems.push(Problem::new(action.id.clone(), message));
-                continue;
-            }
+        }
+        out.problems.extend(wrong);
+        let Some((on, slot)) = ready else {
+            out.held.extend(held);
+            continue;
         };
         let hash = content_hash(&defined.edn);
         let granted = grants(&hash);
@@ -251,11 +293,27 @@ pub fn plan(
             }
             continue;
         }
-        let trigger = match (&action.on, event) {
+        let trigger = match (on, event) {
             (Trigger::At(_) | Trigger::Cron(..), _) => kw("clock"),
             (_, Event::Open) => kw("open"),
             (_, Event::Tick) => kw("clock"),
-            (_, Event::Tap(_)) => kw("tap"),
+            (_, Event::Tap { command, .. }) => {
+                // With commands, a tap is the first of them.
+                let chosen = command
+                    .as_ref()
+                    .or_else(|| action.commands.first().map(|c| &c.0));
+                match chosen {
+                    None => kw("tap"),
+                    Some(name) if action.commands.iter().any(|c| c.0 == *name) => {
+                        Value::Vector(vec![kw("command"), kw(name)])
+                    }
+                    Some(name) => {
+                        let message = format!("{} has no command called :{name}", action.id);
+                        out.problems.push(Problem::new(action.id.clone(), message));
+                        continue;
+                    }
+                }
+            }
             (_, Event::Edit { name, .. }) => {
                 Value::Vector(vec![kw("edit"), Value::Str(name.clone())])
             }
@@ -265,7 +323,7 @@ pub fn plan(
             Value::Map(entries) => entries.clone(),
             _ => Vec::new(),
         };
-        ctx.retain(|(k, _)| !matches!(k, Value::Keyword(k) if ["trigger", "action", "place", "last", "last-at", "slot"].contains(&k.as_str())));
+        ctx.retain(|(k, _)| !matches!(k, Value::Keyword(k) if ["trigger", "action", "place", "last", "last-at", "slot", "state", "part"].contains(&k.as_str())));
         ctx.push((kw("trigger"), trigger));
         ctx.push((kw("action"), kw(&action.id)));
         ctx.push((kw("place"), Value::Str(place.key.clone())));
@@ -275,6 +333,15 @@ pub fn plan(
                 kw("last-at"),
                 Value::Str(place.at.clone().unwrap_or_default()),
             ));
+        }
+        if let Some(state) = state(place) {
+            ctx.push((kw("state"), state));
+        }
+        if let Event::Tap {
+            part: Some(part), ..
+        } = event
+        {
+            ctx.push((kw("part"), Value::Str(part.clone())));
         }
         if let Some(slot) = slot {
             ctx.push((kw("slot"), Value::Str(slot.to_string())));

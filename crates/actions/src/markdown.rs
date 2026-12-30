@@ -221,6 +221,17 @@ pub fn apply_reporting_with(
     files: Option<&Files>,
     updates: &[Update],
 ) -> (String, Vec<String>, Vec<Problem>) {
+    apply_as(text, files, updates, false)
+}
+
+/// As `apply_reporting_with`. `live` says these are values to draw on this
+/// device (`{:show …}`) in text that's never saved, where a clock can count.
+pub fn apply_as(
+    text: &str,
+    files: Option<&Files>,
+    updates: &[Update],
+    live: bool,
+) -> (String, Vec<String>, Vec<Problem>) {
     let (mut doc, marked) = scan(text);
     if let Some(files) = files {
         crate::assets::define_files(&mut doc, files);
@@ -268,6 +279,12 @@ pub fn apply_reporting_with(
         };
         match keep
             .and_then(|()| shown(&doc, &m.head, &u.keep))
+            .and_then(|v| match !live && template::counts(&v) {
+                true => {
+                    Err(":clock counts only in a value that's shown, not one that's kept".into())
+                }
+                false => Ok(v),
+            })
             .and_then(|v| written(text, m, &v, &u.at))
             .and_then(sized)
         {

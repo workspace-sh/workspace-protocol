@@ -13,7 +13,21 @@ export type Doc =
     | { format: "canvas"; text: string }
     | { format: "table"; schema: string; rows: string };
 
-export type DocEvent = "open" | "tick" | { tap: string } | { edit: string; row?: string } | { change: string };
+export type DocEvent = "open" | "tick" | Tap | { edit: string; row?: string } | { change: string };
+
+/** A tap on a value: its place, the `id` of the element it landed on, and the command chosen from its menu, if one was. */
+export interface Tap {
+    tap: string;
+    part?: string;
+    command?: string;
+}
+
+/** What an action put aside on this device for one value: by its id and inputs, so two markers alike share it. */
+export interface State {
+    action: string;
+    inputs: string;
+    stateEdn: string;
+}
 
 export interface RefreshOptions {
     event: DocEvent;
@@ -30,6 +44,8 @@ export interface RefreshOptions {
     grants: Record<string, Partial<Needs>>;
     /** Whether an action (its id, and its `hash`) may run at all here, whatever it needs: every one, when not given. */
     mayRun?: (action: string, hash: string) => boolean;
+    /** What this device put aside for this document's actions, as `Refreshed.states` gave it. */
+    states?: State[];
     perform: Perform;
     /** Each run's timeout. */
     timeoutMs: number;
@@ -79,6 +95,8 @@ export interface Refreshed {
     adds: (RowToAdd & { key: string; action: string })[];
     /** Each run and how it came out. */
     results: { run: PlannedRun; outcome: Outcome; record: string }[];
+    /** What runs put aside: replace what's held for the same action and inputs, and drop it when `stateEdn` is `"nil"`. */
+    states: State[];
     /** Places whose value was made for inputs that changed while it ran: left as they were. */
     skipped: string[];
     held: Held[];
@@ -91,7 +109,7 @@ export interface Refreshed {
 
 export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): Promise<Refreshed> {
     const now = o.now.toISOString();
-    const planned = op<Planned>(b, "plan", { ...doc, event: o.event, now, zone: o.zone, ctx: o.ctx ?? {}, grants: o.grants });
+    const planned = op<Planned>(b, "plan", { ...doc, event: o.event, now, zone: o.zone, ctx: o.ctx ?? {}, grants: o.grants, states: o.states ?? [] });
     const results: Refreshed["results"] = [];
     const kept: { key: string; action: string; inputs: string; at: string; keepEdn: string }[] = [];
     const changed = typeof o.event === "object" && "change" in o.event;
@@ -99,7 +117,7 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
     const depth = changed && o.changes?.cause !== undefined ? o.changes.log.depthOf(o.changes.cause, at) : 0;
     if (changed && depth >= CHANGE_CHAIN && planned.runs.length > 0) {
         const held = planned.runs.map((r) => ({ key: r.key, action: r.action, why: STOPPED, until: null }));
-        return { doc, adds: [], results, skipped: [], held: [...planned.held, ...held], ungranted: planned.ungranted, problems: planned.problems, stopped: true };
+        return { doc, adds: [], states: [], results, skipped: [], held: [...planned.held, ...held], ungranted: planned.ungranted, problems: planned.problems, stopped: true };
     }
     const heldHere: Held[] = [];
     for (const run of planned.runs) {
@@ -143,5 +161,6 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
     if (out !== doc && o.changes) o.changes.log.noteWrite(o.changes.doc, changed ? depth + 1 : 0, at);
     // A run that failed, or whose place changed under it, adds nothing.
     const adds = results.flatMap(({ run, outcome }) => (outcome.status === "done" && outcome.add && !skipped.includes(run.key) ? [{ ...outcome.add, key: run.key, action: run.action }] : []));
-    return { doc: out, adds, results, skipped, held: [...planned.held, ...heldHere], ungranted: planned.ungranted, problems: planned.problems, stopped: false };
+    const states = results.flatMap(({ run, outcome }) => (outcome.status === "done" && outcome.stateEdn !== null ? [{ action: run.action, inputs: run.inputs, stateEdn: outcome.stateEdn }] : []));
+    return { doc: out, adds, states, results, skipped, held: [...planned.held, ...heldHere], ungranted: planned.ungranted, problems: planned.problems, stopped: false };
 }

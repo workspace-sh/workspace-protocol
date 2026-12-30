@@ -309,6 +309,9 @@ fn relative_path(p: &str) -> bool {
 /// An action as its document stores it.
 #[derive(Debug, Clone)]
 pub struct Action {
+    /// What a person can do to one of its values, in order, each with its
+    /// label. A tap runs the first.
+    pub commands: Vec<(String, String)>,
     pub id: String,
     /// `:on`, read: a document trigger or a clock. `crate::window::due` says when a clock is due.
     pub on: Trigger,
@@ -375,7 +378,9 @@ pub fn parse_action(text: &str) -> Result<Action, Error> {
         check_pattern(p).map_err(fail)?;
     }
     let on = trigger::parse(get("on")).map_err(fail)?;
+    let commands = commands(get("commands")).map_err(fail)?;
     Ok(Action {
+        commands,
         id,
         on,
         fresh,
@@ -384,6 +389,48 @@ pub fn parse_action(text: &str) -> Result<Action, Error> {
         params,
         body,
     })
+}
+
+/// The most commands an action may offer, and the longest a label may be.
+const COMMANDS: usize = 6;
+const LABEL_CHARS: usize = 40;
+
+/// `:commands [[:reveal "Reveal"] [:flag "Flag"]]`, each a name and what a
+/// person sees. A tap runs the first.
+fn commands(v: Option<&Value>) -> Result<Vec<(String, String)>, String> {
+    const SHAPE: &str = ":commands is [[:name \"Label\"] …]";
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    let Value::Vector(items) = v else {
+        return Err(SHAPE.into());
+    };
+    if items.is_empty() || items.len() > COMMANDS {
+        return Err(format!("an action has from 1 to {COMMANDS} commands"));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for item in items {
+        let Value::Vector(pair) = item else {
+            return Err(SHAPE.into());
+        };
+        let [Value::Keyword(name), Value::Str(label)] = pair.as_slice() else {
+            return Err(SHAPE.into());
+        };
+        let label = label.trim();
+        if label.is_empty() || label.chars().count() > LABEL_CHARS {
+            return Err(format!(
+                "a command's label has from 1 to {LABEL_CHARS} characters"
+            ));
+        }
+        if label.chars().any(char::is_control) {
+            return Err("a command's label is one line of plain text".into());
+        }
+        if out.iter().any(|(n, _)| n == name) {
+            return Err(format!(":{name} is named twice in :commands"));
+        }
+        out.push((name.clone(), label.to_string()));
+    }
+    Ok(out)
 }
 
 /// `{:days 1 :hours 12}` as an ISO 8601 duration.
@@ -426,6 +473,7 @@ fn duration(m: &[(Value, Value)]) -> Result<String, String> {
 /// with. A template has no request, no `env` and a fixed amount of work.
 pub fn evaluate(form: &Value, names: &[(String, Value)]) -> Result<Value, String> {
     let action = Action {
+        commands: Vec::new(),
         id: "template".into(),
         on: Trigger::None,
         fresh: None,
@@ -512,6 +560,8 @@ pub enum Outcome {
     /// Ran to completion. `asked` is the run record: each request used and its answer.
     Done {
         keep: Option<Value>,
+        /// Put aside on this device for the next run; `nil` clears it.
+        state: Option<Value>,
         show: Option<Value>,
         /// A row for the app to add: `{:to "scores.table" :row {…}}`.
         add: Option<Value>,
@@ -558,7 +608,12 @@ pub fn run(
     let asked = std::mem::take(&mut m.asked);
     match result {
         Ok(v) => match result_parts(v) {
-            Ok((keep, show, add)) => {
+            Ok(Parts {
+                keep,
+                state,
+                show,
+                add,
+            }) => {
                 if let Some(add) = &add {
                     if let Err((reason, message)) = check_add(add, action, input) {
                         return Outcome::Failed {
@@ -575,9 +630,13 @@ pub fn run(
                         .filter(|v| crate::size::over(v, cap))
                         .map(|_| crate::size::too_large(what, cap))
                 };
-                match large(&keep, "what it keeps").or_else(|| large(&show, "what it shows")) {
+                match large(&keep, "what it keeps")
+                    .or_else(|| large(&state, "its state"))
+                    .or_else(|| large(&show, "what it shows"))
+                {
                     None => Outcome::Done {
                         keep,
+                        state,
                         show,
                         add,
                         asked,
@@ -607,10 +666,16 @@ pub fn run(
     }
 }
 
-/// The parts of a result: what it keeps, what it shows, and a row it adds.
-type Parts = (Option<Value>, Option<Value>, Option<Value>);
+/// The parts of a result: what it keeps, what it puts aside for its next run,
+/// what it shows, and a row it adds.
+struct Parts {
+    keep: Option<Value>,
+    state: Option<Value>,
+    show: Option<Value>,
+    add: Option<Value>,
+}
 
-/// An action returns `{:keep v}`, `{:show v}`, `{:add {…}}`, or more than one.
+/// An action returns `{:keep v}`, `{:show v}`, `{:state s}`, `{:add {…}}`, or more than one.
 fn result_parts(v: Val) -> Result<Parts, String> {
     const NONE: &str = "an action returns a map with :keep, :show or :add";
     let entries = match v {
@@ -620,25 +685,31 @@ fn result_parts(v: Val) -> Result<Parts, String> {
         },
         _ => return Err(NONE.into()),
     };
-    let (mut keep, mut show, mut add) = (None, None, None);
+    let (mut keep, mut state, mut show, mut add) = (None, None, None, None);
     for (k, v) in entries {
         match k {
             Value::Keyword(k) if k == "keep" => keep = Some(v),
+            Value::Keyword(k) if k == "state" => state = Some(v),
             Value::Keyword(k) if k == "show" => show = Some(v),
             // `{:add nil}` adds nothing, so `(when won {…})` can be written.
             Value::Keyword(k) if k == "add" => add = Some(v).filter(|v| *v != Value::Nil),
             other => {
                 return Err(format!(
-                    "an action returns :keep, :show and :add, not {}",
+                    "an action returns :keep, :state, :show and :add, not {}",
                     print(&other)
                 ))
             }
         }
     }
-    if keep.is_none() && show.is_none() && add.is_none() {
+    if keep.is_none() && state.is_none() && show.is_none() && add.is_none() {
         return Err(NONE.into());
     }
-    Ok((keep, show, add))
+    Ok(Parts {
+        keep,
+        state,
+        show,
+        add,
+    })
 }
 
 /// The most fields one added row may have, and the most text in all of them.
@@ -676,7 +747,11 @@ fn check_add(add: &Value, action: &Action, input: &Input) -> Result<(), (String,
         return refused(format!("this device hasn't let the action add to {to}"));
     }
     // Opening a document, a clock or another file never fills a table while nobody's looking.
-    if field(&input.ctx, "trigger") != Some(&kw("tap")) {
+    let tapped = match field(&input.ctx, "trigger") {
+        Some(Value::Vector(v)) => v.first() == Some(&kw("command")),
+        t => t == Some(&kw("tap")),
+    };
+    if !tapped {
         return refused("a row is added only by a run a person's tap started".into());
     }
     if row.is_empty() || row.len() > ROW_FIELDS {
@@ -845,6 +920,7 @@ pub fn outcome_value(o: &Outcome) -> Value {
     match o {
         Outcome::Done {
             keep,
+            state,
             show,
             add,
             asked: a,
@@ -852,6 +928,9 @@ pub fn outcome_value(o: &Outcome) -> Value {
             let mut m = vec![(kw("status"), kw("done")), (kw("asked"), asked(a))];
             if let Some(k) = keep {
                 m.push((kw("keep"), k.clone()));
+            }
+            if let Some(s) = state {
+                m.push((kw("state"), s.clone()));
             }
             if let Some(s) = show {
                 m.push((kw("show"), s.clone()));
@@ -1127,6 +1206,18 @@ const BUILTINS: &[&str] = &[
     "rand-nth",
     "shuffle",
     "seconds-between",
+    "subs",
+    "str/split",
+    "str/join",
+    "str/trim",
+    "str/blank?",
+    "str/includes?",
+    "str/starts-with?",
+    "str/ends-with?",
+    "str/index-of",
+    "str/replace",
+    "str/upper-case",
+    "str/lower-case",
 ];
 
 impl<'a> Machine<'a> {
@@ -1969,6 +2060,11 @@ impl<'a> Machine<'a> {
         ) {
             self.work(size)?;
         }
+        if name == "subs" || name.starts_with("str/") {
+            if let Some(v) = self.words(name, &held)? {
+                return Ok(v);
+            }
+        }
         // What makes a value out of others: each part counted before it's copied.
         let mut hold = self.hold();
         match (name, held.as_slice()) {
@@ -2256,6 +2352,141 @@ impl<'a> Machine<'a> {
         }
         let v = self.plain(name, &args)?;
         self.held(v)
+    }
+
+    /// `clojure.string`'s functions, and `subs`. They count in characters, as
+    /// `count` does, and a separator is plain text: EDN has no patterns.
+    /// Nothing when they can't take what they're given.
+    fn words(&mut self, name: &str, args: &[Data]) -> R<Option<Val>> {
+        let mut hold = self.hold();
+        if let "str/join" = name {
+            let (between, xs) = match args {
+                [xs] => ("", xs),
+                [between, xs] => match between.value() {
+                    Value::Str(s) => (s.as_str(), xs),
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            };
+            let xs = self.list(Val::Data(xs.clone()))?;
+            let all = items(xs.value());
+            // The most it can be: text as long as it is, what's printed twice as long.
+            let most = (xs.bytes() as usize)
+                .saturating_mul(2)
+                .saturating_add(between.len().saturating_mul(all.len()))
+                .saturating_add(SLOT);
+            self.grow(&mut hold, most)?;
+            let mut out = String::new();
+            for (n, x) in all.iter().enumerate() {
+                if n > 0 {
+                    out.push_str(between);
+                }
+                match x {
+                    Value::Str(s) => out.push_str(s),
+                    x => out.push_str(&text(x)),
+                }
+            }
+            return self.made(Value::Str(out), hold).map(Some);
+        }
+        if let ("str/blank?", [x]) = (name, args) {
+            if *x.value() == Value::Nil {
+                return self.held(Value::Bool(true)).map(Some);
+            }
+        }
+        let Some((Value::Str(s), rest)) = args.split_first().map(|(s, rest)| (s.value(), rest))
+        else {
+            return Ok(None);
+        };
+        self.work(s.len())?;
+        let words: Vec<&str> = rest
+            .iter()
+            .filter_map(|a| match a.value() {
+                Value::Str(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let numbers: Vec<i64> = rest
+            .iter()
+            .filter_map(|a| match a.value() {
+                Value::Int(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        if words.len() + numbers.len() != rest.len() {
+            return Ok(None);
+        }
+        // Where the `n`th character starts, when there's one or it's the end.
+        let at = |n: i64| {
+            let n = usize::try_from(n).ok()?;
+            let mut starts = s.char_indices().map(|(i, _)| i).chain([s.len()]);
+            starts.nth(n)
+        };
+        let made = match (name, words.as_slice(), numbers.as_slice()) {
+            ("subs", [], [from, to @ ..]) if to.len() < 2 => {
+                let end = to.first().map_or(Some(s.len()), |n| at(*n));
+                let (Some(from), Some(to)) = (at(*from), end) else {
+                    return fail("subs was asked for characters past the end of the text");
+                };
+                if from > to {
+                    return fail("subs was asked for text that ends before it starts");
+                }
+                self.grow(&mut hold, SLOT + to - from)?;
+                Value::Str(s[from..to].to_string())
+            }
+            ("str/split", [by], []) => {
+                let parts = if by.is_empty() {
+                    s.chars().count()
+                } else {
+                    s.matches(by).count() + 1
+                };
+                let most = parts.saturating_add(1).saturating_mul(SLOT);
+                self.grow(&mut hold, most.saturating_add(s.len()))?;
+                let mut out: Vec<Value> = if by.is_empty() {
+                    s.chars().map(|c| Value::Str(c.to_string())).collect()
+                } else {
+                    s.split(by).map(|p| Value::Str(p.to_string())).collect()
+                };
+                // As Clojure: nothing after the last separator isn't a part, and no text is one empty part.
+                let empty = |v: Option<&Value>| matches!(v, Some(Value::Str(s)) if s.is_empty());
+                while !s.is_empty() && empty(out.last()) {
+                    out.pop();
+                }
+                if s.is_empty() && out.is_empty() {
+                    out.push(Value::Str(String::new()));
+                }
+                Value::Vector(out)
+            }
+            ("str/trim", [], []) => {
+                self.grow(&mut hold, SLOT + s.len())?;
+                Value::Str(s.trim().to_string())
+            }
+            ("str/upper-case" | "str/lower-case", [], []) => {
+                // One character can become three.
+                self.grow(&mut hold, SLOT.saturating_add(s.len().saturating_mul(3)))?;
+                Value::Str(match name {
+                    "str/upper-case" => s.to_uppercase(),
+                    _ => s.to_lowercase(),
+                })
+            }
+            ("str/replace", [from, to], []) => {
+                let grown = s.matches(from).count().saturating_mul(to.len());
+                self.grow(
+                    &mut hold,
+                    grown.saturating_add(s.len()).saturating_add(SLOT),
+                )?;
+                Value::Str(s.replace(from, to))
+            }
+            ("str/blank?", [], []) => Value::Bool(s.trim().is_empty()),
+            ("str/includes?", [part], []) => Value::Bool(s.contains(part)),
+            ("str/starts-with?", [part], []) => Value::Bool(s.starts_with(part)),
+            ("str/ends-with?", [part], []) => Value::Bool(s.ends_with(part)),
+            ("str/index-of", [part], []) => match s.find(part) {
+                Some(i) => Value::Int(s[..i].chars().count() as i64),
+                None => Value::Nil,
+            },
+            _ => return Ok(None),
+        };
+        self.made(made, hold).map(Some)
     }
 
     /// A builtin that takes numbers or text, and makes one.

@@ -73,8 +73,7 @@ HTML's tags where it doesn't (`a<strong>(b)</strong>c`).
 
 ## Parts that can be tapped
 
-Not built yet. Any element may have an `:id`. A tap on it runs the action
-with that id as `:part` in `ctx` ([Interactive documents](./interactive.md)).
+Any element may have an `:id`. A tap on it runs the action with that id as `:part` in `ctx` ([Interactive documents](./interactive.md)).
 
 ```clojure
 [:table (for [row rows]

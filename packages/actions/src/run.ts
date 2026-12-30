@@ -70,7 +70,8 @@ export interface RowToAdd {
 }
 
 export type Outcome =
-    | { status: "done"; keepEdn: string | null; showEdn: string | null; show: string | null; addEdn: string | null; add: RowToAdd | null; asked: string }
+    /** `stateEdn` is what to put aside on this device for the next run: `"nil"` clears it, `null` leaves it as it was. */
+    | { status: "done"; keepEdn: string | null; stateEdn: string | null; showEdn: string | null; show: string | null; addEdn: string | null; add: RowToAdd | null; asked: string }
     | { status: "failed"; reason: string; message: string; suggestions: string[]; asked: string };
 
 type Step = Outcome | { status: "needs"; requestEdn: string; request: Request; asked: string };

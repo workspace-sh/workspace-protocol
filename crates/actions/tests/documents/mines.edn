@@ -1,0 +1,66 @@
+{:id :game/mines
+ :on #{:open :tap}
+ :commands [[:reveal "Reveal"] [:flag "Flag"]]
+ :as [:div
+      [:p (:says value) (when (:from value) [:span " · " [:clock {:from (:from value)}]])]
+      [:table {:align :center}
+       (for [row (:rows value)]
+         [:tr (for [c row] [:td {:id (:id c) :width 36 :height 36 :align :center} (:face c)])])]]
+ :fn
+ (fn [request env ctx]
+   (let [size (or (:size request) 9)
+         mines (or (:mines request) 10)
+         squares (range (* size size))
+         id (fn [n] (str (nth (str/split "abcdefghijklmnop" "") (mod n size)) (+ 1 (quot n size))))
+         near (fn [n]
+                (let [x (mod n size) y (quot n size)
+                      on? (fn [i] (<= 0 i (- size 1)))]
+                  (map (fn [[x y]] (+ (* size y) x))
+                       (filter (fn [[a b]] (and (on? a) (on? b) (not= [a b] [x y])))
+                               (reduce concat []
+                                       (for [dy [-1 0 1]] (for [dx [-1 0 1]] [(+ x dx) (+ y dy)])))))))
+         old (or (:state ctx) {:open #{} :flags #{}})
+         tapped (when (:part ctx) (first (filter (fn [n] (= (id n) (:part ctx))) squares)))
+         flagging (= (:trigger ctx) [:command :flag])
+         over (or (:lost old) (:won old))
+         ;; The first square and those round it are never mines, so they're laid once it's known.
+         laid (or (:mines old)
+                  (when (and tapped (not flagging))
+                    (let [clear (reduce conj #{tapped} (near tapped))
+                          order (shuffle (filter (fn [n] (not (contains? clear n))) squares))]
+                      (reduce conj #{} (for [i (range mines)] (nth order i))))))
+         counts (when laid (map (fn [n] (count (filter (fn [m] (contains? laid m)) (near n)))) squares))
+         open (fn [seen from]
+                (:seen (reduce (fn [at _]
+                                 (if (empty? (:edge at)) at
+                                   (let [seen (reduce conj (:seen at) (:edge at))
+                                         blank (filter (fn [n] (= 0 (nth counts n))) (:edge at))]
+                                     {:seen seen
+                                      :edge (filter (fn [n] (not (contains? seen n)))
+                                                    (distinct (reduce concat [] (map near blank))))})))
+                               {:seen seen :edge [from]} squares)))
+         game (if (or (nil? tapped) over) old
+                (if flagging
+                  (if (contains? (:open old) tapped) old
+                    (assoc old :flags
+                           (if (contains? (:flags old) tapped)
+                             (reduce conj #{} (filter (fn [n] (not= n tapped)) (:flags old)))
+                             (conj (:flags old) tapped))))
+                  (if (contains? (:flags old) tapped) old
+                    (let [next (assoc old :mines laid :from (or (:from old) (env/now)))]
+                      (if (contains? laid tapped)
+                        (assoc next :lost true)
+                        (let [seen (open (:open old) tapped)]
+                          (assoc next :open seen
+                                 :won (= (count seen) (- (count squares) (count laid))))))))))
+         face (fn [n]
+                (if (and (:lost game) (contains? (:mines game) n)) "💣"
+                  (if (contains? (:flags game) n) "🚩"
+                    (if (contains? (:open game) n)
+                      (let [c (nth counts n)] (if (= 0 c) "" (str c)))
+                      "⬜"))))]
+     {:state game
+      :show {:says (if (:lost game) "Boom" (if (:won game) "Cleared!" (str (- mines (count (:flags game))) " left")))
+             :from (when (not (or (:lost game) (:won game))) (:from game))
+             :rows (for [y (range size)]
+                     (for [x (range size)] (let [n (+ (* y size) x)] {:id (id n) :face (face n)})))}}))}

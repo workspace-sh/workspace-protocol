@@ -27,13 +27,20 @@ export interface Needs {
     add: string[];
 }
 
+export type Trigger = "open" | "tap" | "edit" | "change" | "at" | "cron" | "none" | "unknown";
+
 export interface Described {
     id: string;
     /** The action's content, hashed: what a device grants it by. */
     hash: string;
-    on: "open" | "tap" | "edit" | "change" | "at" | "cron" | "none" | "unknown";
+    /** `any` for a set of triggers, `#{:open :tap}`: each is in `triggers`. */
+    on: Trigger | "any";
     /** The field, file or moment its trigger names, if it names one. */
     of: string | null;
+    /** Every trigger it runs on: one, or each of a set. */
+    triggers: { on: Trigger; of: string | null }[];
+    /** What a person can do to one of its values, in order: a tap runs the first, and a press and hold offers them all. */
+    commands: { name: string; label: string }[];
     fresh: string | null;
     needs: Needs;
 }
