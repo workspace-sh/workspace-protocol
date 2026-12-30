@@ -14,7 +14,7 @@ import { ROOT_DID, asRoot, member } from './signers.ts';
 import { fakeBases } from './fake-base.ts';
 
 import { admitMember, appendKey, appendManaging, signedOrSelf, systemRecords, workspaceApply, type Signer } from '../src/base.ts';
-import { entryDigest, newSealer, openEntry, openSealer, sealEntry, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormSenders } from '../src/forms.ts';
+import { dayOf, entryOf, entryValues, newSealer, openSealer, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormSenders } from '../src/forms.ts';
 import { boxTo, keyId, Keyring, ROOT_SCOPE, type KeyRef } from '../src/keys.ts';
 
 const K = new Uint8Array(32).fill(9);
@@ -22,10 +22,13 @@ const seeds = { manager: new Uint8Array(32).fill(21), editor: new Uint8Array(32)
 const did = (s: Uint8Array) => didFromSeed(s);
 const contentKey = new Uint8Array(32).fill(51);
 const rootRef: KeyRef = { scope: ROOT_SCOPE, epoch: 0, id: keyId(contentKey) };
+const TABLE = 'Sign-ups.table';
+/** The key of the table's editors: what a form's own key is sealed under. */
+const editorsKeyBytes = new Uint8Array(32).fill(52);
+const editorsRef: KeyRef = { scope: { kind: 'editors', path: TABLE }, epoch: 0, id: keyId(editorsKeyBytes) };
 let n = 0;
 const random = (len: number) => new Uint8Array(len).fill(++n % 250);
 
-const TABLE = 'Sign-ups.table';
 /** A form's definition, as JSON carries it (a key set to undefined is left out). */
 const definition = (more: Record<string, unknown> = {}): Record<string, unknown> => JSON.parse(JSON.stringify({ id: 'signup', title: 'Join the alpha', fields: [{ name: 'name', type: 'string' }], max_per_person: 1, ...more }));
 
@@ -37,6 +40,7 @@ async function workspace() {
   key = owner.key;
   const root = await asRoot();
   await appendKey(owner, root, ROOT_DID, rootRef, [boxTo(contentKey, ROOT_DID)], true);
+  await appendKey(owner, root, ROOT_DID, editorsRef, [boxTo(editorsKeyBytes, ROOT_DID)], true);
   await admitMember(owner, root, ROOT_DID, did(seeds.manager), 'manager');
   await admitMember(owner, root, ROOT_DID, did(seeds.editor));
   for (const s of [seeds.bob, seeds.cleo, seeds.dan]) await admitMember(owner, root, ROOT_DID, did(s), 'viewer');
@@ -56,7 +60,7 @@ type Base = Awaited<ReturnType<Awaited<ReturnType<typeof workspace>>['device']>>
 
 /** Publish (or take back) a form as `signer`, from `base`. */
 async function publish(base: Base, signer: Signer, args: { senders?: FormSenders; definition?: Record<string, unknown>; unpublish?: true; sealer?: ReturnType<typeof newSealer> }) {
-  const sealer = args.sealer ?? newSealer(random, { ref: rootRef, key: contentKey });
+  const sealer = args.sealer ?? newSealer(random, { ref: editorsRef, key: editorsKeyBytes });
   const body = args.unpublish ? { path: TABLE, form: 'signup', unpublish: true, at: 1 } : { path: TABLE, form: 'signup', definition: args.definition ?? definition(), senders: args.senders ?? { all: true }, sealer, at: 1 };
   const { ucan, self } = await signedOrSelf(signer, ROOT_DID, FORM_PUBLISH, body);
   await appendManaging(base, { t: 'form', ucan, ...(self ? { self } : {}) });
@@ -64,12 +68,11 @@ async function publish(base: Base, signer: Signer, args: { senders?: FormSenders
 }
 
 /** Send an entry as `signer`, from `base`, to the form's sealer. */
-async function send(base: Base, signer: Signer, sealer: Did, opts: { entry?: string; at?: number; tamper?: boolean } = {}) {
+async function send(base: Base, signer: Signer, sealer: Did, opts: { entry?: string; at?: number; values?: unknown } = {}) {
   const entry = opts.entry ?? `entry-${signer.principal.did().slice(-20)}`;
-  const sealed = sealEntry(b4a.from(JSON.stringify({ id: entry, values: { name: 'Ada' } })), sealer, random);
-  const args = { path: TABLE, form: 'signup', entry, digest: entryDigest(sealed.box, sealed.body), sealer, at: opts.at ?? Date.parse('2026-12-20T10:00:00Z') };
-  const { ucan, self } = await signedOrSelf(signer, ROOT_DID, FORM_SUBMIT, args);
-  await appendManaging(base, { t: 'form-entry', ucan, ...(self ? { self } : {}), ...sealed, ...(opts.tamper ? { body: sealEntry(b4a.from('{}'), sealer, random).body } : {}) });
+  const args = { path: TABLE, form: 'signup', entry, values: opts.values ?? [{ log: 'ab'.repeat(32), first: 0, counts: [1, 1] }], sealer, at: opts.at ?? Date.parse('2026-12-20T00:00:00Z') };
+  const { ucan, self } = await signedOrSelf(signer, ROOT_DID, FORM_SUBMIT, args as Record<string, unknown>);
+  await appendManaging(base, { t: 'form-entry', ucan, ...(self ? { self } : {}) });
   return entry;
 }
 
@@ -134,29 +137,40 @@ test('an entry made after the form closes, or sent after it is taken back, is re
   const sealer = await publish(owner, signers.root, { definition: definition({ closes: '2026-12-31T23:59:59Z', max_per_person: undefined }) });
   const bob = await device('bob');
   await bob.update();
-  await send(bob, signers.bob, sealer.did, { entry: 'bob-in-time-entry-01', at: Date.parse('2026-12-31T23:00:00Z') });
-  await send(bob, signers.bob, sealer.did, { entry: 'bob-too-late-entry-1', at: Date.parse('2027-01-01T00:00:01Z') });
+  await send(bob, signers.bob, sealer.did, { entry: 'bob-in-time-entry-01', at: Date.parse('2026-12-31T00:00:00Z') });
+  await send(bob, signers.bob, sealer.did, { entry: 'bob-too-late-entry-1', at: Date.parse('2027-01-01T00:00:00Z') });
   await owner.update();
   assert.deepEqual((await formRecords(owner)).entries.map((e) => e.entry), ['bob-in-time-entry-01']);
 
   await publish(owner, signers.root, { unpublish: true });
   await bob.update();
-  await send(bob, signers.bob, sealer.did, { entry: 'bob-after-closing-01', at: Date.parse('2026-12-31T23:30:00Z') });
+  await send(bob, signers.bob, sealer.did, { entry: 'bob-after-closing-01', at: Date.parse('2026-12-31T00:00:00Z') });
   await owner.update();
   const { forms, entries } = await formRecords(owner);
   assert.equal(forms.at(-1)!.t, 'unform');
   assert.deepEqual(entries.map((e) => e.entry), ['bob-in-time-entry-01']);
 });
 
-test('an entry whose sealed part isn’t what was signed, or wrapped to a key not the form’s, is refused', async () => {
+test('an entry that says when to the minute, says its values where it can’t have them, or is wrapped to a key not the form’s, is refused', async () => {
   const { owner, device, signers } = await workspace();
   const sealer = await publish(owner, signers.root, { definition: definition({ max_per_person: undefined }) });
   const bob = await device('bob');
   await bob.update();
-  await send(bob, signers.bob, sealer.did, { entry: 'bob-tampered-entry-1', tamper: true });
-  await send(bob, signers.bob, newSealer(random, { ref: rootRef, key: contentKey }).did, { entry: 'bob-other-sealer-001' });
+  await send(bob, signers.bob, sealer.did, { entry: 'bob-to-the-minute-01', at: Date.parse('2026-12-20T10:04:00Z') });
+  const run = (log: string, counts: number[]) => ({ log: log.repeat(32), first: 0, counts });
+  for (const [i, values] of [[], 'x', [{ log: 'no', first: 0, counts: [1] }], [run('ab', [1]), run('cd', [1])], [run('ab', [1000, 1000, 1000, 1000, 1000])], [run('ab', Array.from({ length: 1_002 }, () => 1))]].entries()) {
+    await send(bob, signers.bob, sealer.did, { entry: `bob-values-refused-${i}`, values });
+  }
+  await send(bob, signers.bob, newSealer(random, { ref: editorsRef, key: editorsKeyBytes }).did, { entry: 'bob-other-sealer-001' });
   await owner.update();
   assert.equal((await formRecords(owner)).entries.length, 0);
+  assert.equal(dayOf(Date.parse('2026-12-20T23:59:59.999Z')), Date.parse('2026-12-20T00:00:00Z'));
+});
+
+test('a form whose key every reader of its table could open isn’t published', async () => {
+  const { owner, signers } = await workspace();
+  await publish(owner, signers.root, { sealer: newSealer(random, { ref: rootRef, key: contentKey }) });
+  assert.equal((await formRecords(owner)).forms.length, 0);
 });
 
 test('a sender can’t write the table itself: its data blocks are never applied', async () => {
@@ -196,16 +210,23 @@ test('only a device that edits the table says an entry became a row, and only on
   assert.equal(taken.length, 1);
 });
 
-test('an entry opens with the form’s sealing key, which opens only with the key it is sealed under', async () => {
-  const sealer = newSealer(random, { ref: rootRef, key: contentKey });
-  const sealed = sealEntry(b4a.from('{"id":"x"}'), sealer.did, random);
-  const reader = new Keyring();
-  reader.add(rootRef, contentKey);
-  const secret = openSealer(sealer, reader);
-  assert.ok(secret);
-  assert.equal(b4a.toString(openEntry(sealed, secret)!), '{"id":"x"}');
-  assert.equal(openSealer(sealer, new Keyring()), null, 'without the table’s key, no sealing key');
+test('a form’s sealing key opens only with the key it is sealed under', async () => {
+  const sealer = newSealer(random, { ref: editorsRef, key: editorsKeyBytes });
+  const editor = new Keyring();
+  editor.add(editorsRef, editorsKeyBytes);
+  assert.ok(openSealer(sealer, editor));
+  assert.equal(openSealer(sealer, new Keyring()), null, 'without the editors’ key, no sealing key');
   const other = new Keyring();
-  other.add(rootRef, new Uint8Array(32).fill(3));
+  other.add(editorsRef, new Uint8Array(32).fill(3));
   assert.equal(openSealer(sealer, other), null, 'a different key under the same name opens nothing');
+});
+
+test('an entry is kept a value for each answer, and put together from them', () => {
+  const entry = { id: 'x', form: 'signup', at: '2026-12-20T10:00:00Z', values: { name: 'Ada', tags: ['a', 'b'] }, information: 'v1' };
+  const parts = entryValues(entry);
+  assert.equal(parts.length, 3);
+  assert.deepEqual(entryOf(parts), { entry, fields: ['name', 'tags', null] });
+  assert.equal(entryOf(parts.slice(0, 2)), null, 'not without what is left of it');
+  assert.equal(entryOf([b4a.from('no')]), null);
+  assert.deepEqual(entryOf(entryValues({ id: 'x' }))?.entry, { id: 'x', values: {} });
 });

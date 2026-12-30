@@ -956,6 +956,9 @@ export class WorkspaceChild {
           ...(params.group !== undefined ? { group: params.group } : {}),
           ...(params.editors ? { editors: true } : {}),
           ...(params.values ? { values: params.values } : {}),
+          ...(params.clears ? { clears: params.clears } : {}),
+          ...(params.replaces ? { replaces: params.replaces } : {}),
+          ...(params.moved ? { moved: params.moved } : {}),
         });
         return { ok: true } satisfies WsWriteResult;
       }
@@ -1108,7 +1111,7 @@ export class WorkspaceChild {
           case 'read':
             return {
               ok: true,
-              values: (await ws.readValues(params.refs)).map((v) => (v.state === 'here' ? { state: v.state, b64: b4a.toString(v.bytes, 'base64') } : v)),
+              values: (await ws.readValues(params.refs)).map((v) => (v.state === 'here' ? { state: v.state, b64: b4a.toString(v.bytes, 'base64'), for: v.for } : v)),
             } satisfies WsValuesResult;
           case 'clear':
             await ws.clearValues(params.refs);

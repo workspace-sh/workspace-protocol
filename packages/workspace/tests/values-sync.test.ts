@@ -76,18 +76,28 @@ test('an app puts, reads, seals again and erases values over IPC, and hears of t
   const ws = await createWorkspace({ folder: join(base, 'Example.workspace'), name: 'Example', storage: join(base, 'store'), rootSeed: ROOT_SEED, identitySeed: BOB_SEED, bootstrap: testnet.bootstrap });
   try {
     const heard: ValuesChange[] = [];
+    // In one entry of the app's own: what it ends, and what it brings in its place.
+    const [first] = await ws.putValues([text('first')], { path: 'Old.table' });
+    await ws.write(text('{"v":2,"op":"first"}'), { paths: ['Old.table'], values: [first!] });
+    await ws.write(text('{"v":2,"op":"move"}'), { paths: ['Old.table', 'New.table'], moved: [{ from: 'Old.table', to: 'New.table' }] });
+    const [second, third] = await ws.putValues([text('second'), text('third')], { path: 'New.table' });
+    await ws.write(text('{"v":2,"op":"second"}'), { paths: ['New.table'], values: [second!, third!], replaces: [{ from: first!, to: second! }] });
+    assert.deepEqual((await ws.readValues([first!])).map((v) => v.state === 'here' && new TextDecoder().decode(v.bytes)), ['second']);
+    await ws.write(text('{"v":2,"op":"third"}'), { paths: ['New.table'], clears: [first!] });
+    assert.deepEqual((await ws.readValues([first!, second!, third!])).map((v) => v.state), ['erased', 'erased', 'here']);
+    assert.deepEqual(await ws.moveShared('New.table', 'Newer.table'), { again: false });
     const off = ws.onValues((change) => heard.push(change));
     const path = 'People.table';
     const [held, row] = await ws.putValues([text('held'), text('a row')], { path, for: 'editors' });
     assert.deepEqual(Object.keys(held!).sort(), ['count', 'first', 'log'], 'a reference says where, and nothing of what');
     await ws.write(text('{"v":2,"op":"example"}'), { paths: [path], values: [held!, row!], editors: true });
-    assert.deepEqual(await ws.readValues([held!, row!, { ...row!, first: 99 }]), [{ state: 'here', bytes: text('held') }, { state: 'here', bytes: text('a row') }, { state: 'waiting' }]);
+    assert.deepEqual(await ws.readValues([held!, row!, { ...row!, first: 99 }]), [{ state: 'here', bytes: text('held'), for: 'editors' }, { state: 'here', bytes: text('a row'), for: 'editors' }, { state: 'waiting' }]);
     const [accepted] = await ws.sealValuesAgain([held!], { for: 'readers', entry: text('{"v":2,"op":"accepted"}') });
     assert.notDeepEqual(accepted, held);
-    assert.deepEqual(await ws.readValues([held!]), [{ state: 'here', bytes: text('held') }]);
+    assert.deepEqual(await ws.readValues([held!]), [{ state: 'here', bytes: text('held'), for: 'readers' }]);
     assert.equal(new TextDecoder().decode((await ws.entries()).at(-1)), '{"v":2,"op":"accepted"}');
     await ws.clearValues([accepted!]);
-    assert.deepEqual(await ws.readValues([held!, accepted!, row!]), [{ state: 'erased' }, { state: 'erased' }, { state: 'here', bytes: text('a row') }]);
+    assert.deepEqual(await ws.readValues([held!, accepted!, row!]), [{ state: 'erased' }, { state: 'erased' }, { state: 'here', bytes: text('a row'), for: 'editors' }]);
     await until('it to be told', () => heard.some((c) => c.gone.some((r) => r.first === accepted!.first)));
     assert.ok(heard.some((c) => c.arrived.some((r) => r.first === row!.first)));
     off();

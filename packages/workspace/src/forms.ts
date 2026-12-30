@@ -8,14 +8,17 @@
 //   changes or takes back a form. The record is plain inside the log, which
 //   K0 encrypts as a whole: every member reads the form, and nobody else.
 // - The sealing key is an Ed25519 key pair made for the form, at one epoch of
-//   the key that covers the table's path: entries are wrapped to its public
-//   half, and its seed is sealed under that covering key, so exactly the
-//   table's readers open them. Published again after the covering key moves
-//   on (someone left), the form gets a new pair; readers keep the old ones.
+//   the key of the table's editors (editors.ts): entries are wrapped to its public
+//   half, and its seed is sealed under that key, so exactly those who edit the
+//   table open them: an entry waits to be looked at, and a viewer isn't told.
+//   Published again after the editors' key moves on (one left), the form gets
+//   a new pair; editors keep the old ones.
 // - A `form-entry` record is the sender's own invocation of
-//   `/workspace/files/submit`, naming the entry and the digest of what is
-//   sealed, which travels beside it. A sender needn't write to the workspace:
-//   it appends optimistically, as an Admin who isn't a writer does.
+//   `/workspace/files/submit`, naming the entry and where its values are, in
+//   the sender's own values log (values.ts), so that they can be erased: one
+//   for each question answered, and one for the rest. A sender needn't write
+//   to the workspace: it appends optimistically, as an Admin who isn't a
+//   writer does, and the record is what says whose that values log is.
 // - A `form-taken` record says an entry became a row, from a device that
 //   writes the table, so the others don't add it again.
 //
@@ -25,11 +28,13 @@
 // good in the log's order. Readers check the time again when they take one.
 
 import b4a from 'b4a';
-import { keyPairFromSeed, open, publicKeyFromDid, seal, sha256, unwrap, wrap, didFromSeed, type Did } from '@workspace.sh/p2p-runtime';
+import { keyPairFromSeed, open, seal, didFromSeed, type Did } from '@workspace.sh/p2p-runtime';
 
 import { inGroup } from './groups.ts';
 import { isDid, isWorkspacePath, readKeyRef, scopeCovers, type KeyRef, type Keyring } from './keys.ts';
 import type { Membership, SystemRecord } from './base.ts';
+import { readRuns, type ValueRun } from './value-runs.ts';
+import type { ValueRef } from './values-types.ts';
 
 /** Publish, change or take back a form: sharing, by someone who manages the table's path. */
 export const FORM_PUBLISH = '/workspace/files/share/form';
@@ -70,13 +75,12 @@ export type FormEntryRecord = {
   /** The member who sent it (a linked device's member), and the device. */
   author: Did;
   device: Did;
-  /** When it was made, epoch ms, as the sender says. */
+  /** The day it was made, epoch ms, as the sender says. */
   at: number;
   /** The sealer it is wrapped to (a DID one of the form's records named). */
   sealer: Did;
-  /** The entry's key, wrapped to the sealer (base64), and the entry sealed under it (base64). */
-  box: string;
-  body: string;
+  /** Where the entry's values are, in the sender's values log: each question's, then the rest. How many, never which. */
+  values: ValueRun[];
   cid: string;
 };
 export type FormTakenRecord = { t: 'form-taken'; path: string; form: string; entry: string; by: Did; cid: string };
@@ -86,9 +90,15 @@ export type FormsRecord = FormRecord | UnformRecord | FormEntryRecord | FormTake
 export const ENTRY_ID = /^[A-Za-z0-9_-]{16,64}$/;
 const FORM_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const GROUP_ID = /^[A-Za-z0-9_-]{1,64}$/;
-/** The largest definition, and the largest sealed entry, in bytes as JSON or base64 characters. */
+/** The largest definition, in bytes as JSON. */
 export const MAX_DEFINITION_BYTES = 64 * 1024;
-export const MAX_ENTRY_CHARS = 96 * 1024;
+/** The most questions one entry answers, and the most blocks all of it takes. */
+const MAX_ENTRY_VALUES = 1_001;
+const MAX_ENTRY_BLOCKS = 4_096;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The day of a time, epoch ms: all the log says of when an entry was made. Its order still gives a rough time. */
+export const dayOf = (at: number): number => Math.floor(at / DAY_MS) * DAY_MS;
 const MAX_SENDERS = 256;
 
 
@@ -171,7 +181,8 @@ export function checkPublish(a: Invoked, rank: number, records: readonly SystemR
   if (JSON.stringify(definition).length > MAX_DEFINITION_BYTES) return null;
   const senders = readSenders(a.args.senders);
   const sealer = readSealer(a.args.sealer);
-  if (senders === null || sealer === null || !scopeCovers(sealer.under.scope, path)) return null;
+  // Under the table's editors' key, and no wider one: a viewer never opens an entry.
+  if (senders === null || sealer === null || sealer.under.scope.kind !== 'editors' || !scopeCovers(sealer.under.scope, path)) return null;
   if (!records.some((r) => r.t === 'key' && r.id === sealer.under.id && r.epoch === sealer.under.epoch)) return null;
   return { t: 'form', path, form, definition: definition as Record<string, unknown>, senders, sealer, by: a.issuer, at, cid: a.cid };
 }
@@ -180,15 +191,16 @@ export function checkPublish(a: Invoked, rank: number, records: readonly SystemR
  * A `form-entry` record, when the log takes it: to a form published now, from
  * one of its senders, wrapped to one of the form's sealers, made before it
  * closes, the first under its id, and, where the form takes one per member,
- * the member's first. `sealed` is what travels beside the invocation.
+ * the member's first. `values` says where what was answered is.
  */
-export function checkEntry(a: Invoked, state: Membership, records: readonly SystemRecord[], sealed: { box?: unknown; body?: unknown }): FormEntryRecord | null {
-  const { path, form, entry, digest, sealer, at } = a.args;
+export function checkEntry(a: Invoked, state: Membership, records: readonly SystemRecord[]): FormEntryRecord | null {
+  const { path, form, entry, sealer, at } = a.args;
   if (typeof path !== 'string' || typeof form !== 'string' || typeof entry !== 'string' || !ENTRY_ID.test(entry)) return null;
-  if (typeof at !== 'number' || !Number.isSafeInteger(at) || !isDid(sealer) || typeof digest !== 'string') return null;
-  const { box, body } = sealed;
-  if (typeof box !== 'string' || typeof body !== 'string' || box.length === 0 || body.length === 0 || box.length + body.length > MAX_ENTRY_CHARS) return null;
-  if (entryDigest(box, body) !== digest) return null;
+  // The day and no closer, whatever the sender would say.
+  if (typeof at !== 'number' || !Number.isSafeInteger(at) || at !== dayOf(at) || !isDid(sealer)) return null;
+  const refs = readRuns(a.args.values);
+  if (refs === null || refs.length === 0 || refs.length > MAX_ENTRY_VALUES || refs.some((r) => r.log !== refs[0]!.log)) return null;
+  if (refs.reduce((n, r) => n + r.count, 0) > MAX_ENTRY_BLOCKS) return null;
   const now = formsIn(records).get(formKey(path, form));
   if (now?.t !== 'form') return null;
   if (!maySend(state, now.senders, a.issuer)) return null;
@@ -203,7 +215,7 @@ export function checkEntry(a: Invoked, state: Membership, records: readonly Syst
     if (r.entry === entry) return null;
     if (onePerMember(now.definition) && r.author === author) return null;
   }
-  return { t: 'form-entry', path, form, entry, author, device: a.issuer, at, sealer, box, body, cid: a.cid };
+  return { t: 'form-entry', path, form, entry, author, device: a.issuer, at, sealer, values: a.args.values as ValueRun[], cid: a.cid };
 }
 
 /** A `form-taken` record, when the log takes it: an entry the log has, from someone who edits its table (`rank`, the issuer's there). */
@@ -216,12 +228,7 @@ export function checkTaken(a: Invoked, rank: number, records: readonly SystemRec
   return { t: 'form-taken', path, form, entry, by: a.issuer, cid: a.cid };
 }
 
-/** The digest an entry's invocation names: of its wrapped key and its sealed body. */
-export function entryDigest(box: string, body: string): string {
-  return b4a.toString(sha256(b4a.from(`${box}\0${body}`)), 'hex');
-}
-
-/** A new sealing key for a form, its seed sealed under `under` (the key covering the table's path). */
+/** A new sealing key for a form, its seed sealed under `under` (the key of the table's editors). */
 export function newSealer(random: (n: number) => Uint8Array, under: { ref: KeyRef; key: Uint8Array }): FormSealer {
   const seed = random(32);
   return { did: didFromSeed(seed), under: under.ref, box: b4a.toString(seal(seed, under.key), 'base64') };
@@ -229,7 +236,7 @@ export function newSealer(random: (n: number) => Uint8Array, under: { ref: KeyRe
 
 /** A form's sealing secret key, opened with this device's keys, or null when it doesn't hold the key it is sealed under. */
 export function openSealer(sealer: FormSealer, ring: Keyring): Uint8Array | null {
-  const parent = ring.get(sealer.under);
+  const parent = ring.get(sealer.under) ?? ring.named(sealer.under.id);
   if (parent === null) return null;
   try {
     const seed = open(b4a.from(sealer.box, 'base64'), parent);
@@ -240,17 +247,22 @@ export function openSealer(sealer: FormSealer, ring: Keyring): Uint8Array | null
   }
 }
 
-/** An entry sealed for a form: its key wrapped to the sealer, the entry under its key. */
-export function sealEntry(entry: Uint8Array, sealer: Did, random: (n: number) => Uint8Array): { box: string; body: string } {
-  const key = random(32);
-  return { box: b4a.toString(wrap(key, publicKeyFromDid(sealer)), 'base64'), body: b4a.toString(seal(entry, key), 'base64') };
+/** An entry as the values it is kept in: each answer by its question, then what is left of the entry. */
+export function entryValues(entry: Record<string, unknown>): Uint8Array[] {
+  const { values, ...rest } = entry;
+  const answers = typeof values === 'object' && values !== null && !Array.isArray(values) ? Object.entries(values) : null;
+  return [...(answers ?? []).map(([field, to]) => ({ field, to })), { rest: answers === null ? entry : rest }].map((part) => b4a.from(JSON.stringify(part)));
 }
 
-/** An entry opened with the sealer's secret key, or null. */
-export function openEntry(r: Pick<FormEntryRecord, 'box' | 'body'>, secretKey: Uint8Array): Uint8Array | null {
+/** An entry put together from the values it was kept in, with which of them is each question's; null when they aren't one. */
+export function entryOf(parts: readonly Uint8Array[]): { entry: Record<string, unknown>; fields: Array<string | null> } | null {
   try {
-    const key = unwrap(b4a.from(r.box, 'base64'), secretKey);
-    return open(b4a.from(r.body, 'base64'), key);
+    const read = parts.map((p) => JSON.parse(b4a.toString(p)) as { field?: unknown; to?: unknown; rest?: unknown });
+    const rest = read.find((p) => typeof p.rest === 'object' && p.rest !== null)?.rest as Record<string, unknown> | undefined;
+    if (rest === undefined) return null;
+    const fields = read.map((p) => (typeof p.field === 'string' ? p.field : null));
+    const values = Object.fromEntries(read.flatMap((p) => (typeof p.field === 'string' ? [[p.field, p.to]] : [])));
+    return { entry: { ...rest, values }, fields };
   } catch {
     return null;
   }
@@ -293,10 +305,15 @@ export interface OpenedFormEntry {
   /** The member who sent it, and the device it came from. */
   author: Did;
   device: Did;
-  /** When the sender says it was made, epoch ms. */
+  /** The day the sender says it was made, epoch ms. */
   at: number;
   /** The `.table` library's FormEntry, as sent: turn it into a row with `addFormEntry`/`acceptEntry`. */
   value: Record<string, unknown>;
   /** Made after the form closed, by its own account: hold it rather than add it. */
   late: boolean;
+  /**
+   * Where each of its values is, with the question it answers (null for the
+   * rest): what the row made of it replaces, so no second copy is left.
+   */
+  refs: Array<{ field: string | null; ref: ValueRef }>;
 }

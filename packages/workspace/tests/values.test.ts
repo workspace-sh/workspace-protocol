@@ -87,6 +87,7 @@ test('an import’s five hundred values take little of a header, and come back i
     values: [...values, at(BENS_LOG, 3, 2), at(ANNS_LOG, 1)],
     clears: [at(ANNS_LOG, 9_000)],
     replaces: [{ from: at(BENS_LOG, 7), to: at(ANNS_LOG, 0, 16) }],
+    moved: [],
   });
   assert.equal(readValuesHeader(readBlock(sealedEntry('{}', ['a.md']))!.header), null);
   // More than a header holds is refused when it's written, not left for every reader to drop.
@@ -104,7 +105,7 @@ test('a header that doesn’t read says nothing of values', () => {
 
 /** An index, and a log to fold into it: each entry by a writer, on paths, with what it says of values. */
 function log() {
-  const index = new ValueIndex((l) => ({ [ANNS_LOG]: ANNS, [BENS_LOG]: BENS })[l]);
+  const index = new ValueIndex((writer, l) => ({ [ANNS_LOG]: ANNS, [BENS_LOG]: BENS })[l] === writer);
   const say = (by: string, paths: string[], said: Partial<EntryValues>) => {
     const block = sealBlock(b4a.from('{}'), TEST_KEY_REF, TEST_CONTENT_KEY, paths, valuesHeader(said));
     index.add(b4a.concat([b4a.from([0xa1]), b4a.from(by, 'hex'), block]));

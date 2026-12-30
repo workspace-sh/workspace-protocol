@@ -333,7 +333,7 @@ export class RemoteWorkspace {
   }
 
   /** Append an entry to the workspace's data log (sealed under K0_org). */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[]; group?: string; editors?: boolean; values?: readonly ValueRef[] } = {}): Promise<void> {
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[]; group?: string; editors?: boolean; values?: readonly ValueRef[]; clears?: readonly ValueRef[]; replaces?: ReadonlyArray<{ from: ValueRef; to: ValueRef }>; moved?: ReadonlyArray<{ from: string; to: string }> } = {}): Promise<void> {
     await this.rpc({
       method: 'wsWrite',
       handle: this.handle,
@@ -343,6 +343,9 @@ export class RemoteWorkspace {
       ...(opts.group !== undefined ? { group: opts.group } : {}),
       ...(opts.editors ? { editors: true } : {}),
       ...(opts.values?.length ? { values: [...opts.values] } : {}),
+      ...(opts.clears?.length ? { clears: [...opts.clears] } : {}),
+      ...(opts.replaces?.length ? { replaces: [...opts.replaces] } : {}),
+      ...(opts.moved?.length ? { moved: [...opts.moved] } : {}),
     });
   }
 
@@ -723,7 +726,7 @@ export class RemoteWorkspace {
   /** How each of these stands on this device, in order. Never waits for one: `onValues` says when one comes. */
   async readValues(refs: readonly ValueRef[]): Promise<ValueState[]> {
     const { values } = (await this.rpc({ method: 'wsValues', handle: this.handle, op: 'read', refs: [...refs] })) as WsValuesResult;
-    return values!.map((v) => (v.state === 'here' ? { state: v.state, bytes: base64ToBytes(v.b64) } : v));
+    return values!.map((v) => (v.state === 'here' ? { state: v.state, bytes: base64ToBytes(v.b64), for: v.for } : v));
   }
 
   /** Erase values from every device, for good, with whatever they were sealed again as. From someone who edits their path. */

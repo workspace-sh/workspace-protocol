@@ -191,9 +191,10 @@ test('a value sealed again stays where it was until the new one is there, so it 
   assert.deepEqual(await filesHolding(owner, sealed), [], 'gone at once where both are');
   off = meetLogOnly(owner, bob);
   await until('Bob to hear of it', () => bob.ws.length === owner.ws.length);
-  await until('it to read as the new one', async () => (await how(bob, ref)) === '(waiting)');
+  await until('the new one to be waited for', () => bob.ws.status().missingValues === 1);
+  // What he has is read until it comes, and nobody finds the value gone meanwhile.
+  assert.deepEqual((await bob.ws.readValues([ref])).map((v) => v.state === 'here' && [new TextDecoder().decode(v.bytes), v.for]), [[SECRET, 'readers']]);
   assert.notDeepEqual(await filesHolding(bob, sealed), [], 'the old one is still here');
-  assert.equal(bob.ws.status().missingValues, 1);
   await off();
   // A newcomer who meets Bob then isn't given the old one, nor told it is here.
   const other = meet(bob, cara);
@@ -201,11 +202,28 @@ test('a value sealed again stays where it was until the new one is there, so it 
   await until('Cara to know', async () => (await how(cara, ref)) === '(waiting)');
   await other();
   off = meet(owner, bob);
-  await until('Bob to have the new one', async () => (await how(bob, ref)) === SECRET);
+  await until('Bob to have the new one', async () => (await bob.ws.readValues([ref])).every((v) => v.state === 'here' && v.for === 'editors'));
   await until('and to let go of the old', async () => (await filesHolding(bob, sealed)).length === 0);
   await off();
   await cara.ws.close();
   assert.deepEqual(await filesHolding(cara, sealed), []);
+});
+
+test('a value sealed again for someone who couldn’t open it is waited for, not said to be locked', async (t) => {
+  const w = await team(t);
+  const { owner } = w;
+  const vera = await w.join('vera', 'viewer');
+  let off = meet(owner, vera);
+  const [held] = await owner.ws.putValues([text(SECRET)], { path: 'People.table', for: 'editors' });
+  await owner.ws.write(text('{}'), { paths: ['People.table'], values: [held!] });
+  await until('her to have it', async () => (await how(vera, held!)) === '(locked)');
+  await off();
+  await owner.ws.sealValuesAgain([held!], { for: 'readers' });
+  off = meetLogOnly(owner, vera);
+  await until('her to hear of it', async () => (await how(vera, held!)) === '(waiting)');
+  await off();
+  meet(owner, vera);
+  await until('it to come', async () => (await how(vera, held!)) === SECRET);
 });
 
 test('a folder copied to a device that meets nobody opens with its values, and an erased one put back in it goes again', async (t) => {

@@ -1088,7 +1088,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
             v.t === 'form'
               ? checkFormPublish(a, rankOn(a.args.path), records, RANK.manager)
               : v.t === 'form-entry'
-                ? checkFormEntry(a, state, records, v)
+                ? checkFormEntry(a, state, records)
                 : checkFormTaken(a, rankOn(a.args.path), records, RANK.editor);
           if (r === null) continue;
           if (node.optimistic) await host.ackWriter(node.from);

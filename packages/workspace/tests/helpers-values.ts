@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { didFromSeed, type CreateRuntimeOptions, type Did, type ValuesLog, type ValuesStore } from '@workspace.sh/p2p-runtime';
 import { NodeRuntime } from '@workspace.sh/p2p-runtime/node';
 
+import { readBundleFolder, writeBundleFolder, type Envelope } from '@workspace.sh/portable-bootstrap';
+
 import type { Role } from '../src/base.ts';
 import { Workspace, type ValueRef, type ValueState } from '../src/index.ts';
 
@@ -58,9 +60,17 @@ export async function team(t: TestContext) {
     root,
     owner,
     keep,
-    async join(name: string, role: Role): Promise<Device> {
+    /** `path`: admitted to that folder or file alone. */
+    async join(name: string, role: Role, path?: string): Promise<Device> {
       const seed = new Uint8Array(32).fill(100 + ++n);
-      await owner.ws.invite(didFromSeed(seed), role);
+      const did = didFromSeed(seed);
+      if (path !== undefined) {
+        const envelope = await (owner.ws as unknown as { admitToPathByInvite(did: Did, how: object, path: string, role: Role): Promise<Envelope> }).admitToPathByInvite(did, { via: 'share' }, path, role);
+        const bundle = await readBundleFolder(owner.folder);
+        await writeBundleFolder({ ...bundle, envelopes: [envelope] }, join(root, name));
+        return keep(await openDevice({ seed, folder: join(root, name) }));
+      }
+      await owner.ws.invite(did, role);
       // Only what a grant and the workspace's own files bring: the log and the values come from a peer.
       for (const part of ['manifest.json', 'attestation.json', 'envelopes']) await cp(join(owner.folder, '.workspace', part), join(root, name, '.workspace', part), { recursive: true });
       return keep(await openDevice({ seed, folder: join(root, name) }));

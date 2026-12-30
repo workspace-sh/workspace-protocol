@@ -43,15 +43,15 @@ import { appendKey, appendManaging, asFolder, boxedTo, keyRecords, signedOrSelf 
 import { idOfLinkId, linkIdOf } from './link-id.ts';
 import {
   closesOf,
-  entryDigest,
   formKey,
   formsIn,
   maySend,
   newSealer,
   onePerMember,
-  openEntry,
   openSealer,
-  sealEntry,
+  dayOf,
+  entryOf,
+  entryValues,
   ENTRY_ID,
   FORM_PUBLISH,
   FORM_SUBMIT,
@@ -539,6 +539,18 @@ type ChangeListener = () => void;
 /** Where this workspace's swarm announce stands. */
 export type AnnounceState = 'pending' | 'announced' | 'failed' | 'local-only';
 
+/** What an entry is sealed for, and what it says of values: see `Workspace.write`. */
+export interface WriteOptions {
+  paths?: readonly string[];
+  readers?: readonly Did[];
+  group?: string;
+  editors?: boolean;
+  values?: readonly ValueRef[];
+  clears?: readonly ValueRef[];
+  replaces?: ReadonlyArray<{ from: ValueRef; to: ValueRef }>;
+  moved?: ReadonlyArray<{ from: string; to: string }>;
+}
+
 /** What one `syncOnce` did. Defined with the IPC surface, so the apps' hosts need not load the engine for it. */
 export type WorkspaceSyncResult = WsSyncResult;
 
@@ -890,14 +902,14 @@ async function openWorkspaceLogs(
     keyDeliveryLog,
     blobLog: blobLog === null ? null : encryptedLog(blobLog, k0),
     manifestBlobKey: logs.blobs ?? null,
-    values: logs.values === undefined ? null : await openValues(runtime, base, folder, k0, logs.values),
+    values: logs.values === undefined ? null : await openValues(runtime, base, folder, k0, manifest.rootDid, logs.values),
   };
 }
 
 /** The values the base points to (values.ts), on a runtime that keeps them. `creators`: the log the manifest names. */
-async function openValues(runtime: P2PRuntime, base: MultiLog, folder: string, k0: Uint8Array, creators?: LogKey): Promise<Values | null> {
+async function openValues(runtime: P2PRuntime, base: MultiLog, folder: string, k0: Uint8Array, rootDid: Did, creators?: LogKey): Promise<Values | null> {
   if (!runtime.openValues) return null;
-  return Values.open({ base, openValues: (opts) => runtime.openValues!(base.key, opts), folder, k0, creators });
+  return Values.open({ base, openValues: (opts) => runtime.openValues!(base.key, opts), folder, k0, rootDid, creators });
 }
 
 /**
@@ -1720,7 +1732,7 @@ export class Workspace {
     baseKey = base.key;
     const keyDeliveryLog = await runtime.createLog();
     const rawBlobLog = await runtime.createLog();
-    const values = await openValues(runtime, base, opts.folder, k0);
+    const values = await openValues(runtime, base, opts.folder, k0, rootDid);
     // Read who has been revoked before this workspace can answer for itself.
     // Awaited rather than left running: an admin's own device should know who
     // it removed before it will say whether a peer is a member.
@@ -2996,7 +3008,28 @@ export class Workspace {
     if (!this.closed) await this.giveRootKeys(state);
     if (!this.closed) await this.giveGroupKeys(state);
     if (!this.closed) await this.giveEditorsKeys(state);
+    if (!this.closed) await this.renewSealers(state);
     if (!this.closed) await this.giveLinkHosts(state);
+  }
+
+  /**
+   * Publish again each form whose sealing key an editor who has left still
+   * holds, from a device that manages its table: until one does, what members
+   * send to it is wrapped to a key that person can open.
+   */
+  private async renewSealers(state: Membership): Promise<void> {
+    const records = await this.formRecords();
+    const me = this.root ? this.rootDid : this.did;
+    for (const form of formsIn(records).values()) {
+      if (form.t !== 'form' || this.closed) continue;
+      const manages = this.root !== null || pathRank(state, this.rootDid, me, form.path) >= RANK.manager;
+      const old = form.sealer.under.epoch < editorsEpoch(records, form.path) || editorLeft(records, state, this.rootDid, form.path);
+      if (!manages || !old || !this.myTurnToGive(state, records, form.sealer.under.id, `form:${form.path}`)) continue;
+      await this.publishForm({ path: form.path, form: form.form, definition: form.definition, senders: form.senders }).catch((e: unknown) => {
+        // eslint-disable-next-line no-console
+        console.warn(`[workspace] could not give a form its new key: ${e instanceof Error ? e.message : String(e)}`);
+      });
+    }
   }
 
   /** Give each path's editors' keys to whoever edits there and lacks one: someone made an editor opens what was waiting. */
@@ -3949,14 +3982,13 @@ export class Workspace {
    * Publish one of a table's form views, or publish it again with what has
    * changed: its definition (the `.table` library's FormDefinition) and who
    * may send. From someone who manages the table's path. A form already
-   * published keeps its sealing key while the key covering the table stays
-   * the same, and gets a new one after it moves on.
+   * published keeps its sealing key while the table's editors' key stays the
+   * same, and gets a new one after it moves on.
    */
   async publishForm(input: { path: string; form: string; definition: Record<string, unknown>; senders: FormSenders }): Promise<void> {
     const actor = await this.actor();
-    const covering = await keyForWrite(actor, [input.path]);
+    const covering = await editorsKey(actor, input.path);
     this.ring = null;
-    if (covering === null) throw new Error(NO_CONTENT_KEY_YET);
     const before = await this.formRecords();
     const now = formsIn(before).get(formKey(input.path, input.form));
     const same = now?.t === 'form' && now.sealer.under.id === covering.ref.id && now.sealer.under.epoch === covering.ref.epoch;
@@ -4031,23 +4063,30 @@ export class Workspace {
     if (now?.t !== 'form') throw new Error('that form isn’t open for entries');
     if (!maySend(membership(records), now.senders, this.did)) throw new Error('this form doesn’t take entries from you');
     const actor = await this.actor();
-    const sealed = sealEntry(b4a.from(JSON.stringify(input.entry)), now.sealer.did, randomBytesOf);
-    const args = { path: input.path, form: input.form, entry: id, digest: entryDigest(sealed.box, sealed.body), sealer: now.sealer.did, at };
+    // Each answer a value of its own, in this device's values log: the record says where, and nothing of what.
+    const refs = await this.putValues(entryValues(input.entry), { path: input.path, for: { to: [now.sealer.did] } });
+    const args = { path: input.path, form: input.form, entry: id, values: runsOf(refs), sealer: now.sealer.did, at: dayOf(at) };
     const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, FORM_SUBMIT, args);
-    await appendManaging(this.base, { t: 'form-entry', ucan, ...(self ? { self } : {}), ...sealed });
+    await appendManaging(this.base, { t: 'form-entry', ucan, ...(self ? { self } : {}) });
     await this.base.update();
-    const kept = (await this.formRecords()).some((r) => r.t === 'form-entry' && r.path === input.path && r.form === input.form && r.entry === id);
-    if (!kept) throw new Error('the workspace didn’t take that entry: the form may be closed, or take one entry each');
+    const kept = (await this.formRecords()).some((r) => r.t === 'form-entry' && r.path === input.path && r.form === input.form && r.entry === id && JSON.stringify(r.values) === JSON.stringify(args.values));
+    if (!kept) {
+      await this.requireValues().forget(refs);
+      throw new Error('the workspace didn’t take that entry: the form may be closed, or take one entry each');
+    }
     return { entry: id };
   }
 
   /**
    * The entries sent to the forms on `path` that no device has made a row of
-   * yet, opened: for a device that reads the table. Entries it can't open are
-   * left out.
+   * yet, opened: for a device that edits the table. Entries it can't open are
+   * left out, and so are those whose answers haven't all arrived: `onValues`
+   * says when they have.
    */
   async formEntries(path: string): Promise<OpenedFormEntry[]> {
     await this.base.update();
+    if (this.values === null) return [];
+    await this.values.follow();
     const records = (await this.formRecords()) as readonly FormsRecord[];
     const ring = await this.keyring();
     const taken = new Set(records.filter((r) => r.t === 'form-taken' && r.path === path).map((r) => formKey(r.form, (r as { entry: string }).entry)));
@@ -4063,18 +4102,15 @@ export class Workspace {
     const out: OpenedFormEntry[] = [];
     for (const r of records) {
       if (r.t !== 'form-entry' || r.path !== path || taken.has(formKey(r.form, r.entry))) continue;
-      const secret = secretOf(r);
-      const bytes = secret === null ? null : openEntry(r, secret);
-      if (bytes === null) continue;
-      let value: Record<string, unknown>;
-      try {
-        value = JSON.parse(b4a.toString(bytes)) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
+      const secretKey = secretOf(r);
+      const refs = readRuns(r.values);
+      if (secretKey === null || refs === null) continue;
+      const parts = await Promise.all(refs.map((ref) => this.values!.read(ref, ring, [{ did: r.sealer, secretKey }])));
+      const read = parts.every((p) => p.state === 'here') ? entryOf(parts.map((p) => (p as { bytes: Uint8Array }).bytes)) : null;
+      if (read === null) continue;
       const form = current.get(formKey(path, r.form));
       const closes = form?.t === 'form' ? closesOf(form.definition) : null;
-      out.push({ path, form: r.form, entry: r.entry, author: r.author, device: r.device, at: r.at, value, late: closes !== null && r.at > closes });
+      out.push({ path, form: r.form, entry: r.entry, author: r.author, device: r.device, at: r.at, value: read.entry, late: closes !== null && r.at > closes, refs: refs.map((ref, i) => ({ field: read.fields[i]!, ref })) });
     }
     return out;
   }
@@ -4106,11 +4142,31 @@ export class Workspace {
    *
    * `values` are the values it brings (`putValues`): no other device asks for
    * one, or has it, until an entry says so. An entry that brings any names
-   * their path.
+   * their path. `clears` erases values, and `replaces` ends some that this
+   * entry's `values` stand for now, as `clearValues` and `sealValuesAgain` do
+   * with an entry of their own. `moved`: the tables and folders this entry
+   * moves, so that their values go with them.
    */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string; editors?: boolean; values?: readonly ValueRef[] } = {}): Promise<void> {
-    if (opts.values?.length && !opts.paths?.length) throw new Error('an entry that brings values names the path they are on');
-    await this.append(entry, opts, valuesHeader({ values: opts.values ?? [] }));
+  async write(entry: Uint8Array, opts: WriteOptions = {}): Promise<void> {
+    const { values = [], clears = [], replaces = [], moved = [] } = opts;
+    if (values.length > 0 && !opts.paths?.length) throw new Error('an entry that brings values names the path they are on');
+    if (clears.length + replaces.length === 0) return this.append(entry, opts, valuesHeader({ values, moved }));
+    const { paths, latest } = await this.ending([...clears, ...replaces.map((r) => r.from)], opts.paths);
+    await this.append(entry, { ...opts, paths }, valuesHeader({ values, clears, replaces: replaces.map((r) => ({ from: latest(r.from), to: r.to })), moved }));
+  }
+
+  /** What an entry that ends these values has to name: every path they are on. And each as it was last sealed. */
+  private async ending(ended: readonly ValueRef[], also: readonly string[] = []): Promise<{ paths: string[]; latest(ref: ValueRef): ValueRef }> {
+    const values = this.requireValues();
+    if (!this.writable) throw new Error(NOT_YET_A_WRITER);
+    await values.follow();
+    const paths = new Set(also);
+    for (const ref of ended) {
+      const on = values.pathsOf(ref);
+      if (on === null) throw new Error('no entry has brought that value yet');
+      for (const p of on) paths.add(p);
+    }
+    return { paths: [...paths], latest: (ref) => values.latest(ref) ?? ref };
   }
 
   private async append(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string; editors?: boolean }, more: Record<string, unknown>): Promise<void> {
@@ -4617,33 +4673,27 @@ export class Workspace {
   async sealValuesAgain(refs: readonly ValueRef[], opts: { for: ValueReaders; path?: string; entry?: Uint8Array }): Promise<ValueRef[]> {
     if (refs.length === 0) return [];
     const values = this.requireValues();
-    const contents: Uint8Array[] = [];
-    const from: ValueRef[] = [];
-    for (const [i, now] of (await this.readValues(refs)).entries()) {
-      if (now.state !== 'here') throw new Error(`a value to be sealed again is ${now.state}`);
-      contents.push(now.bytes);
-      from.push(values.latest(refs[i]!) ?? refs[i]!);
-    }
+    await values.follow();
+    const from = refs.map((ref) => values.latest(ref) ?? ref);
     const path = opts.path ?? values.pathsOf(from[0]!)?.[0];
     if (path === undefined) throw new Error('no entry has brought that value yet');
-    const to = await this.putValues(contents, { path, for: opts.for });
+    const to: ValueRef[] = [];
+    // One at a time: a file is many, and not all of it in memory at once.
+    for (const ref of from) {
+      const [now] = await this.readValues([ref]);
+      if (now!.state !== 'here') throw new Error(`a value to be sealed again is ${now!.state}`);
+      to.push(...(await this.putValues([now!.bytes], { path, for: opts.for })));
+    }
     await this.endValues(from, { values: to, replaces: from.map((f, i) => ({ from: f, to: to[i]! })) }, [path], opts.entry);
     return to;
   }
 
   /** One entry that ends values, on every path they were brought on. */
   private async endValues(ended: readonly ValueRef[], says: Parameters<typeof valuesHeader>[0], also: readonly string[] = [], entry?: Uint8Array): Promise<void> {
-    const values = this.requireValues();
-    if (!this.writable) throw new Error(NOT_YET_A_WRITER);
-    const paths = new Set(also);
-    for (const ref of ended) {
-      const on = values.pathsOf(ref);
-      if (on === null) throw new Error('no entry has brought that value yet');
-      for (const p of on) paths.add(p);
-    }
-    await this.append(entry ?? VALUES_ENTRY, { paths: [...paths] }, valuesHeader(says));
+    const { paths } = await this.ending(ended, also);
+    await this.append(entry ?? VALUES_ENTRY, { paths }, valuesHeader(says));
     await this.base.update();
-    await values.follow();
+    await this.requireValues().follow();
   }
 
   /** Hear of values as they come, and as they go: what holds one that went lets go of it. */

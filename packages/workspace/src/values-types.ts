@@ -21,7 +21,8 @@ export type ValueReaders =
 
 /** How a value stands on this device. */
 export type ValueState =
-  | { state: 'here'; bytes: Uint8Array }
+  /** `for`: who it is sealed for now, `to` being the holders of some keys. */
+  | { state: 'here'; bytes: Uint8Array; for: 'readers' | 'editors' | 'group' | 'to' }
   /** No peer has brought it yet, or no entry this device has read names it. */
   | { state: 'waiting' }
   /** It is here, and this device holds no key for it. */

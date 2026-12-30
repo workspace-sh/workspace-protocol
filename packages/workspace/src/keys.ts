@@ -188,7 +188,7 @@ export function boxUnder(key: Uint8Array, under: KeyRef, parent: Uint8Array): Ke
 export class Keyring {
   private readonly keys = new Map<string, Map<number, Map<string, Uint8Array>>>();
   private readonly byName = new Map<string, KeyScope>();
-  private readonly ids = new Map<string, Uint8Array>();
+  private readonly ids = new Map<string, { key: Uint8Array; kind: KeyScope['kind'] }>();
 
   /** Every scope this device holds a key for. */
   scopes(): KeyScope[] {
@@ -211,7 +211,12 @@ export class Keyring {
 
   /** A key by its id alone, whichever scope it is held under: the id is a hash of the key, so it is that key and no other. */
   named(id: string): Uint8Array | null {
-    return this.ids.get(id) ?? null;
+    return this.ids.get(id)?.key ?? null;
+  }
+
+  /** Whose key that is: a path's editors', a group's, or everyone's who reads there. */
+  kindOf(id: string): KeyScope['kind'] | null {
+    return this.ids.get(id)?.kind ?? null;
   }
 
   add(ref: KeyRef, key: Uint8Array): void {
@@ -222,7 +227,7 @@ export class Keyring {
     const ids = epochs.get(ref.epoch) ?? new Map<string, Uint8Array>();
     epochs.set(ref.epoch, ids);
     ids.set(ref.id, key);
-    this.ids.set(ref.id, key);
+    this.ids.set(ref.id, { key, kind: ref.scope.kind });
   }
 
   /** Every key held for `scope`, the oldest epoch first. */
@@ -361,7 +366,8 @@ export function openBlock(bytes: Uint8Array, ring: Keyring, selves: ReadonlyArra
       }
     }
   } else {
-    key = ring.get(ref);
+    // Or by its id alone: what was shared has moved, and its keys are held under where it is now.
+    key = ring.get(ref) ?? ring.named(ref.id);
   }
   if (key === null) return null;
   try {

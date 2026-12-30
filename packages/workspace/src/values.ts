@@ -12,6 +12,13 @@
 //   replaces  refs sealed again under another key, and as what. The old one is
 //             cleared once the new one is here, so that it is never lost with
 //             the one device that had it.
+//   moved     tables and folders that are somewhere else now: values brought on
+//             the old path count as brought on the new one from then on, so
+//             whoever edits there can end them.
+//
+// A member's answer to a form is brought by its record in the system view
+// instead (forms.ts): its sender needn't be a writer, and has no entry to say
+// it in.
 //
 // Ending a value takes an edit of every path it was brought on, which `apply`
 // has already checked against the paths in the block's header.
@@ -23,7 +30,8 @@ import b4a from 'b4a';
 import { open, publicKeyFromDid, seal, SEAL_OVERHEAD, unwrap, wrap, type Did, type LogKey, type MultiLog, type ValueRange, type ValuesLog, type ValuesStore } from '@workspace.sh/p2p-runtime';
 
 import { unwrapData, type SystemRecord } from './base.ts';
-import { isDid, MAX_BOXES, readBlock, readBoxes, type BlockHeader, type Keyring, type KeyRef } from './keys.ts';
+import { isDid, isWorkspacePath, MAX_BOXES, pathUnder, readBlock, readBoxes, type BlockHeader, type Keyring, type KeyRef } from './keys.ts';
+import { readRuns, runsOf } from './value-runs.ts';
 import type { ValueRef, ValuesChange, ValueState } from './values-types.ts';
 
 /** The largest value. More than that is several. */
@@ -44,7 +52,6 @@ const BODY = BLOCK - SEAL_OVERHEAD;
 const STEPS = [512, 1024, 2048, BLOCK];
 
 const VALUE = 0xb2;
-const isHex64 = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
 
 /** The length a value is padded to: a size kept after it is erased says little of what it was. */
 export function paddedLength(length: number): number {
@@ -97,8 +104,12 @@ export function openValue(blocks: readonly Uint8Array[], ring: Keyring, selves: 
     const body = 5 + view.getUint32(1);
     const head = JSON.parse(b4a.toString(whole.subarray(5, body))) as { key?: unknown; to?: unknown };
     let key: Uint8Array | null = null;
-    if (typeof head.key === 'string') key = ring.named(head.key);
-    else {
+    let sealed: Extract<ValueState, { state: 'here' }>['for'] = 'to';
+    if (typeof head.key === 'string') {
+      key = ring.named(head.key);
+      const kind = ring.kindOf(head.key);
+      sealed = kind === 'editors' || kind === 'group' ? kind : 'readers';
+    } else {
       for (const b of readBoxes(head.to) ?? []) {
         const self = 'to' in b ? selves.find((s) => s.did === b.to) : undefined;
         if (self) key = unwrap(b4a.from(b.box, 'base64'), self.secretKey);
@@ -108,7 +119,7 @@ export function openValue(blocks: readonly Uint8Array[], ring: Keyring, selves: 
     const inner = open(whole.subarray(body), key);
     const length = new DataView(inner.buffer, inner.byteOffset, inner.byteLength).getUint32(0);
     if (4 + length > inner.byteLength) return { state: 'damaged' };
-    return { state: 'here', bytes: inner.slice(4, 4 + length) };
+    return { state: 'here', bytes: inner.slice(4, 4 + length), for: sealed };
   } catch {
     return { state: 'damaged' };
   }
@@ -118,48 +129,13 @@ export function openValue(blocks: readonly Uint8Array[], ring: Keyring, selves: 
 // In a block's header
 // ---------------------------------------------------------------------------
 
-/** Values one after another in a log, as a header names them: an import's hundreds take little room. */
-interface Run {
-  log: LogKey;
-  first: number;
-  counts: number[];
-}
-
 /** What a block's header says of values. */
 export interface EntryValues {
   values: readonly ValueRef[];
   clears: readonly ValueRef[];
   replaces: ReadonlyArray<{ from: ValueRef; to: ValueRef }>;
-}
-
-function runsOf(refs: readonly ValueRef[]): Run[] {
-  const out: Run[] = [];
-  let next = -1;
-  for (const r of refs) {
-    const last = out[out.length - 1];
-    if (last !== undefined && last.log === r.log && next === r.first) last.counts.push(r.count);
-    else out.push({ log: r.log, first: r.first, counts: [r.count] });
-    next = r.first + r.count;
-  }
-  return out;
-}
-
-function readRuns(v: unknown): ValueRef[] | null {
-  if (v === undefined) return [];
-  if (!Array.isArray(v)) return null;
-  const out: ValueRef[] = [];
-  for (const run of v as unknown[]) {
-    if (typeof run !== 'object' || run === null) return null;
-    const { log, first, counts } = run as Record<string, unknown>;
-    if (!isHex64(log) || !Number.isSafeInteger(first) || (first as number) < 0 || !Array.isArray(counts)) return null;
-    let at = first as number;
-    for (const count of counts as unknown[]) {
-      if (!Number.isSafeInteger(count) || (count as number) < 1 || (count as number) > 1024) return null;
-      out.push({ log, first: at, count: count as number });
-      at += count as number;
-    }
-  }
-  return out;
+  /** Paths, a folder's ending `/`. */
+  moved: ReadonlyArray<{ from: string; to: string }>;
 }
 
 export function valuesHeader(v: Partial<EntryValues>): Record<string, unknown> {
@@ -167,19 +143,22 @@ export function valuesHeader(v: Partial<EntryValues>): Record<string, unknown> {
     ...(v.values?.length ? { values: runsOf(v.values) } : {}),
     ...(v.clears?.length ? { clears: runsOf(v.clears) } : {}),
     ...(v.replaces?.length ? { replaces: { from: runsOf(v.replaces.map((r) => r.from)), to: runsOf(v.replaces.map((r) => r.to)) } } : {}),
+    ...(v.moved?.length ? { moved: v.moved.map(({ from, to }) => ({ from, to })) } : {}),
   };
 }
 
 /** What a header says of values, or null when it says nothing, or nothing that reads. */
 export function readValuesHeader(header: BlockHeader): EntryValues | null {
-  if (header.values === undefined && header.clears === undefined && header.replaces === undefined) return null;
+  if (header.values === undefined && header.clears === undefined && header.replaces === undefined && header.moved === undefined) return null;
   const values = readRuns(header.values);
   const clears = readRuns(header.clears);
   const pairs = (header.replaces ?? {}) as { from?: unknown; to?: unknown };
   const from = readRuns(pairs.from);
   const to = readRuns(pairs.to);
+  const moved = (header.moved ?? []) as Array<{ from?: unknown; to?: unknown } | null>;
   if (values === null || clears === null || from === null || to === null || from.length !== to.length) return null;
-  return { values, clears, replaces: from.map((f, i) => ({ from: f, to: to[i]! })) };
+  if (!Array.isArray(moved) || !moved.every((m) => isWorkspacePath(m?.from) && isWorkspacePath(m?.to))) return null;
+  return { values, clears, replaces: from.map((f, i) => ({ from: f, to: to[i]! })), moved: moved as EntryValues['moved'] };
 }
 
 // ---------------------------------------------------------------------------
@@ -190,6 +169,7 @@ const nameOf = (r: ValueRef): string => `${r.log}/${r.first}+${r.count}`;
 
 interface Known {
   ref: ValueRef;
+  /** Where it is now: what it takes to end it. */
   paths: readonly string[];
   /** The value it is a sealing of, first of all: erasing one erases them all. */
   root: Known;
@@ -203,11 +183,22 @@ export class ValueIndex {
   private readonly blocks: Array<{ by: LogKey; paths: readonly string[]; said: EntryValues } | null> = [];
   private known = new Map<string, Known>();
   private families = new Map<Known, Known[]>();
-  private readonly ownerOf: (log: LogKey) => LogKey | undefined;
+  private readonly owns: (writer: LogKey, log: LogKey) => boolean;
+  /** Members' answers to forms, as the system view has them, brought before any entry. */
+  private answers: ReadonlyArray<{ refs: readonly ValueRef[]; path: string }> = [];
 
-  /** `ownerOf`: the writer whose values log it is. */
-  constructor(ownerOf: (log: LogKey) => LogKey | undefined) {
-    this.ownerOf = ownerOf;
+  /** `owns`: whether a values log is the one of the device that writes to `writer`. */
+  constructor(owns: (writer: LogKey, log: LogKey) => boolean) {
+    this.owns = owns;
+  }
+
+  /** The values members' answers brought, all of them as the log has them now. */
+  setAnswers(answers: ReadonlyArray<{ refs: readonly ValueRef[]; path: string }>): void {
+    const same = (a: { refs: readonly ValueRef[]; path: string }, b: typeof a | undefined) => b !== undefined && a.path === b.path && a.refs.length === b.refs.length && a.refs.every((r, i) => nameOf(r) === nameOf(b.refs[i]!));
+    if (answers.length === this.answers.length && answers.every((a, i) => same(a, this.answers[i]))) return;
+    this.answers = answers;
+    // Entries already read may name one that had not been heard of.
+    this.refold();
   }
 
   /** How many blocks of the view it has taken in. */
@@ -230,21 +221,30 @@ export class ValueIndex {
     if (to >= this.blocks.length) return;
     const dropped = this.blocks.splice(to);
     if (dropped.every((b) => b === null)) return;
+    this.refold();
+  }
+
+  private refold(): void {
     this.known = new Map();
     this.families = new Map();
+    for (const { refs, path } of this.answers) for (const ref of refs) this.bring(ref, [path]);
     for (const block of this.blocks) if (block !== null) this.fold(block);
+  }
+
+  private bring(ref: ValueRef, paths: readonly string[]): boolean {
+    const name = nameOf(ref);
+    if (this.known.has(name)) return false;
+    const made = { ref, paths, by: null, erased: false } as unknown as Known;
+    made.root = made;
+    this.known.set(name, made);
+    this.families.set(made, [made]);
+    return true;
   }
 
   private fold({ by, paths, said }: NonNullable<(typeof this.blocks)[number]>): void {
     const brought = new Set<string>();
     for (const ref of said.values) {
-      const name = nameOf(ref);
-      if (paths.length === 0 || this.known.has(name) || this.ownerOf(ref.log) !== by) continue;
-      const made = { ref, paths, by: null, erased: false } as unknown as Known;
-      made.root = made;
-      this.known.set(name, made);
-      this.families.set(made, [made]);
-      brought.add(name);
+      if (paths.length > 0 && this.owns(by, ref.log) && this.bring(ref, paths)) brought.add(nameOf(ref));
     }
     const mayEnd = (k: Known | undefined): k is Known => k !== undefined && k.paths.every((p) => paths.includes(p));
     for (const { from: old, to } of said.replaces) {
@@ -263,6 +263,14 @@ export class ValueIndex {
     for (const ref of said.clears) {
       const k = this.known.get(nameOf(ref));
       if (mayEnd(k)) for (const each of this.families.get(k.root)!) each.erased = true;
+    }
+    // `apply` kept the entry, so its writer may edit every path it names (none: all of them). It moves nothing else.
+    const names = (path: string) => paths.length === 0 || paths.some((p) => pathUnder(path, p));
+    for (const { from, to } of said.moved) {
+      if (!names(from) || !names(to) || from.endsWith('/') !== to.endsWith('/')) continue;
+      for (const k of this.known.values()) {
+        if (k.paths.some((p) => pathUnder(p, from))) k.paths = k.paths.map((p) => (pathUnder(p, from) ? to + p.slice(from.length) : p));
+      }
     }
   }
 
@@ -319,11 +327,14 @@ export class Values {
   private readonly store: ValuesStore;
   private readonly k0: Uint8Array;
   private readonly creators: LogKey | undefined;
+  private readonly rootDid: Did;
   /** This device's own. */
   readonly own: ValuesLog;
 
   private readonly index: ValueIndex;
-  private readonly owners = new Map<LogKey, LogKey>();
+  /** The device each values log is, and the device that writes to each writer key. */
+  private readonly owners = new Map<LogKey, Did>();
+  private readonly writers = new Map<LogKey, Did>();
   /** How much of the system view said who owns which log, and whether that was all of it. */
   private ownersRead: { length: number; rewrites: number; all: boolean } | null = null;
   private rewrites = 0;
@@ -353,14 +364,15 @@ export class Values {
   private readonly offBase: Array<() => void>;
   private closed = false;
 
-  private constructor(args: { base: MultiLog; store: ValuesStore; own: ValuesLog; k0: Uint8Array; creators: LogKey | undefined }) {
+  private constructor(args: { base: MultiLog; store: ValuesStore; own: ValuesLog; k0: Uint8Array; creators: LogKey | undefined; rootDid: Did }) {
     this.base = args.base;
     this.store = args.store;
     this.own = args.own;
     this.ownAtOpen = args.own.length;
     this.k0 = args.k0;
     this.creators = args.creators;
-    this.index = new ValueIndex((log) => this.owners.get(log));
+    this.rootDid = args.rootDid;
+    this.index = new ValueIndex((writer, log) => this.owners.has(log) && this.owners.get(log) === this.writers.get(writer));
     this.offBase = [
       this.base.on('truncate', (to) => {
         this.rewrites++;
@@ -381,6 +393,7 @@ export class Values {
     folder: string;
     k0: Uint8Array;
     creators?: LogKey | undefined;
+    rootDid: Did;
   }): Promise<Values> {
     let ready: (values: Values) => void;
     const opened = new Promise<Values>((resolve) => (ready = resolve));
@@ -486,13 +499,27 @@ export class Values {
     const { rewrites } = this;
     if (this.ownersRead?.all && this.ownersRead.length === length && this.ownersRead.rewrites === rewrites) return;
     this.owners.clear();
-    if (this.creators !== undefined) this.owners.set(this.creators, this.base.key);
+    this.writers.clear();
+    // The base's first writer is the Owner's device, which isn't a recorded member: it acts as the root.
+    this.writers.set(this.base.key, this.rootDid);
+    if (this.creators !== undefined) this.owners.set(this.creators, this.rootDid);
+    const answers: Array<{ refs: ValueRef[]; path: string }> = [];
     let at = 0;
     for (; at < length && (await this.holds('system', at)); at++) {
       const r = JSON.parse(b4a.toString(await this.base.getSystem(at))) as SystemRecord;
-      // The first writer to name a log is whose it is: a later one naming it too gains nothing.
-      if (r.t === 'writer' && r.values !== undefined && !this.owners.has(r.values)) this.owners.set(r.values, r.key);
+      // The first device to name a log is whose it is: a later one naming it too gains nothing.
+      if (r.t === 'writer') {
+        this.writers.set(r.key, r.did);
+        if (r.values !== undefined && !this.owners.has(r.values)) this.owners.set(r.values, r.did);
+      } else if (r.t === 'form-entry') {
+        const refs = readRuns(r.values) ?? [];
+        const log = refs[0]?.log;
+        if (log === undefined) continue;
+        if (!this.owners.has(log)) this.owners.set(log, r.device);
+        if (this.owners.get(log) === r.device) answers.push({ refs, path: r.path });
+      }
     }
+    this.index.setAnswers(answers);
     this.ownersRead = { length: at, rewrites, all: at === length };
   }
 
@@ -587,15 +614,33 @@ export class Values {
     });
   }
 
+  /** Let go of values put here that the log didn't take. */
+  async forget(refs: readonly ValueRef[]): Promise<void> {
+    for (const ref of refs) this.unnamed.delete(nameOf(ref));
+    await this.own.clear(refs.filter((r) => this.index.now(r) === null));
+  }
+
   /** How `ref` stands now. Never waits for a peer. */
   async read(ref: ValueRef, ring: Keyring, selves: ReadonlyArray<{ did: Did; secretKey: Uint8Array }>): Promise<ValueState> {
     const now = this.index.now(ref) ?? this.unnamed.get(nameOf(ref)) ?? null;
     if (now === 'erased') return { state: 'erased' };
     if (now === null) return { state: 'waiting' };
-    const log = now.log === this.own.key ? this.own : await this.logOf(now.log);
-    const blocks = await Promise.all(Array.from({ length: now.count }, (_, i) => log.get(now.first + i)));
-    if (blocks.some((b) => b === null)) return { state: 'waiting' };
-    return openValue(blocks as Uint8Array[], ring, selves, this.k0);
+    const blocks = await this.blocksOf(now);
+    if (blocks !== null) return openValue(blocks, ring, selves, this.k0);
+    // Sealed again, and the new one is still on its way: what this device had is not cleared until then, and is read. Not
+    // that it can't open what it had: the new one may be for it.
+    for (const was of this.index.readingAs(now)) {
+      const had = await this.blocksOf(was);
+      const opened = had === null ? null : openValue(had, ring, selves, this.k0);
+      if (opened?.state === 'here') return opened;
+    }
+    return { state: 'waiting' };
+  }
+
+  private async blocksOf(ref: ValueRef): Promise<Uint8Array[] | null> {
+    const log = await this.logOf(ref.log);
+    const blocks = await Promise.all(Array.from({ length: ref.count }, (_, i) => log.get(ref.first + i)));
+    return blocks.some((b) => b === null) ? null : (blocks as Uint8Array[]);
   }
 
   /** The paths `ref` was brought on: what it takes to end it. Null when the log hasn't brought it. */

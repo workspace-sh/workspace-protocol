@@ -41,6 +41,9 @@ function newestOf(records: readonly SystemRecord[], scope: KeyScope): KeyRecord[
   return all.filter((r) => r.epoch === epoch);
 }
 
+/** The newest epoch of the editors' key of `path`, or -1 where there is none. */
+export const editorsEpoch = (records: readonly SystemRecord[], path: string): number => newestOf(records, editorsScope(path))[0]?.epoch ?? -1;
+
 /** Whether someone given the newest editors' key of `path` no longer edits there. */
 export function editorLeft(records: readonly SystemRecord[], state: Membership, rootDid: Did, path: string): boolean {
   return newestOf(records, editorsScope(path)).some((r) =>
