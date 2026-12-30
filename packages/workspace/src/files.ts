@@ -590,6 +590,10 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
         continue;
       }
     }
+    if (ref === undefined && state.held[path] === id && input.erasedIn?.some((table) => path.startsWith(`${table}/`))) {
+      leftovers.set(path, id);
+      continue;
+    }
     if (!host.canWrite) continue;
 
     // The same content, gone from where it was: a move, not a new file.

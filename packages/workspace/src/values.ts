@@ -433,6 +433,12 @@ export class Values {
     if (this.closed) throw new Error('the workspace closed');
   }
 
+  /** Clear everything the log says to; false where some of it is in a folder that can't be written to. */
+  async clearedAll(): Promise<boolean> {
+    await this.follow();
+    return ![...this.logs.values()].some((log) => log.clearing);
+  }
+
   /** Whether the whole of the log, as this device knows it, has been followed. */
   private get level(): boolean {
     return this.ownersRead?.all === true && this.index.length >= this.base.length;

@@ -4198,8 +4198,9 @@ export class Workspace {
     return now === stamp ? null : { stamp: now, erasures };
   }
 
-  /** Say that this device has carried these out. */
+  /** Say that this device has carried these out: refused while a value the log says is over is still in its stores or its folder. */
   async eraseDone(cids: readonly string[]): Promise<void> {
+    if (this.values !== null && !(await this.values.clearedAll())) throw new Error('what was erased is still in this workspace’s folder, which can’t be written to');
     for (let i = 0; i < cids.length; i += MOST_DONE) {
       const actor = await this.actor();
       const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, ERASE_DONE, { of: cids.slice(i, i + MOST_DONE) });

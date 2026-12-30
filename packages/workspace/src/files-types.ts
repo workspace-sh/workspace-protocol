@@ -21,6 +21,11 @@ export interface SyncFilesInput {
    * left out has its attachments let be: neither taken in, fetched nor deleted.
    */
   unpacked?: Record<string, string>;
+  /**
+   * Tables that had an attachment which was erased (values.ts), every other one's name being known. A file in one of
+   * them that this device shared and the log no longer knows is what was erased: it goes, and isn't shared again.
+   */
+  erasedIn?: string[];
 }
 
 export interface SyncFilesResult {
