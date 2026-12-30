@@ -20,7 +20,14 @@ fn a_c_program_calls_the_engine() {
         .arg("-I")
         .arg(here.join("include"))
         .arg(lib.join("libworkspace_actions_ffi.a"))
-        .args(["-lpthread", "-ldl", "-lm", "-o"])
+        .args(["-lpthread", "-ldl", "-lm"])
+        // What checking a certificate needs from Apple's own libraries.
+        .args(if cfg!(target_vendor = "apple") {
+            ["-framework", "Security", "-framework", "CoreFoundation"].as_slice()
+        } else {
+            &[]
+        })
+        .arg("-o")
         .arg(&out)
         .status();
     let Ok(status) = built else {
