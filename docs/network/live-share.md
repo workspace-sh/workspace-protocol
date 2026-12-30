@@ -431,9 +431,15 @@ delegation from the link's key to the key this connection proved, saying
 exactly the command and policy above. Anything else is refused before its
 policy is read.
 
-**Each answer has its own signer.** The application is given the visitor's DID
-with the answer. A page that keeps its key can show later that it is the same
-visitor, which is what changing or deleting an answer will need.
+**Each answer has its own signer, and is named by it.** An answer's `entry` is
+the first 130 bits of the SHA-256 of `workspace.sh form answer id v1`, a zero
+byte and the visitor's public key, in 26 characters of z-base-32, as any row's
+id is written (`answerIdOf`). The member refuses an answer under any other id,
+so nobody can send one under an id that is somebody else's. Whoever keeps the
+key can show later that the answer is theirs, to see it or have it erased:
+from the id alone, with nothing more kept about them, and after the answer has
+gone. A page makes a new key for each answer (`newAnswer`), and keeps it from
+the first try to the last.
 
 **A device doesn't take its own answer.** A member can answer a form through
 its link, so that the answer is anonymous. The relay may give it the very
@@ -638,8 +644,7 @@ members'. It then gets two events, each answered once:
 Two members can be asked to add the same entry, when a visitor's first try was
 saved and its answer lost. So a row made from an answer is named by its
 `entryId` and by nothing made up on the device, and two devices then write the
-same row. An entry that is there but came from another visitor is `invalid`,
-not `already`.
+same row. One visitor's `entryId` can't be another's.
 
 A rename reported with `wsShareMoved` is recorded for form links, so every
 member follows it.

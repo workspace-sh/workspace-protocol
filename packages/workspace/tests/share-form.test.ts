@@ -38,11 +38,12 @@ import {
 } from '../src/share/form-grant.ts';
 import { checkGuestRequest, guestRequest, issueGuestGrant } from '../src/share/grant.ts';
 import { KNOWN_RELAYS, connect, decodeFormLink, decodeShareLink, encodeFormLink, formMeetOf, isFormLink, shareUrl } from '../src/share/index.ts';
-import { publicKeyFromDid } from '@workspace.sh/p2p-runtime';
+import { answerIdOf } from '../src/share/answer.ts';
+import { keyPairFromSeed, publicKeyFromDid } from '@workspace.sh/p2p-runtime';
 
 const seed = (n: number) => new Uint8Array(32).fill(n);
 const SHARE = 's1';
-const ENTRY = 'entry-0123456789';
+
 const ANSWER = new Uint8Array([1, 2, 3]);
 const policy: Policy = [['==', '.share', SHARE]];
 
@@ -62,6 +63,8 @@ async function setup(over: { expiresAt?: number | null; cmds?: string[] } = {}) 
   return { root: host, ws: root, member, link, membership, grant, record, guestSeed: seed(3) };
 }
 
+/** The answer the visitors here send: named by their key. */
+const ENTRY = answerIdOf(keyPairFromSeed(seed(7)).publicKey);
 const visitorOf = (s: { grant: Uint8Array; guestSeed: Uint8Array }, n = 7) => asVisitor({ grant: s.grant, guestSeed: s.guestSeed, visitorSeed: seed(n), share: SHARE });
 
 /** An invocation put together by hand, as someone with the link and their own code could. */
@@ -109,7 +112,7 @@ test('the link’s key asks for the questions, a visitor’s adds, and not the o
   assert.deepEqual(await checker.hello(helloOf(link), link.key.did()), { ok: true, op: 'form' });
   assert.deepEqual(await checker.hello(helloOf(visitor), visitor.key.did()), { ok: true, op: 'add' });
   assert.deepEqual(await checker.form(await formRequest(link, SHARE), link.key.did()), { ok: true });
-  assert.deepEqual(await checker.add(await addRequest(visitor, SHARE, ENTRY, ANSWER), visitor.key.did(), ANSWER), { ok: true, entry: ENTRY });
+  assert.deepEqual(await checker.add(await addRequest(visitor, SHARE, ANSWER), visitor.key.did(), ANSWER), { ok: true, entry: ENTRY });
 
   // The link's key holds the command to add, but everybody has that key: an answer needs its own signer.
   const own = (await readChains(s.grant)).find((c) => c.at(-1)!.cmd === SHARE_ADD)!;
@@ -133,7 +136,7 @@ test('refused: a visitor’s delegation used by another key, widened, or passed 
   };
 
   // Copied off the wire: the request and its chain name the visitor, not whoever is connected.
-  await refused('reused', { key: thief, chain: visitor.chain }, await addRequest(visitor, SHARE, ENTRY, ANSWER));
+  await refused('reused', { key: thief, chain: visitor.chain }, await addRequest(visitor, SHARE, ANSWER));
 
   const above = visitor.chain.slice(0, -1);
   const hop = async (key: Principal, over: { cmd?: string; policy?: Policy }) =>
@@ -170,21 +173,22 @@ test('refused: other bytes than were signed, another share, an unreadable entry,
     const said = await checker.add(container, peer, bytes);
     return said.ok ? 'ok' : `${said.reason}: ${said.error}`;
   };
-  assert.match(await why(await addRequest(visitor, SHARE, ENTRY, ANSWER), new Uint8Array([1, 2, 4])), /refused: the answer is not the one/);
+  assert.match(await why(await addRequest(visitor, SHARE, ANSWER), new Uint8Array([1, 2, 4])), /refused: the answer is not the one/);
   assert.match(await why(await forged(visitor.key, visitor.chain, { share: SHARE, entry: ENTRY })), /refused/);
   assert.match(await why(await forged(visitor.key, visitor.chain, { share: SHARE, entry: ENTRY, digest, path: 'x.table' })), /refused: not the arguments/);
   for (const entry of ['short', '../../../etc/passwd', 'x'.repeat(65), 7, 'a b c d e f g h i j']) {
     assert.match(await why(await forged(visitor.key, visitor.chain, { share: SHARE, entry, digest })), /refused: the entry/, String(entry));
   }
-  await assert.rejects(addRequest(visitor, 's2', ENTRY, ANSWER), /invalid arguments/i, 'the library won’t sign one for another share');
+  assert.match(await why(await forged(visitor.key, visitor.chain, { share: SHARE, entry: answerIdOf(keyPairFromSeed(seed(8)).publicKey), digest })), /refused: the entry’s id is not its signer’s/, 'somebody else’s');
+  await assert.rejects(addRequest(visitor, 's2', ANSWER), /invalid arguments/i, 'the library won’t sign one for another share');
   const other = await formChecker({ ...s.record, share: 's2' });
-  assert.equal((await other.add(await addRequest(visitor, SHARE, ENTRY, ANSWER), peer, ANSWER)).ok, false);
+  assert.equal((await other.add(await addRequest(visitor, SHARE, ANSWER), peer, ANSWER)).ok, false);
 
-  const once = await addRequest(visitor, SHARE, ENTRY, ANSWER);
+  const once = await addRequest(visitor, SHARE, ANSWER);
   assert.equal(await why(once), 'ok');
   assert.match(await why(once), /^refused/);
   // Trying again is a new invocation of the same entry: the application knows it has it.
-  assert.equal(await why(await addRequest(visitor, SHARE, ENTRY, ANSWER)), 'ok');
+  assert.equal(await why(await addRequest(visitor, SHARE, ANSWER)), 'ok');
 });
 
 test('time: the link’s end is "expired", a visitor’s wrong clock is "clock"', async () => {
@@ -196,7 +200,7 @@ test('time: the link’s end is "expired", a visitor’s wrong clock is "clock"'
     const said = await checker.add(await request, visitor.key.did(), ANSWER, at);
     return said.ok ? 'ok' : said.reason;
   };
-  const request = (at?: number) => addRequest(visitor, SHARE, ENTRY, ANSWER, at);
+  const request = (at?: number) => addRequest(visitor, SHARE, ANSWER, at);
   assert.equal(await reason(now, request()), 'ok');
   assert.equal(await reason(now + 3_600_000, request()), 'expired');
   assert.equal(await checker.over(now + 3_600_000), 'expired');
@@ -219,7 +223,7 @@ test('revoked: either of the link key’s two delegations stops all of it', asyn
       const said = await checker.hello(helloOf(asker), asker.key.did());
       if (!said.ok) assert.equal(said.reason, 'revoked');
     }
-    const added = await checker.add(await addRequest(visitor, SHARE, ENTRY, ANSWER), visitor.key.did(), ANSWER);
+    const added = await checker.add(await addRequest(visitor, SHARE, ANSWER), visitor.key.did(), ANSWER);
     if (!added.ok) assert.equal(added.reason, 'revoked');
   }
 });

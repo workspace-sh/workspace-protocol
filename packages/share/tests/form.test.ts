@@ -15,7 +15,7 @@ import { hostedMeetKey, meetAt, type RelaySocket } from '@workspace.sh/p2p-runti
 import { puzzlePayload, solvePuzzle, type PuzzleChallenge } from '@workspace.sh/p2p-runtime/puzzle';
 import { createEnvelope } from '@workspace.sh/portable-bootstrap';
 import { containerDecode, containerEncode, delegate, principalFromSeed, readDelegation, type Did } from '@workspace.sh/ucan-boundary';
-import { connect, decodeFormLink, newEntryId, openForm, type FormAdded, type FormHost, type FormLink, type FormUnavailable } from '@workspace.sh/workspace/share';
+import { connect, decodeFormLink, newAnswer, openForm, type FormAdded, type FormHost, type FormLink, type FormUnavailable } from '@workspace.sh/workspace/share';
 import { addRequest, asLink, asVisitor, formChecker, formRequest, helloOf, SHARE_ADD } from '../../workspace/src/share/form-grant.ts';
 import { FORM_PROTOCOL } from '../../workspace/src/share/form-wire.ts';
 import { SHARE_PROTOCOL, frame, unframe, type Header } from '../../workspace/src/share/wire.ts';
@@ -151,15 +151,19 @@ test('a visitor gets the questions, and adds an answer signed by a key of its ow
   const form = await openForm(`https://example.com/app#share=${made.fragment}`, opts);
   assert.equal(text(form.questions), '{"questions":["Name?"]}');
   const { entry } = await form.add(bytes('{"Name":"Sam"}'));
-  assert.deepEqual([...t.rows], [[entry, { text: '{"Name":"Sam"}', by: form.visitor }]]);
-  assert.notEqual(form.visitor, made.guest, 'not the key everybody holds');
+  assert.deepEqual([...t.rows], [[entry, { text: '{"Name":"Sam"}', by: [...t.rows.values()][0]!.by }]]);
+  assert.notEqual(t.rows.get(entry)!.by, made.guest, 'not the key everybody holds');
   assert.deepEqual(t.asked, [{ op: 'form', path: PATH, view: VIEW }, { op: 'add', path: PATH, view: VIEW }]);
 
-  // The same key again, for a page that keeps it; another one otherwise.
-  const kept = seed(44);
-  const again = [await openForm(made.fragment, { ...opts, visitorSeed: kept }), await openForm(made.fragment, { ...opts, visitorSeed: kept }), await openForm(made.fragment, opts)];
-  assert.equal(again[0]!.visitor, again[1]!.visitor);
-  assert.notEqual(again[0]!.visitor, again[2]!.visitor);
+  // The answer's id is its key's: a page that keeps the key keeps the answer, and one that doesn't has a new one.
+  const kept = newAnswer();
+  assert.match(kept.entry, /^[ybndrfg8ejkmcpqxot1uwisza345h769]{26}$/);
+  const again = await openForm(made.fragment, opts);
+  assert.equal((await again.add(bytes('kept'), { seed: kept.seed })).entry, kept.entry);
+  assert.equal(t.rows.get(kept.entry)!.by, didFromSeed(kept.seed));
+  assert.equal((await again.add(bytes('kept'), { seed: kept.seed })).entry, kept.entry);
+  assert.equal(t.rows.size, 2);
+  assert.notEqual((await again.add(bytes('kept'))).entry, kept.entry);
   serving.stop();
 });
 
@@ -198,16 +202,14 @@ test('an answer whose reply was lost is tried again, and is there once', async (
     cut = false;
     for (const s of sockets) s.close(1000);
   };
-  const { entry } = await form.add(bytes('once'), { timeoutMs: 20_000 });
+  const { seed: key, entry } = newAnswer();
+  await form.add(bytes('once'), { seed: key, timeoutMs: 20_000 });
   assert.deepEqual([...t.rows.keys()], [entry]);
   assert.equal(t.asked.filter((a) => a.op === 'add').length, 2, 'asked twice, with the same entry');
 
-  // Tried again by hand, with the entry it was given.
-  assert.equal((await form.add(bytes('once'), { entry })).entry, entry);
+  // Tried again by hand, with the same key.
+  assert.equal((await form.add(bytes('once'), { seed: key })).entry, entry);
   assert.equal(t.rows.size, 1);
-  // Somebody else can't pass theirs off as it.
-  const other = await openForm(made.fragment, opts);
-  await assert.rejects(other.add(bytes('mine'), { entry }), fails('invalid'));
 });
 
 test('two members serve one link, and an entry sent to both arrives once', async () => {
@@ -216,12 +218,13 @@ test('two members serve one link, and an entry sent to both arrives once', async
   const made = await ann.makeForm({ path: PATH, view: VIEW, expiresAt: null });
   const first = (await ann.serveForm(made))!;
   const form = await openForm(made.fragment, opts);
-  const { entry } = await form.add(bytes('hello'));
+  const { seed: key, entry } = newAnswer();
+  await form.add(bytes('hello'), { seed: key });
   first.stop();
   // Ann is gone; Ben has the record, and serves it.
   const ben = await member(BEN, t.host);
   assert.ok(await ben.serveForm(made));
-  assert.equal((await form.add(bytes('hello'), { entry })).entry, entry);
+  assert.equal((await form.add(bytes('hello'), { seed: key })).entry, entry);
   assert.equal(t.rows.size, 1);
   assert.equal(text((await openForm(made.fragment, opts)).questions), '{"questions":["Name?"]}');
 });
@@ -240,10 +243,10 @@ test('a device leaves an answer it is sending to another, and with no other the 
   await ann.serveForm(made);
 
   // Only the sender's own device is there.
-  const entry = newEntryId();
+  const { seed: key, entry } = newAnswer();
   own.add(entry);
   const form = await openForm(made.fragment, opts);
-  await assert.rejects(form.add(bytes('x'), { entry, timeoutMs: 4_000 }), fails('own'));
+  await assert.rejects(form.add(bytes('x'), { seed: key, timeoutMs: 4_000 }), fails('own'));
   assert.equal(rows.size, 0);
   assert.ok(seen.length > 0 && seen.every((e) => e === entry), 'asked by the answer’s id');
 
@@ -254,11 +257,11 @@ test('a device leaves an answer it is sending to another, and with no other the 
   // Ben's device is there too: every one of Ann's own goes to him, whichever is met first.
   const ben = await member(BEN, on('ben'));
   await ben.serveForm(made);
-  assert.equal((await form.add(bytes('x'), { entry, timeoutMs: 20_000 })).entry, entry);
+  assert.equal((await form.add(bytes('x'), { seed: key, timeoutMs: 20_000 })).entry, entry);
   for (let i = 0; i < 4; i++) {
-    const next = newEntryId();
-    own.add(next);
-    await (await openForm(made.fragment, opts)).add(bytes('x'), { entry: next, timeoutMs: 20_000 });
+    const next = newAnswer();
+    own.add(next.entry);
+    await (await openForm(made.fragment, opts)).add(bytes('x'), { seed: next.seed, timeoutMs: 20_000 });
   }
   for (const id of own) assert.equal(rows.get(id), 'ben');
 });
@@ -333,7 +336,7 @@ test('turned off in the middle of a connection: the log’s revocation stops the
   const visitor = seed(50);
   const one = await letIn(link, visitor);
   const bytesOf = bytes('x');
-  const invocation = await addRequest(one.asker, link.id, newEntryId(), bytesOf);
+  const invocation = await addRequest(one.asker, link.id, bytesOf);
   for (const d of await Promise.all(containerDecode(made.grant).map(readDelegation))) if (d.audience === made.guest) revoked.add(d.cid);
   assert.equal((await ann.formRevocations(made)).length, 2);
   const said = one.next();
@@ -347,11 +350,11 @@ test('one connection takes one request, and a copied one is refused on the next'
   const visitor = seed(51);
   const answer = bytes('mine');
   const one = await letIn(link, visitor);
-  const invocation = await addRequest(one.asker, link.id, newEntryId(), answer);
+  const invocation = await addRequest(one.asker, link.id, answer);
   let said = one.next();
   one.send({ t: 'add', inv: b64(invocation), puzzle: (await one.solved()) }, answer);
   assert.equal((await said)?.header.t, 'added');
-  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), answer)), puzzle: (await one.solved()) }, answer);
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, answer)), puzzle: (await one.solved()) }, answer);
   await wait(200);
   assert.equal(one.heard.length, 2, 'nothing more is answered');
   one.close();
@@ -391,7 +394,9 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
   const { t, link, made, ann } = await published({ online: () => 17 });
   // Other answers are there already, and the host fails with words of its own.
   const before = await openForm(made.fragment, opts);
-  await before.add(bytes('somebody’s private answer'), { entry: 'first-entry-0001' });
+  const first = newAnswer();
+  await before.add(bytes('somebody’s private answer'), { seed: first.seed });
+  t.rows.get(first.entry)!.by = didFromSeed(seed(61)) as Did;
 
   const frames: { header: Header; data: Uint8Array }[] = [];
   const questions = await letIn(link, null);
@@ -403,9 +408,9 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
   await wait(200);
   frames.push(...questions.heard);
   questions.close();
-  const visitor = await letIn(link, seed(60));
+  const visitor = await letIn(link, first.seed);
   said = visitor.next();
-  visitor.send({ t: 'add', inv: b64(await addRequest(visitor.asker, link.id, 'first-entry-0001', bytes('x'))), puzzle: (await visitor.solved()) }, bytes('x'));
+  visitor.send({ t: 'add', inv: b64(await addRequest(visitor.asker, link.id, bytes('x'))), puzzle: (await visitor.solved()) }, bytes('x'));
   await said;
   frames.push(...visitor.heard);
 
@@ -426,7 +431,7 @@ test('what crosses the wire says nothing of the table, the file, the view, or an
   assert.deepEqual(bare, [{ t: 'member' }, { t: 'form' }, { t: 'member' }, { t: 'no', reason: 'invalid' }], 'and not one field more');
   assert.equal(text(frames[1]!.data), '{"questions":["Name?"]}');
   const everything = [...frames.map((f) => `${JSON.stringify(f.header)}\n${text(f.data)}`), made.fragment, ...containerDecode(link.grant!).map((d) => text(d))].join('\n');
-  for (const secret of [PATH, 'Clients', 'Intake', 'Elsewhere', VIEW, 'private answer', 'first-entry', before.visitor]) {
+  for (const secret of [PATH, 'Clients', 'Intake', 'Elsewhere', VIEW, 'private answer', first.entry, didFromSeed(first.seed)]) {
     assert.equal(everything.includes(secret), false, secret);
   }
   assert.equal(t.rows.size, 1);
@@ -450,7 +455,7 @@ test('what the application throws, or takes too long over, is never said', async
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'unavailable' });
   const two = await letIn(link, seed(61));
   said = two.next();
-  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, newEntryId(), bytes('x'))), puzzle: (await two.solved()) }, bytes('x'));
+  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, bytes('x'))), puzzle: (await two.solved()) }, bytes('x'));
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'unavailable' });
 
   failing.form = () => new Promise(() => {});
@@ -536,7 +541,7 @@ test('an answer with no solution to the member’s challenge is refused, and not
   const { t, link } = await published();
   const one = await letIn(link, seed(70));
   const said = one.next();
-  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('x'))) }, bytes('x'));
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, bytes('x'))) }, bytes('x'));
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'puzzle' });
   assert.equal(t.rows.size, 0);
 });
@@ -546,12 +551,12 @@ test('a solution is taken once: sent again on another connection, it is refused'
   const one = await letIn(link, seed(71));
   const proof = (await one.solved());
   let said = one.next();
-  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('a'))), puzzle: proof }, bytes('a'));
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, bytes('a'))), puzzle: proof }, bytes('a'));
   assert.equal((await said)?.header.t, 'added');
   one.close();
   const two = await letIn(link, seed(71));
   said = two.next();
-  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, newEntryId(), bytes('b'))), puzzle: proof }, bytes('b'));
+  two.send({ t: 'add', inv: b64(await addRequest(two.asker, link.id, bytes('b'))), puzzle: proof }, bytes('b'));
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'puzzle' });
   assert.equal(t.rows.size, 1);
 });
@@ -562,7 +567,7 @@ test('a solution to an expired challenge is refused', async () => {
   const proof = (await one.solved());
   await wait(2_100);
   const said = one.next();
-  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('x'))), puzzle: proof }, bytes('x'));
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, bytes('x'))), puzzle: proof }, bytes('x'));
   assert.deepEqual((await said)?.header, { t: 'no', reason: 'puzzle' });
   assert.equal(t.rows.size, 0);
 });
@@ -604,13 +609,13 @@ test('a slow device’s check goes on between tries: the next one waits for it, 
       return puzzlePayload(challenge, (await solvePuzzle(challenge))!);
     },
   });
-  const entry = newEntryId();
+  const { seed: key, entry } = newAnswer();
   const from = Date.now();
   // The member lets the connection go long before the check is done; the try ends with its own time, and says why.
-  await assert.rejects(form.add(bytes('slow'), { entry, timeoutMs: 1_000 }), fails('checking'));
-  await assert.rejects(form.add(bytes('slow'), { entry, timeoutMs: 500 }), fails('checking'));
+  await assert.rejects(form.add(bytes('slow'), { seed: key, timeoutMs: 1_000 }), fails('checking'));
+  await assert.rejects(form.add(bytes('slow'), { seed: key, timeoutMs: 500 }), fails('checking'));
   assert.equal(t.rows.size, 0);
-  await form.add(bytes('slow'), { entry, timeoutMs: 8_000 });
+  await form.add(bytes('slow'), { seed: key, timeoutMs: 8_000 });
   assert.equal(begun, 1);
   assert.ok(Date.now() - from < slow.ms * 2, 'one check’s time, not two');
   assert.deepEqual([...t.rows.keys()], [entry]);
@@ -641,7 +646,7 @@ test('a member that asks for no proof of work (one from before) takes answers as
   // An old page, by hand: no puzzle field at all.
   const one = await letIn(link, seed(73));
   const said = one.next();
-  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, newEntryId(), bytes('old page'))) }, bytes('old page'));
+  one.send({ t: 'add', inv: b64(await addRequest(one.asker, link.id, bytes('old page'))) }, bytes('old page'));
   assert.equal((await said)?.header.t, 'added');
   assert.equal(t.rows.size, 2);
 });
@@ -838,18 +843,18 @@ async function asksMore(over: Partial<SharingOptions> = {}) {
 test('a form that asks for the second proof refuses an answer without it, whatever sent it, and takes one with it', async () => {
   const { t, made } = await asksMore();
   const form = await openForm(made.fragment, opts);
-  const entry = newEntryId();
-  await assert.rejects(form.add(bytes('hello'), { ...opts, entry, solveExtra: false }), fails('extra'));
+  const { seed: key, entry } = newAnswer();
+  await assert.rejects(form.add(bytes('hello'), { ...opts, seed: key, solveExtra: false }), fails('extra'));
   assert.equal(t.rows.size, 0);
   const extra = await solved(await form.extraPuzzle(entry));
-  await form.add(bytes('hello'), { ...opts, entry, extra, solveExtra: false });
+  await form.add(bytes('hello'), { ...opts, seed: key, extra, solveExtra: false });
   assert.equal(t.rows.size, 1);
 });
 
 test('its solution is for one answer: another answer sent with it is refused', async () => {
   const { t, made } = await asksMore();
   const form = await openForm(made.fragment, opts);
-  const extra = await solved(await form.extraPuzzle(newEntryId()));
+  const extra = await solved(await form.extraPuzzle(newAnswer().entry));
   await assert.rejects(form.add(bytes('another'), { ...opts, extra, solveExtra: false }), fails('extra'));
   // Nor is the first proof taken in its place.
   const first = await solved(form.puzzle!);
@@ -860,13 +865,13 @@ test('its solution is for one answer: another answer sent with it is refused', a
 test('a visitor that isn’t a page works it out by itself, and any device serving the link takes it', async () => {
   const { t, made } = await asksMore();
   const form = await openForm(made.fragment, opts);
-  const entry = newEntryId();
+  const { seed: key, entry } = newAnswer();
   const extra = await solved(await form.extraPuzzle(entry));
   // The device that set it goes, and another takes the answer.
   await open.at(-1)!.close();
   const ben = await member(BEN, strict(t), small);
   await ben.serveForm(made);
-  await form.add(bytes('to Ben'), { ...opts, entry, extra, solveExtra: false });
+  await form.add(bytes('to Ben'), { ...opts, seed: key, extra, solveExtra: false });
   await form.add(bytes('by itself'), opts);
   assert.deepEqual([...t.rows.values()].map((r) => r.text).sort(), ['by itself', 'to Ben']);
 });

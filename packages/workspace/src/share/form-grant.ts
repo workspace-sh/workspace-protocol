@@ -14,6 +14,8 @@
 
 import b4a from 'b4a';
 import { sha256 } from '@workspace.sh/p2p-runtime/hash';
+import { publicKeyFromDid } from '@workspace.sh/p2p-runtime/did';
+import { answerIdOf } from './answer.ts';
 import {
   chainFor,
   checkChain,
@@ -152,9 +154,9 @@ export function formRequest(asker: FormAsker, share: string, now?: number): Prom
   return request(asker, SHARE_FORM, { share }, now);
 }
 
-/** Ask to add `bytes` as `entry`. */
-export function addRequest(asker: FormAsker, share: string, entry: string, bytes: Uint8Array, now?: number): Promise<Uint8Array> {
-  return request(asker, SHARE_ADD, { share, entry, digest: sha256(bytes) }, now);
+/** Ask to add `bytes`, as the answer the asker's own key names. */
+export function addRequest(asker: FormAsker, share: string, bytes: Uint8Array, now?: number): Promise<Uint8Array> {
+  return request(asker, SHARE_ADD, { share, entry: answerIdOf(publicKeyFromDid(asker.key.did() as Did)), digest: sha256(bytes) }, now);
 }
 
 /** A form link as a serving member knows it, from the workspace's record. */
@@ -302,6 +304,8 @@ export async function formChecker(
       if (peer === guest || hop?.issuer !== guest || hop.audience !== peer) return refuse('an answer is signed by a key the link delegated to', now);
       if (Object.keys(args).length !== 3) return refuse('not the arguments of this command', now);
       if (typeof args.entry !== 'string' || !ENTRY_ID.test(args.entry)) return refuse('the entry’s id is not readable', now);
+      // Named by the key that signs it: nobody sends one under an id that is somebody else's.
+      if (args.entry !== answerIdOf(publicKeyFromDid(peer))) return refuse('the entry’s id is not its signer’s', now);
       if (!(args.digest instanceof Uint8Array) || !b4a.equals(args.digest, sha256(bytes))) return refuse('the answer is not the one that was signed', now);
       return { ok: true, entry: args.entry };
     },

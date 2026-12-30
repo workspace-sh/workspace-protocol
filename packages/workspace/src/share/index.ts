@@ -22,7 +22,7 @@ export { ShareScope, SharePathError, cleanPath } from './paths.ts';
 export { SHARE_PROTOCOL, CHUNK, MAX_WRITE_BYTES, type Access, type ClosedReason } from './wire.ts';
 export { SHARE_EDIT, SHARE_READ, checkGuestRequest, guestRequest, issueGuestGrant, readGuestGrant } from './grant.ts';
 export { checkMember, memberProof } from './member.ts';
-export { openForm, newEntryId, FormUnavailable, type OpenForm, type OpenFormOptions, type FormUnavailableReason } from './form.ts';
+export { openForm, newAnswer, answerIdOf, FormUnavailable, type OpenForm, type OpenFormOptions, type FormUnavailableReason } from './form.ts';
 export { sayBusy, serveForm, FORM_TIMINGS, type FormTimings, type ServedForm, type ServeFormOptions } from './form-serve.ts';
 export { FORM_PROTOCOL, MAX_CONNECTION_BYTES, MAX_FORM_BYTES, type FormAdded, type FormEntry, type FormHost, type FormReason } from './form-wire.ts';
 export { SHARE_ADD, SHARE_FORM, FormGrantError, formChecker, issueFormGrant, type FormChecker, type FormLinkRecord } from './form-grant.ts';

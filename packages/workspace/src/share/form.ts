@@ -17,7 +17,6 @@
 // First, before anything loads secret-stream: see sodium-browser.ts.
 import './sodium-browser.ts';
 import b4a from 'b4a';
-import sodium from 'sodium-universal';
 import Protomux from 'protomux';
 import c from 'compact-encoding';
 import { meetAt, type RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
@@ -25,13 +24,15 @@ import { didFromPublicKey, keyPairFromSeed } from '@workspace.sh/p2p-runtime/did
 import { isPuzzleChallenge, puzzlePayload, solvePuzzle, type PuzzleChallenge } from '@workspace.sh/p2p-runtime/puzzle';
 import type { Did } from '@workspace.sh/ucan-boundary';
 
-import { ENTRY_ID, addRequest, asLink, asVisitor, formRequest, formRoot, helloOf, type FormAsker } from './form-grant.ts';
+import { answerIdOf, newAnswer } from './answer.ts';
+import { addRequest, asLink, asVisitor, formRequest, formRoot, helloOf, type FormAsker } from './form-grant.ts';
 import { FORM_PROTOCOL, FORM_REASONS, MAX_CONNECTION_BYTES, MAX_FORM_BYTES, type FormReason } from './form-wire.ts';
 import { decodeFormLink, type FormLink } from './link.ts';
 import { frame, unframe, type Header } from './wire.ts';
 
 export { decodeFormLink, isFormLink, ShareLinkError, type FormLink } from './link.ts';
 export { MAX_FORM_BYTES } from './form-wire.ts';
+export { answerIdOf, newAnswer } from './answer.ts';
 
 /**
  * Why a form can't be opened or answered. `offline`: no member was there to
@@ -72,12 +73,6 @@ export interface OpenFormOptions {
   /** How long to look for a member to get the questions from. */
   timeoutMs?: number;
   /**
-   * The visitor's own key, 32 random bytes, for a page that keeps it: what it
-   * signs is the same visitor's from one time to the next. New each time
-   * otherwise.
-   */
-  visitorSeed?: Uint8Array;
-  /**
    * How a page solves a challenge it's given when sending (ALTCHA's widget,
    * in its workers, is quicker than solving here): the widget's payload, or
    * undefined to have it solved here after all.
@@ -97,8 +92,6 @@ export interface OpenFormOptions {
 export interface OpenForm {
   /** The questions, as the application that holds the form made them. */
   readonly questions: Uint8Array;
-  /** Who this visitor is to whoever reads the answers: the key their answer is signed with. */
-  readonly visitor: Did;
   /** When the link stops working, in milliseconds since epoch, or null for never. */
   readonly expiresAt: number | null;
   /**
@@ -110,8 +103,12 @@ export interface OpenForm {
   /**
    * Add an answer. Resolves once a member has saved it, trying again for
    * `timeoutMs` if the connection drops or nobody is there. To try again after
-   * it gives up, pass the same `entry`, so an answer that was saved, and whose
+   * it gives up, pass the same `seed`, so an answer that was saved, and whose
    * reply was lost, isn't added twice.
+   *
+   * `seed` is the answer's own key (`newAnswer`), a new one unless given. The
+   * answer is signed with it and named by it, so whoever keeps it can show
+   * later that the answer is theirs.
    *
    * `puzzle` is the widget's payload for `this.puzzle`: sent when the answer
    * reaches the device that issued it. A member that issued another challenge
@@ -128,20 +125,9 @@ export interface OpenForm {
    * asks for one has it solved here, unless `solveExtra` is false: then this
    * gives up with `extra`, for a page that asks the person first.
    */
-  add(answer: Uint8Array, opts?: { entry?: string; timeoutMs?: number; puzzle?: string | Promise<string | undefined>; extra?: string; solveExtra?: boolean }): Promise<{ entry: string }>;
+  add(answer: Uint8Array, opts?: { seed?: Uint8Array; timeoutMs?: number; puzzle?: string | Promise<string | undefined>; extra?: string; solveExtra?: boolean }): Promise<{ entry: string }>;
   /** The second, harder proof of work, for the answer `entry` alone: any member serving the link takes its solution. */
   extraPuzzle(entry: string, opts?: { timeoutMs?: number }): Promise<PuzzleChallenge>;
-}
-
-const random = (n: number): Uint8Array => {
-  const out = b4a.alloc(n);
-  sodium.randombytes_buf(out);
-  return out as Uint8Array;
-};
-
-/** A new answer's id. */
-export function newEntryId(): string {
-  return b4a.toString(random(16), 'hex');
 }
 
 /** Reasons that may be gone in a moment, or on another member's device. */
@@ -162,8 +148,6 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
     throw new FormUnavailable('unreadable');
   }
   const now = opts.now ?? Date.now;
-  const visitorSeed = opts.visitorSeed ?? random(32);
-  const visitor = didFromPublicKey(keyPairFromSeed(visitorSeed).publicKey) as Did;
 
   /** One connection, one request. */
   /**
@@ -368,13 +352,12 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
 
   return {
     questions: asked.data,
-    visitor,
     expiresAt: link.expiresAt ?? null,
     puzzle: asked.met.puzzle,
     extraPuzzle: (entry, { timeoutMs = 30_000 } = {}) => extraFor(entry, timeoutMs),
-    async add(answer, { entry = newEntryId(), timeoutMs = 60_000, puzzle, extra, solveExtra = true } = {}) {
+    async add(answer, { seed = newAnswer().seed, timeoutMs = 60_000, puzzle, extra, solveExtra = true } = {}) {
       if (answer.length > MAX_FORM_BYTES) throw new FormUnavailable('invalid', 'This answer is too large to send.');
-      if (!ENTRY_ID.test(entry)) throw new Error('an entry’s id is 16 to 64 letters, digits, - or _');
+      const entry = answerIdOf(keyPairFromSeed(seed).publicKey);
       const bytes = new Uint8Array(answer);
       if (puzzle !== undefined && asked.met.puzzle !== null) begin(asked.met.puzzle, Promise.resolve(puzzle));
       if (extra !== undefined) extras.set(entry, { proof: Promise.resolve(extra), done: true, until: Infinity });
@@ -402,12 +385,12 @@ export async function openForm(share: string | FormLink, opts: OpenFormOptions =
             sentFor = met.puzzle.parameters.data.purpose;
           }
           return {
-            header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, entry, bytes, theirs()), 'base64'), ...(proof === undefined ? {} : { puzzle: proof }), ...(more === undefined ? {} : { extra: more }) },
+            header: { t: 'add', inv: b4a.toString(await addRequest(asker, link.id, bytes, theirs()), 'base64'), ...(proof === undefined ? {} : { puzzle: proof }), ...(more === undefined ? {} : { extra: more }) },
             data: bytes,
           };
         };
         try {
-          await ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed, share: link.id }), visitorSeed, request, left, entry);
+          await ask(() => asVisitor({ grant: link.grant!, guestSeed: link.guestSeed, visitorSeed: seed, share: link.id }), seed, request, left, entry);
           // Taken, and taken once: another answer has another challenge.
           if (sentFor !== null) works.delete(sentFor);
         } catch (error) {

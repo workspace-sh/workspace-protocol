@@ -27,7 +27,7 @@
 import { deviceRelaysParam } from '../relays.ts';
 import { BareTransport, type BareWorklet } from '@workspace.sh/p2p-runtime/ipc/ios';
 import { RemoteOwnSharing, RemoteWorkspace } from './remote-base.ts';
-import type { AskStage, BootstrapNode, FormLinkResult, JoinStage, WireGrant } from './protocol.ts';
+import type { AskStage, BootstrapNode, FormLinkParams, FormLinkResult, JoinStage, WireGrant } from './protocol.ts';
 
 /**
  * A `bare-pack` bundle: where its file is, or its bytes or source. Give the
@@ -270,14 +270,10 @@ export async function startOwnSharing(opts: RemoteOwnSharingMobileOptions): Prom
  * Open or answer a form link in the shared worklet, as a web page would: as a visitor with a key of its own,
  * never as a member, so nothing in an answer says which member or device sent it (Anonymous Answers).
  */
-export async function formLink(
-  opts: WorkletSource,
-  params: { op: 'open' | 'add'; link: string; answer?: Uint8Array; entry?: string; timeoutMs?: number },
-): Promise<FormLinkResult> {
-  const transport = await sharedTransport(opts);
-  const { answer, ...rest } = params;
-  return RemoteWorkspace.formLink(transport, { ...rest, ...(answer ? { answerHex: bytesToHex(answer) } : {}) });
+export async function formLink(opts: WorkletSource, params: FormLinkParams): Promise<FormLinkResult> {
+  return RemoteWorkspace.formLink(await sharedTransport(opts), params);
 }
 
 export { RemoteOwnSharing, RemoteWorkspace };
+export type { FormLinkParams, FormLinkResult };
 export type { BareWorklet } from '@workspace.sh/p2p-runtime/ipc/ios';

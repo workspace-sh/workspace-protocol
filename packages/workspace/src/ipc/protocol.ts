@@ -459,16 +459,20 @@ export type Params =
     }
   /**
    * A form link answered from this device the way a web page answers it: as a visitor with a key of its own,
-   * never as a member, so nothing in the answer says which member or device sent it. `open` returns the
-   * questions; `add` sends `answerHex` (the answer's bytes, as the web page sends them) under `entry`, which
-   * names it, so a try made again with the same `entry` is the same answer from the same visitor.
+   * never as a member, so nothing in the answer says which member or device sent it. `new` makes an answer's
+   * key, and the id it gives the answer; `open` returns the questions; `add` sends `answerHex` (the answer's
+   * bytes, as the web page sends them, with that id in them) signed with the key: a try made again with the
+   * same one is the same answer.
    */
-  | { method: 'formLink'; op: 'open' | 'add'; link: string; answerHex?: Hex; entry?: string; timeoutMs?: number }
+  | { method: 'formLink'; op: 'new' }
+  | { method: 'formLink'; op: 'open'; link: string; timeoutMs?: number }
+  | { method: 'formLink'; op: 'add'; link: string; answerHex: Hex; seedHex: Hex; timeoutMs?: number }
   /**
    * `group`: sealed under that group's key, which only its members hold; the writer must be one. `editors`: to
-   * those who edit its one path. `values`: the values it brings, which `wsValues` put.
+   * those who edit its one path. `values`: the values it brings, which `wsValues` put; `clears`, `replaces` and
+   * `moved` as `Workspace.write` says.
    */
-  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string; editors?: boolean; values?: ValueRef[] }
+  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string; editors?: boolean; values?: ValueRef[]; clears?: ValueRef[]; replaces?: Array<{ from: ValueRef; to: ValueRef }>; moved?: Array<{ from: string; to: string }> }
   | { method: 'wsEntries'; handle: string }
   | { method: 'wsEntriesSince'; handle: string; from: number; epoch?: string }
   /** Every entry with the writer key it came from, and this device's own writer key. */
@@ -745,9 +749,13 @@ export interface WsFormResult {
   entry?: string;
 }
 
-/** A form link's answer: what `open` or `add` gives, or why it couldn't (the web page's reasons, `FormUnavailableReason`). */
+type OmitEach<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+/** What `RemoteWorkspace.formLink` asks. */
+export type FormLinkParams = OmitEach<Extract<Params, { method: 'formLink' }>, 'method'>;
+
+/** A form link's answer: what `new`, `open` or `add` gives, or why it couldn't (the web page's reasons, `FormUnavailableReason`). */
 export type FormLinkResult =
-  | { ok: true; questionsHex?: Hex; expiresAt?: number | null; entry?: string }
+  | { ok: true; questionsHex?: Hex; expiresAt?: number | null; entry?: string; seedHex?: Hex }
   | { ok: false; reason: import('../share/form.ts').FormUnavailableReason; message: string };
 
 /** What `wsValues` answers: `refs` for `put` and `again`, `values` for `read`, by its op. Bytes as base64, as entries are. */
