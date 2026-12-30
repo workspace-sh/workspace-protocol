@@ -7,16 +7,20 @@ A document can respond to the person reading it: a game, a page showing your own
 
 ## What starts an action
 
-| | When |
-|---|---|
-| Open | The document opens. *Built* |
-| Tap | Someone taps the value, or a named part of it. *The whole value is built; parts aren't* |
-| Long press | Someone presses and holds. Shows the action's other commands |
-| Time, or a file changing | *Built* |
+| Starts when | In the action | In the engine |
+|---|---|---|
+| The document opens | `:on :open` | Built |
+| Someone taps the value | `:on :tap` | Built |
+| Someone taps one part of it | `:on :tap`, and it's told `:part "c4"` | Not yet |
+| Someone presses and holds, and picks | `:commands [[:reveal "Reveal"] [:flag "Flag"]]` | Not yet |
+| A field is edited | `:on [:edit "isbn"]` | Built |
+| Another file changes | `:on [:change "Scores.table"]` | Built |
+| A moment arrives | `:on [:at "2027-01-01T09:00:00Z"]` | Built |
+| A schedule comes round | `:on [:cron {:minute 0 :hour 9}]` | Built |
+| Any of several | `:on #{:open :tap}` | Not yet |
 
 - A right-click, the keyboard and a screen reader reach the same commands as a long press.
 - There's nothing for pressing down or letting go.
-- An action can have several: `:on #{:open :tap}`.
 
 ## What can be tapped
 
@@ -25,6 +29,14 @@ Any element an action draws. Give it an `:id`, and the action is told which one 
 ```clojure
 [:td {:id "c4" :width 32 :align :center} "⬜"]
 ```
+
+| Element | In a template |
+|---|---|
+| A word | `[:span {:id "yes"} "Yes"]` |
+| A block | `[:div {:id "north" :align :center} "Go north"]` |
+| A square on a board | `[:td {:id "c4" :width 32} "⬜"]` |
+| A list item | `[:li {:id "milk"} "Milk"]` |
+| A picture, as a whole | `[:img {:id "map" :src "map.svg" :alt "Map"}]` |
 
 **Layout is the HTML that GitHub already allows,** with no new tags:
 
@@ -147,3 +159,5 @@ Open the document's Actions sheet. It lists anything broken, says what's wrong i
 
 - **A new day starts at the same moment for everyone,** midnight UTC, so a leaderboard compares like with like.
 - **Progress stays on the device it was made on.** It doesn't follow a person to their other devices.
+
+Up: [Workspace actions](./README.md)

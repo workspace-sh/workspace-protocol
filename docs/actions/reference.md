@@ -16,7 +16,7 @@ differs. Decided 25 Nov 2026 unless marked **proposed**.
 | Key | What it says | Example |
 | --- | --- | --- |
 | `:id` | Its name: a keyword, unique where it's defined | `:geo/place` |
-| `:on` | When it runs (see [Triggers](#triggers)) | `:open` |
+| `:on` | When it runs (see [Triggers](#triggers)): one trigger, or a set of them. The set isn't built yet | `:open`, `#{:open :tap}` |
 | `:fresh` | How long a kept value is good for, in `:seconds`, `:minutes`, `:hours`, `:days`, `:weeks`, `:months` or `:years` | `{:minutes 2}` |
 | `:as` | How its values are shown ([Templates](./templates.md)) | `[:strong value]` |
 | `:needs` | What it may ask for (see [Requests](#requests)) | `{:fetch ["nominatim.openstreetmap.org"]}` |
@@ -39,6 +39,8 @@ rest.
 | `:place` | Which kept value this run is for: `"m:0"` (a document's first marker), `"n:<node id>"`, `"r:<row id>:<field>"` |
 | `:last`, `:last-at` | The value kept now, as text in Markdown, and when it was kept, if it has run before |
 | `:places` | Not built yet. Every other place in this document that names this action, each as `{:place "m:3" :request {…} :last "…" :last-at "…"}`. A run may write these too ([Results](#results)). A line-start value whose words no longer match its `:check` isn't listed |
+| `:part` | Which part of the value was tapped: the `:id` its template gave that element, as text. Absent when the value has no parts, or the tap was on none of them. Not built yet |
+| `:state` | What this action last put aside on this device for this value ([Results](#results)). Absent before the first time. Not built yet |
 | `:slot` | The moment a clock run is for |
 | `:member`, `:device` | Who is running it: `{:id … :name …}` and the device. Only with `:needs {:who true}`, granted; otherwise absent, from the run's record too. Decided 27 Dec 2026 |
 | `:locale` and others | Whatever the app supplied |
@@ -139,8 +141,9 @@ other name stays a string (`(get row "unit price")`).
 ## Commands
 
 What a person can do to a value, named by the action and offered by each
-app in its own way. The format names no gestures. Proposed 21 Dec 2026,
-not built yet. Decided 27 Dec 2026: a document's commands have no icons
+app in its own way: a press and hold on a phone. The format names no
+gestures, and there's no trigger for pressing down or letting go. Decided
+30 Dec 2026, not built yet. Decided 27 Dec 2026: a document's commands have no icons
 and sit apart from the app's own items, so none can look built in.
 
 ```clojure
@@ -219,7 +222,8 @@ seed. A template can't use them.
 | Result | Means |
 | --- | --- |
 | `{:keep v}` | Written into the document: synced, undoable, and marked with where it came from |
-| `{:show v}` | Drawn on this device only, never saved |
+| `{:show v}` | Drawn on this device only, never saved in the document |
+| `{:state s}` | Put aside on this device and given back as `ctx`'s `:state` next time; `nil` clears it. Never drawn, never synced, and not secret from whoever's device it is. At most 64 KB. Not built yet |
 | `{:add {:to "scores.table" :row {…}}}` | A row added to a `.table` ([Adding a row](#adding-a-row)). `nil` adds nothing |
 | `{:also {"m:3" v …}}` | Not built yet. Kept in other places of this document that name this action, by their `:place` from `ctx`'s `:places`. Written with `:keep` as one edit, so one undo takes them all back. Decided 21 Dec 2026 |
 

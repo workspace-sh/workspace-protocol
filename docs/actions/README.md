@@ -95,6 +95,7 @@ not in any one document.
 - [`credentials.md`](./credentials.md): connections and credentials, always-on nodes, trust
 - [`prior-art.md`](./prior-art.md): Coda, Notion, Airtable, Excel, Sheets and others, compared
 - [`status.md`](./status.md): what the stack has today, what's decided and open, the next step
+- [`interactive.md`](./interactive.md): documents that respond to who's reading: what can be tapped, and what's kept where
 - [`examples.md`](./examples.md): three actions written out, and how each reads offline
 
 Up: [All docs](../README.md)
