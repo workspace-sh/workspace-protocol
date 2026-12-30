@@ -23,6 +23,7 @@
 import type { NameParts, Role } from '../base.ts';
 import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
+import type { ValueReaders, ValueRef, ValuesChange, ValueState } from '../values-types.ts';
 import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
 import type { Transport } from '@workspace.sh/p2p-runtime/ipc/contract';
 import type { Did } from '@workspace.sh/p2p-runtime';
@@ -61,6 +62,7 @@ import type {
   WsGroupResult,
   WsListGroupsResult,
   WsFormResult,
+  WsValuesResult,
   WireGroup,
   WsAuthoredEntriesResult,
   WsDeviceNamesResult,
@@ -73,6 +75,7 @@ import type {
   WireMember,
   WireRevocation,
   StatusEvent,
+  ValuesEvent,
   WsStatusResult,
   WsSyncResult,
   WireRequest,
@@ -124,6 +127,7 @@ export class RemoteWorkspace {
   private listeners = new Set<ChangeListener>();
   private workingTreeListeners = new Set<(path: string, bytes: Uint8Array | null) => void>();
   private statusListeners = new Set<(status: WsStatusResult) => void>();
+  private valuesListeners = new Set<(change: ValuesChange) => void>();
   private requestListeners = new Set<(request: WireRequest) => void>();
   private requestEndedListeners = new Set<(id: string, reason: RequestEnded) => void>();
   /** What this app answers for forms (`answerForms`). */
@@ -327,7 +331,7 @@ export class RemoteWorkspace {
   }
 
   /** Append an entry to the workspace's data log (sealed under K0_org). */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[]; group?: string } = {}): Promise<void> {
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[]; group?: string; editors?: boolean; values?: readonly ValueRef[] } = {}): Promise<void> {
     await this.rpc({
       method: 'wsWrite',
       handle: this.handle,
@@ -335,6 +339,8 @@ export class RemoteWorkspace {
       ...(opts.paths ? { paths: [...opts.paths] } : {}),
       ...(opts.readers ? { readers: [...opts.readers] } : {}),
       ...(opts.group !== undefined ? { group: opts.group } : {}),
+      ...(opts.editors ? { editors: true } : {}),
+      ...(opts.values?.length ? { values: [...opts.values] } : {}),
     });
   }
 
@@ -693,6 +699,52 @@ export class RemoteWorkspace {
     return hexToBytes(r.bytesHex);
   }
 
+  /**
+   * Keep values where they can be erased, each sealed for those who may open
+   * it (everyone who reads `path`, unless `for` says otherwise). Name them in
+   * the entry that says what they are (`write`'s `values`): until then no
+   * other device has them.
+   */
+  async putValues(contents: readonly Uint8Array[], opts: { path: string; for?: ValueReaders }): Promise<ValueRef[]> {
+    return ((await this.rpc({ method: 'wsValues', handle: this.handle, op: 'put', valuesHex: contents.map(bytesToHex), ...opts })) as WsValuesResult).refs!;
+  }
+
+  /** How each of these stands on this device, in order. Never waits for one: `onValues` says when one comes. */
+  async readValues(refs: readonly ValueRef[]): Promise<ValueState[]> {
+    const { values } = (await this.rpc({ method: 'wsValues', handle: this.handle, op: 'read', refs: [...refs] })) as WsValuesResult;
+    return values!.map((v) => (v.state === 'here' ? { state: v.state, bytes: base64ToBytes(v.b64) } : v));
+  }
+
+  /** Erase values from every device, for good, with whatever they were sealed again as. From someone who edits their path. */
+  async clearValues(refs: readonly ValueRef[]): Promise<void> {
+    await this.rpc({ method: 'wsValues', handle: this.handle, op: 'clear', refs: [...refs] });
+  }
+
+  /**
+   * Seal values again for others and clear them as they were, in one step. The
+   * old refs read as the new ones, which this returns. `entry`: what to say in
+   * the log with it.
+   */
+  async sealValuesAgain(refs: readonly ValueRef[], opts: { for: ValueReaders; path?: string; entry?: Uint8Array }): Promise<ValueRef[]> {
+    return ((await this.rpc({
+      method: 'wsValues',
+      handle: this.handle,
+      op: 'again',
+      refs: [...refs],
+      for: opts.for,
+      ...(opts.path === undefined ? {} : { path: opts.path }),
+      ...(opts.entry === undefined ? {} : { entryHex: bytesToHex(opts.entry) }),
+    })) as WsValuesResult).refs!;
+  }
+
+  /** Hear of values as they come, and as they go: what holds one that went lets go of it. */
+  onValues(cb: (change: ValuesChange) => void): () => void {
+    this.valuesListeners.add(cb);
+    return () => {
+      this.valuesListeners.delete(cb);
+    };
+  }
+
   async watchWorkingTree(
     cb: (path: string, bytes: Uint8Array | null) => void,
     options: { textExtensions?: string[] } = {},
@@ -859,7 +911,7 @@ export class RemoteWorkspace {
   private handleMessage(msg: unknown): void {
     if (!msg || typeof msg !== 'object') return;
     if ('event' in msg) {
-      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent | RequestEvent | RequestEndedEvent | ShareSaveEvent | ShareFormEvent | ShareAddEvent | ShareOwnEvent;
+      const evt = msg as ChangeEvent | WorkingTreeEvent | StatusEvent | ValuesEvent | RequestEvent | RequestEndedEvent | ShareSaveEvent | ShareFormEvent | ShareAddEvent | ShareOwnEvent;
       if (evt.event === 'shareSave' && evt.handle === this.handle) {
         void this.answerShareSave(evt).catch(() => {});
         return;
@@ -880,6 +932,10 @@ export class RemoteWorkspace {
         const { event: _event, handle: _handle, ...status } = evt;
         this._writable = status.writable !== false;
         for (const cb of this.statusListeners) cb(status);
+        return;
+      }
+      if (evt.event === 'values' && evt.handle === this.handle) {
+        for (const cb of this.valuesListeners) cb({ arrived: evt.arrived, gone: evt.gone });
         return;
       }
       if (evt.event === 'request' && evt.handle === this.handle) {

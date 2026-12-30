@@ -33,6 +33,9 @@ import sodiumModule from 'sodium-universal';
 const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
+import { sealValue, valuesHeader, Values } from './values.ts';
+import type { ValueReaders, ValueRef, ValuesChange, ValueState } from './values-types.ts';
+import { editorKeysToGive, editorsKey } from './editors.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
 import { appendKey, appendManaging, asFolder, boxedTo, keyRecords, signedOrSelf } from './base.ts';
 import { idOfLinkId, linkIdOf } from './link-id.ts';
@@ -579,6 +582,8 @@ export interface WorkspaceStatus {
    * runtime can't tell.
    */
   unshared?: number;
+  /** Values the log points to that aren't on this device yet (values.ts). Absent for none. */
+  missingValues?: number;
   /** Whether this device can append to the workspace. */
   writable: boolean;
   /**
@@ -855,12 +860,14 @@ async function openWorkspaceLogs(
   k0: Uint8Array,
   _isAdmin: boolean,
   identitySeed: Uint8Array,
+  folder: string,
 ): Promise<{
   base: MultiLog;
   identitySecretKey: Uint8Array;
   keyDeliveryLog: Log;
   blobLog: Log | null;
   manifestBlobKey: LogKey | null;
+  values: Values | null;
 }> {
   const logs = manifest.logs!;
   if (!runtime.openBase) throw new Error('this runtime has no multi-writer bases');
@@ -880,7 +887,14 @@ async function openWorkspaceLogs(
     keyDeliveryLog,
     blobLog: blobLog === null ? null : encryptedLog(blobLog, k0),
     manifestBlobKey: logs.blobs ?? null,
+    values: logs.values === undefined ? null : await openValues(runtime, base, folder, k0, logs.values),
   };
+}
+
+/** The values the base points to (values.ts), on a runtime that keeps them. `creators`: the log the manifest names. */
+async function openValues(runtime: P2PRuntime, base: MultiLog, folder: string, k0: Uint8Array, creators?: LogKey): Promise<Values | null> {
+  if (!runtime.openValues) return null;
+  return Values.open({ base, openValues: (opts) => runtime.openValues!(base.key, opts), folder, k0, creators });
 }
 
 /**
@@ -986,6 +1000,8 @@ export class Workspace {
   private readonly blobsSeen = new Map<string, BlobRef>();
   /** The blob log as K0 alone seals it: blobs written under a path's key are sealed again on their way in (#186). */
   private readonly blobStore: Log | null;
+  /** What entries point to, kept where it can be erased (values.ts); null where the workspace or the runtime has none. */
+  private readonly values: Values | null;
   /** What each scope's key has already sealed, by content: a blob is stored again under another scope's key, never shared across them. */
   private readonly blobsSeenIn = new Map<string, Map<string, BlobRef>>();
   private readonly fileHashes = new Map<string, { size: number; mtimeMs: number; id: string }>();
@@ -1074,6 +1090,7 @@ export class Workspace {
     keyDeliveryLog: Log;
     blobLog: Log | null;
     manifestBlobKey: LogKey | null;
+    values: Values | null;
     root: Principal | null;
     rootKeyPair: RecordKeyPair | null;
     announced: Promise<void>;
@@ -1103,6 +1120,8 @@ export class Workspace {
     this.blobStore = args.blobLog;
     this.blobLog = args.blobLog === null ? null : contentLog(args.blobLog, this.blobKeys);
     this.manifestBlobKey = args.manifestBlobKey;
+    this.values = args.values;
+    this.values?.onWaiting(() => this.emitStatus());
     this.root = args.root;
     this.rootKeyPair = args.rootKeyPair;
     this.announced = args.announced;
@@ -1484,7 +1503,7 @@ export class Workspace {
     this.askAgain = false;
     this.mayJoin()
       .then(async (may) => (may || (await this.takeUpDeliveredGrant())) && (await this.asDevice()))
-      .then((signer) => (signer ? askToWrite(this.base, signer, this.rootDid, this.blobLog?.key) : false))
+      .then((signer) => (signer ? askToWrite(this.base, signer, this.rootDid, this.blobLog?.key, this.values?.own.key) : false))
       .then((asked) => {
         if (asked) this.askedToWrite = true;
       })
@@ -1523,6 +1542,7 @@ export class Workspace {
       announce: this.announceState,
       ...(this.runtime.hasNetwork?.() === false ? { online: false as const } : {}),
       ...this.unsharedBlocks(),
+      ...(this.values !== null && this.values.missing > 0 ? { missingValues: this.values.missing } : {}),
       writable: this.writable,
       ...(this.ownRole === undefined ? {} : { role: this.ownRole }),
       ...this.accessRevoked(revoked?.at),
@@ -1538,7 +1558,7 @@ export class Workspace {
   private unsharedBlocks(): { unshared?: number } {
     const own = this.base.unshared;
     if (own === undefined) return {};
-    return { unshared: own + (this.blobLog?.writable ? (this.blobLog.unshared ?? 0) : 0) };
+    return { unshared: own + (this.blobLog?.writable ? (this.blobLog.unshared ?? 0) : 0) + (this.values?.own.unshared ?? 0) };
   }
 
   /** Hear when `status()` changes. Returns an unsubscribe. */
@@ -1697,6 +1717,7 @@ export class Workspace {
     baseKey = base.key;
     const keyDeliveryLog = await runtime.createLog();
     const rawBlobLog = await runtime.createLog();
+    const values = await openValues(runtime, base, opts.folder, k0);
     // Read who has been revoked before this workspace can answer for itself.
     // Awaited rather than left running: an admin's own device should know who
     // it removed before it will say whether a peer is a member.
@@ -1712,6 +1733,7 @@ export class Workspace {
         data: base.key,
         keyDelivery: keyDeliveryLog.key,
         blobs: rawBlobLog.key,
+        ...(values === null ? {} : { values: values.own.key }),
       },
     });
     // Same push `invite` uses — the creator is a member of their own
@@ -1737,6 +1759,7 @@ export class Workspace {
       keyDeliveryLog,
       blobLog: encryptedLog(rawBlobLog, k0),
       manifestBlobKey: rawBlobLog.key,
+      values,
       root,
       rootKeyPair,
       requestHolder,
@@ -1854,7 +1877,7 @@ export class Workspace {
     // log and the blob logs.
     await hydrateAll(runtime, opts.folder);
 
-    const opened = await openWorkspaceLogs(runtime, manifest, k0, root !== null, opts.identitySeed);
+    const opened = await openWorkspaceLogs(runtime, manifest, k0, root !== null, opts.identitySeed, opts.folder);
     const keyDeliveryLog = opened.keyDeliveryLog;
     await revoked.follow(keyDeliveryLog, rootDid);
 
@@ -2046,7 +2069,7 @@ export class Workspace {
 
       await writeBundleFolder({ manifest, attestation, envelopes: [envelope] }, opts.folder);
 
-      const opened = await openWorkspaceLogs(runtime, manifest, consumed.key, false, opts.identitySeed);
+      const opened = await openWorkspaceLogs(runtime, manifest, consumed.key, false, opts.identitySeed, opts.folder);
       await revoked.follow(opened.keyDeliveryLog, rootDid);
 
       const ws = new Workspace({
@@ -2361,7 +2384,7 @@ export class Workspace {
 
       // In: from here it meets its members as they are listed.
       runtime.setRelayMeetings?.([]);
-      const opened = await openWorkspaceLogs(runtime, manifest, consumed.key, false, opts.identitySeed);
+      const opened = await openWorkspaceLogs(runtime, manifest, consumed.key, false, opts.identitySeed, opts.folder);
       await revoked.follow(opened.keyDeliveryLog, rootDid);
 
       if (lookUpLater !== null) clearTimeout(lookUpLater);
@@ -2964,7 +2987,21 @@ export class Workspace {
     // A group's key reaches members added since it was minted.
     if (!this.closed) await this.giveRootKeys(state);
     if (!this.closed) await this.giveGroupKeys(state);
+    if (!this.closed) await this.giveEditorsKeys(state);
     if (!this.closed) await this.giveLinkHosts(state);
+  }
+
+  /** Give each path's editors' keys to whoever edits there and lacks one: someone made an editor opens what was waiting. */
+  private async giveEditorsKeys(state: Membership): Promise<void> {
+    const records = await systemRecords(this.base);
+    for (const { ref, to, box } of editorKeysToGive(state, records, await this.keyring(), this.rootDid)) {
+      // A former editor holds the old keys, and gives them to nobody.
+      if (this.root === null && pathRank(state, this.rootDid, this.did, (ref.scope as { path: string }).path) < RANK.editor) continue;
+      if (!this.myTurnToGive(state, records, ref.id, `to:${to}`)) continue;
+      if (this.closed) return;
+      const signer: Signer = this.root ? { principal: this.root, membership: null } : await this.asDevice();
+      await appendKey(this.base, signer, this.rootDid, ref, [box()], false);
+    }
   }
 
   /** Members a grant is being made for here right now: the on-sight check leaves them to it. */
@@ -4056,9 +4093,19 @@ export class Workspace {
    * workspace as a whole. Every device drops a block whose writer can't edit
    * all of them. With `readers`, the entry is only added, never read back by
    * its writer: it is sealed under a key made for it and boxed to each reader
-   * (a form's answer), and its writer needs only to add on its paths.
+   * (a form's answer), and its writer needs only to add on its paths. With
+   * `editors`, it is sealed to those who edit its one path, and no viewer.
+   *
+   * `values` are the values it brings (`putValues`): no other device asks for
+   * one, or has it, until an entry says so. An entry that brings any names
+   * their path.
    */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string } = {}): Promise<void> {
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string; editors?: boolean; values?: readonly ValueRef[] } = {}): Promise<void> {
+    if (opts.values?.length && !opts.paths?.length) throw new Error('an entry that brings values names the path they are on');
+    await this.append(entry, opts, valuesHeader({ values: opts.values ?? [] }));
+  }
+
+  private async append(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string; editors?: boolean }, more: Record<string, unknown>): Promise<void> {
     // What this device writes is in the next read, even the first.
     this.hasRead = true;
     const paths = opts.paths ?? [];
@@ -4066,16 +4113,21 @@ export class Workspace {
     if (opts.group !== undefined) {
       // Sealed under the group's key (groups.ts): only its members read it.
       const { ref, key } = await this.groupKey(opts.group);
-      await this.dataLog.append(sealBlock(entry, ref, key, paths));
+      await this.dataLog.append(sealBlock(entry, ref, key, paths, more));
+    } else if (opts.editors) {
+      if (paths.length !== 1) throw new Error('an entry sealed to a path’s editors names that one path');
+      const { ref, key } = await editorsKey(await this.actor(), paths[0]!);
+      this.ring = null;
+      await this.dataLog.append(sealBlock(entry, ref, key, paths, more));
     } else if (opts.readers) {
-      await this.dataLog.append(sealBlockTo(entry, opts.readers, paths, randomBytesOf));
+      await this.dataLog.append(sealBlockTo(entry, opts.readers, paths, randomBytesOf, more));
     } else {
       // The narrowest key this device holds that covers every path (a file's, a folder's, else the root's),
       // at a new epoch first when a removal calls for one: K0 alone opens none.
       const current = await keyForWrite(await this.actor(), paths);
       this.ring = null;
       if (current === null) throw new Error(NO_CONTENT_KEY_YET);
-      await this.dataLog.append(sealBlock(entry, current.ref, current.key, paths));
+      await this.dataLog.append(sealBlock(entry, current.ref, current.key, paths, more));
     }
     this.scheduleFlush();
   }
@@ -4486,6 +4538,109 @@ export class Workspace {
     return { log, seen };
   }
 
+  // -------------------------------------------------------------------------
+  // Values (values.ts; docs/format/values.md)
+  // -------------------------------------------------------------------------
+
+  private requireValues(): Values {
+    if (this.values === null) throw new Error('this workspace has nowhere to keep values that can be erased');
+    return this.values;
+  }
+
+  /**
+   * Keep values where they can be erased, each sealed for those who may open
+   * it (everyone who reads `path`, unless `for` says otherwise), and return a
+   * reference to each. Name them in the entry that says what they are
+   * (`write`'s `values`): until then no other device has them, and one no entry
+   * ever names is cleared when the workspace next opens.
+   */
+  async putValues(contents: readonly Uint8Array[], opts: { path: string; for?: ValueReaders }): Promise<ValueRef[]> {
+    const values = this.requireValues();
+    if (contents.length === 0) return [];
+    // Someone who only gives something seals it to whoever may take it; anything else is a writer's.
+    if (!this.writable && !(typeof opts.for === 'object' && 'to' in opts.for)) throw new Error(NOT_YET_A_WRITER);
+    const under = await this.keyForValues(opts.path, opts.for ?? 'readers');
+    return values.put(contents.map((c) => sealValue(c, under, this.k0)));
+  }
+
+  private async keyForValues(path: string, readers: ValueReaders): Promise<Parameters<typeof sealValue>[1]> {
+    if (!isWorkspacePath(path)) throw new Error('a value is on a path in the workspace');
+    if (typeof readers === 'object') return 'to' in readers ? { to: readers.to, random: randomBytesOf } : this.groupKey(readers.group);
+    const actor = await this.actor();
+    const key = readers === 'editors' ? await editorsKey(actor, path) : await keyForWrite(actor, [path]);
+    this.ring = null;
+    if (key === null) throw new Error(NO_CONTENT_KEY_YET);
+    return key;
+  }
+
+  /** How each of these stands on this device, in order. It never waits for one: `onValues` says when one comes. */
+  async readValues(refs: readonly ValueRef[]): Promise<ValueState[]> {
+    const values = this.requireValues();
+    // What the log says so far decides what each reads as.
+    await values.follow();
+    const ring = await this.keyring();
+    return Promise.all(refs.map((ref) => values.read(ref, ring, this.selves())));
+  }
+
+  /**
+   * Erase values from every device, for good, with whatever they were sealed
+   * again as: this one's before this returns, and each other's when it next
+   * hears from the workspace. From someone who edits the path they are on.
+   */
+  async clearValues(refs: readonly ValueRef[]): Promise<void> {
+    if (refs.length === 0) return;
+    const values = this.requireValues();
+    await values.follow();
+    await this.endValues(refs, { clears: refs });
+    for (const ref of refs) if (values.latest(ref) !== null) throw new Error('the workspace didn’t take that: this device may not end a value there');
+  }
+
+  /**
+   * Seal values again for others and clear them as they were, in one step: a
+   * held answer accepted (`readers`), a row deleted (`editors`), a copy locked
+   * (a group). The old refs read as the new ones from then on. Each device
+   * clears the old once it has the new, so a value is never lost with the
+   * one device that had it sealed again. Returns the new refs.
+   *
+   * `path` is where they are now, when that isn't where they were put.
+   */
+  async sealValuesAgain(refs: readonly ValueRef[], opts: { for: ValueReaders; path?: string; entry?: Uint8Array }): Promise<ValueRef[]> {
+    if (refs.length === 0) return [];
+    const values = this.requireValues();
+    const contents: Uint8Array[] = [];
+    const from: ValueRef[] = [];
+    for (const [i, now] of (await this.readValues(refs)).entries()) {
+      if (now.state !== 'here') throw new Error(`a value to be sealed again is ${now.state}`);
+      contents.push(now.bytes);
+      from.push(values.latest(refs[i]!) ?? refs[i]!);
+    }
+    const path = opts.path ?? values.pathsOf(from[0]!)?.[0];
+    if (path === undefined) throw new Error('no entry has brought that value yet');
+    const to = await this.putValues(contents, { path, for: opts.for });
+    await this.endValues(from, { values: to, replaces: from.map((f, i) => ({ from: f, to: to[i]! })) }, [path], opts.entry);
+    return to;
+  }
+
+  /** One entry that ends values, on every path they were brought on. */
+  private async endValues(ended: readonly ValueRef[], says: Parameters<typeof valuesHeader>[0], also: readonly string[] = [], entry?: Uint8Array): Promise<void> {
+    const values = this.requireValues();
+    if (!this.writable) throw new Error(NOT_YET_A_WRITER);
+    const paths = new Set(also);
+    for (const ref of ended) {
+      const on = values.pathsOf(ref);
+      if (on === null) throw new Error('no entry has brought that value yet');
+      for (const p of on) paths.add(p);
+    }
+    await this.append(entry ?? VALUES_ENTRY, { paths: [...paths] }, valuesHeader(says));
+    await this.base.update();
+    await values.follow();
+  }
+
+  /** Hear of values as they come, and as they go: what holds one that went lets go of it. */
+  onValues(cb: (change: ValuesChange) => void): () => void {
+    return this.values?.onChange(cb) ?? (() => {});
+  }
+
   /** Fetch the content a reference points at, verifying it against its hash. */
   async readBlob(ref: BlobRef): Promise<Uint8Array> {
     return readBlob(await this.blobLogFor(ref), ref);
@@ -4740,14 +4895,15 @@ export class Workspace {
     const logs = [this.keyDeliveryLog, this.blobLog].filter((l): l is Log => l !== null);
     const remaining = () => Math.max(0, deadline - Date.now());
     const caughtUp = await Promise.race([
-      Promise.all([this.base.catchUp?.(), ...logs.map((log) => log.catchUp?.())]).then(() => true),
+      // Caught up is every entry, and then every value those want.
+      Promise.all([this.base.catchUp?.(), ...logs.map((log) => log.catchUp?.())]).then(() => this.values?.caughtUp()).then(() => true),
       sleep(remaining()).then(() => false),
     ]);
 
     // Confirmed once a connected peer holds every block this device has
     // written since it opened the workspace. Where the runtime can't tell,
     // it isn't claimed.
-    const sent = () => this.base.unshared === 0;
+    const sent = () => this.base.unshared === 0 && (this.values?.own.unshared ?? 0) === 0;
     let confirmed = sent();
     while (!confirmed && this.base.unshared !== undefined && Date.now() < deadline) {
       await sleep(100);
@@ -4788,6 +4944,8 @@ export class Workspace {
       const r = await this.runtime.flushLogToDir(log.key, transportDir(this.folder, log.key));
       written += r.written;
     }
+    // What is erased goes from the folder here too, and nothing of these is in the logs' files above.
+    if (this.values !== null) written += await this.values.writeFolder();
     return { written };
   }
 
@@ -4876,9 +5034,13 @@ export class Workspace {
       // any replicated peers still hold everything. Close must not fail
       // because the folder was read-only or full.
     }
+    this.values?.close();
     await this.runtime.close();
   }
 }
+
+/** What an entry says that is there for its header alone: readers of entries pass over it. */
+const VALUES_ENTRY = b4a.from(JSON.stringify({ v: 2, op: 'values' }));
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -5213,6 +5375,8 @@ function randomBytes32(): Uint8Array {
   return b;
 }
 
+export { MAX_VALUE_BYTES, PACK_BYTES } from './values.ts';
+export type { ValueReaders, ValueRef, ValuesChange, ValueState } from './values-types.ts';
 export {
   BlobIntegrityError,
   BlobSizeError,

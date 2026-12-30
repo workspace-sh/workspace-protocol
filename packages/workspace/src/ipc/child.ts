@@ -63,6 +63,8 @@ import type {
   WsGroupResult,
   WsListGroupsResult,
   WsFormResult,
+  WsValuesResult,
+  ValuesEvent,
   WsRevokedMembersResult,
   WsListMembersResult,
   WsAuthoredEntriesResult,
@@ -960,6 +962,8 @@ export class WorkspaceChild {
           ...(params.paths ? { paths: params.paths } : {}),
           ...(params.readers ? { readers: params.readers as Did[] } : {}),
           ...(params.group !== undefined ? { group: params.group } : {}),
+          ...(params.editors ? { editors: true } : {}),
+          ...(params.values ? { values: params.values } : {}),
         });
         return { ok: true } satisfies WsWriteResult;
       }
@@ -1104,6 +1108,31 @@ export class WorkspaceChild {
         return this.require(params.handle).writeBlob(hexToBytes(params.bytesHex), params.paths ? { paths: params.paths } : {});
       case 'wsReadBlob':
         return { bytesHex: bytesToHex(await this.require(params.handle).readBlob(params.ref)) };
+      case 'wsValues': {
+        const ws = this.require(params.handle);
+        switch (params.op) {
+          case 'put':
+            return { ok: true, refs: await ws.putValues(params.valuesHex.map(hexToBytes), { path: params.path, ...(params.for ? { for: params.for } : {}) }) } satisfies WsValuesResult;
+          case 'read':
+            return {
+              ok: true,
+              values: (await ws.readValues(params.refs)).map((v) => (v.state === 'here' ? { state: v.state, b64: b4a.toString(v.bytes, 'base64') } : v)),
+            } satisfies WsValuesResult;
+          case 'clear':
+            await ws.clearValues(params.refs);
+            return { ok: true } satisfies WsValuesResult;
+          case 'again':
+            return {
+              ok: true,
+              refs: await ws.sealValuesAgain(params.refs, {
+                for: params.for,
+                ...(params.path === undefined ? {} : { path: params.path }),
+                ...(params.entryHex === undefined ? {} : { entry: hexToBytes(params.entryHex) }),
+              }),
+            } satisfies WsValuesResult;
+        }
+        throw new Error('no such op on values');
+      }
       case 'wsFlush': {
         const ws = this.require(params.handle);
         const r = await ws.flushStore();
@@ -1346,6 +1375,10 @@ export class WorkspaceChild {
       }),
       ws.onStatus((status) => {
         const evt: StatusEvent = { event: 'status', handle, ...status };
+        this.send(evt);
+      }),
+      ws.onValues((change) => {
+        const evt: ValuesEvent = { event: 'values', handle, ...change };
         this.send(evt);
       }),
       // Only ever fires for the Owner's, an Admin's or a Manager's handle:

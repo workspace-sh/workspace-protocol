@@ -27,6 +27,7 @@ export type Response =
 
 import type { FormAdded } from '../share/form-wire.ts';
 import type { SyncFilesInput, TrackedFile } from '../files-types.ts';
+import type { ValueReaders, ValueRef, ValuesChange, ValueState } from '../values-types.ts';
 import type { Admission, AskStage, JoinStage, RequestEnded } from '../types.ts';
 
 // Re-exported because the per-platform clients speak this protocol and should
@@ -37,6 +38,7 @@ export type Event =
   | ChangeEvent
   | WorkingTreeEvent
   | StatusEvent
+  | ValuesEvent
   | JoinProgressEvent
   | RequestEvent
   | RequestEndedEvent
@@ -124,6 +126,12 @@ export interface WorkingTreeEvent {
   bytesHex: Hex | null;
 }
 
+/** Values came to this device, or went from it (`Workspace.onValues`). */
+export interface ValuesEvent extends ValuesChange {
+  event: 'values';
+  handle: string;
+}
+
 /** A workspace's peers, announce or writability changed. */
 export interface StatusEvent {
   event: 'status';
@@ -143,6 +151,8 @@ export interface StatusEvent {
   /** The only relays allowed, when `relays` is `listed`. Additive. */
   relayList?: Array<{ url: string; kind: 'serverless' | 'server'; host: string; operator: string }>;
   announce: 'pending' | 'announced' | 'failed' | 'local-only';
+  /** Values the log points to that aren't on this device yet. Absent for none. */
+  missingValues?: number;
   writable: boolean;
   /**
    * What this device may do, once its admission has reached it. Additive:
@@ -258,6 +268,7 @@ export type Method =
   | 'wsSyncFiles'
   | 'wsWriteBlob'
   | 'wsReadBlob'
+  | 'wsValues'
   | 'wsStatus'
   | 'wsClose'
   | 'wsShare'
@@ -453,8 +464,11 @@ export type Params =
    * names it, so a try made again with the same `entry` is the same answer from the same visitor.
    */
   | { method: 'formLink'; op: 'open' | 'add'; link: string; answerHex?: Hex; entry?: string; timeoutMs?: number }
-  /** `group`: sealed under that group's key, which only its members hold; the writer must be one. */
-  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string }
+  /**
+   * `group`: sealed under that group's key, which only its members hold; the writer must be one. `editors`: to
+   * those who edit its one path. `values`: the values it brings, which `wsValues` put.
+   */
+  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string; editors?: boolean; values?: ValueRef[] }
   | { method: 'wsEntries'; handle: string }
   | { method: 'wsEntriesSince'; handle: string; from: number; epoch?: string }
   /** Every entry with the writer key it came from, and this device's own writer key. */
@@ -484,6 +498,10 @@ export type Params =
   | ({ method: 'wsSyncFiles'; handle: string } & SyncFilesInput)
   | { method: 'wsWriteBlob'; handle: string; bytesHex: string; paths?: string[] }
   | { method: 'wsReadBlob'; handle: string; ref: TrackedFile['ref'] }
+  /** Values that can be erased (values.ts): `put`, `read`, `clear` and `again`, as the methods of `Workspace` say. */
+  | { method: 'wsValues'; handle: string; op: 'put'; path: string; for?: ValueReaders; valuesHex: Hex[] }
+  | { method: 'wsValues'; handle: string; op: 'read' | 'clear'; refs: ValueRef[] }
+  | { method: 'wsValues'; handle: string; op: 'again'; refs: ValueRef[]; for: ValueReaders; path?: string; entryHex?: Hex }
   | { method: 'wsStatus'; handle: string }
   | { method: 'wsClose'; handle: string }
   /**
@@ -731,6 +749,13 @@ export interface WsFormResult {
 export type FormLinkResult =
   | { ok: true; questionsHex?: Hex; expiresAt?: number | null; entry?: string }
   | { ok: false; reason: import('../share/form.ts').FormUnavailableReason; message: string };
+
+/** What `wsValues` answers: `refs` for `put` and `again`, `values` for `read`, by its op. Bytes as base64, as entries are. */
+export interface WsValuesResult {
+  ok: true;
+  refs?: ValueRef[];
+  values?: Array<{ state: 'here'; b64: string } | Exclude<ValueState, { state: 'here' }>>;
+}
 
 export interface WsListGroupsResult {
   groups: WireGroup[];
