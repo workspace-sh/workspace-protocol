@@ -25,7 +25,7 @@ const PEOPLE = `${TABLE}/tables/people`;
 /** What it takes to draw the table. */
 const SHOWN: Record<string, string> = {
   [`${TABLE}/meta.json`]: '{"title":"Sign ups"}\n',
-  [`${PEOPLE}/schema.json`]: '{"fields":[]}\n',
+  [`${PEOPLE}/schema.json`]: '{"fields":[{"id":"f-name","name":"name"},{"id":"f-email","name":"email"}]}\n',
   [`${PEOPLE}/views.json`]: '[]\n',
   [`${PEOPLE}/meta.json`]: '{}\n',
   [`${PEOPLE}/agreed.ndjson`]: '{"id":"w1","text":"Write to me."}\n',
@@ -38,7 +38,9 @@ const SHOWN: Record<string, string> = {
 };
 /** What it keeps for the people who edit it, and files nobody has said a guest needs. */
 const WITHHELD: Record<string, string> = {
-  [`${PEOPLE}/history.ndjson`]: HISTORY,
+  [`${PEOPLE}/history/0001.ndjson`]: '{"op":"set","was":"KEPT first"}\n',
+  [`${PEOPLE}/history/0002.ndjson`]: HISTORY,
+  [`${PEOPLE}/answers.ndjson`]: '{"id":"r1","received":"2026-10-01","form":"KEPT"}\n',
   [`${PEOPLE}/held.ndjson`]: HELD,
   [`${PEOPLE}/held.ndjson.tmp`]: HELD,
   [`${PEOPLE}/rows/0001.ndjson.orig`]: HELD,
@@ -49,10 +51,14 @@ const WITHHELD: Record<string, string> = {
   [`${TABLE}/tables/.people/schema.json`]: HELD,
   [`${PEOPLE}/attachments/Inner.table/tables/t/held.ndjson`]: HELD,
 };
+/** What was erased: for whoever edits, and nobody else. */
+const ERASED: Record<string, string> = {
+  [`${PEOPLE}/erased.ndjson`]: '{"id":"e1","row":"gone","on":"2027-01-04","reason":"asked"}\n{"id":"e2","row":"r1","field":"f-email","on":"2027-01-04","reason":"chosen"}\n',
+};
 /** Tables kept as one file, and one being written: each holds all of a table. */
 const PACKED = ['notes/Packed.table', 'notes/Packed.TABLE', 'notes/Export.table.zip', 'notes/Packed.table.tmp', 'notes/Packed.table.share-1-x.tmp'];
 
-const everything = { ...SHOWN, ...WITHHELD, 'notes/plan.md': 'See [people](Sign%20ups.table#table=people&embed=1)\n', 'notes/pry.md': `![a](<Sign ups.table/tables/people/held.ndjson>) ![b](Packed.table)\n` };
+const everything = { ...SHOWN, ...WITHHELD, ...ERASED, 'notes/plan.md': 'See [people](Sign%20ups.table#table=people&embed=1)\n', 'notes/pry.md': `![a](<Sign ups.table/tables/people/held.ndjson>) ![b](Packed.table)\n` };
 
 async function shared(paths: string[], access: Access, use: (files: SharedFiles, folder: string, sharing: Awaited<ReturnType<typeof startSharing>>) => Promise<void>): Promise<void> {
   const folder = await mkdtemp(join(tmpdir(), 'share-tables-'));
@@ -106,9 +112,9 @@ for (const [what, paths] of [
       for (const [path, text] of Object.entries(SHOWN)) assert.equal(await files.fs.readText(path), text, path);
       const seen = (await listed(files)).filter((p) => p.startsWith(`${TABLE}/`));
       assert.deepEqual(seen.sort(), Object.keys(SHOWN).sort());
-      for (const path of Object.keys(WITHHELD)) assert.deepEqual(await told(files, path), NOTHING, path);
+      for (const path of Object.keys({ ...WITHHELD, ...ERASED })) assert.deepEqual(await told(files, path), NOTHING, path);
       // The same names, written as another file system might take them.
-      for (const name of ['HISTORY.ndjson', 'Held.NDJSON', 'held.ndjson.', 'held.ndjson ', './held.ndjson', 'rows/../held.ndjson', 'held.ndjson/', '/held.ndjson']) {
+      for (const name of ['HISTORY/0001.ndjson', 'history.ndjson', 'history', 'Answers.ndjson', 'Held.NDJSON', 'held.ndjson.', 'held.ndjson ', './held.ndjson', 'rows/../held.ndjson', 'held.ndjson/', '/held.ndjson']) {
         assert.deepEqual(await told(files, `${PEOPLE}/${name}`), NOTHING, name);
       }
       assert.deepEqual(await told(files, `${TABLE.toUpperCase()}/tables/people/held.ndjson`), NOTHING);
@@ -157,17 +163,21 @@ test('an edit link’s save changes the table and leaves what it keeps as it was
     await files.fs.writeBytes(`${PEOPLE}/attachments/new.png`, new Uint8Array([1]));
     await files.fs.remove(`${PEOPLE}/bodies/ada--r1.md`);
 
-    for (const path of Object.keys(WITHHELD).filter((p) => !p.endsWith('history.ndjson') && !p.endsWith('.tmp'))) {
+    for (const path of Object.keys(WITHHELD).filter((p) => !p.includes('/history/') && !p.endsWith('.tmp'))) {
       await assert.rejects(files.fs.writeText(path, 'mine'), /not part of this share/, path);
       await assert.rejects(files.fs.remove(path), /not part of this share/, path);
       await assert.rejects(files.fs.rename(path, `${PEOPLE}/attachments/out.txt`), /not part of this share/, path);
       await assert.rejects(files.fs.rename(`${PEOPLE}/schema.json`, path), /not part of this share/, path);
     }
-    await assert.rejects(files.fs.remove(`${PEOPLE}/history.ndjson`), /not part of this share/);
-    await assert.rejects(files.fs.rename(`${PEOPLE}/history.ndjson`, `${PEOPLE}/attachments/out.txt`), /not part of this share/);
-    await assert.rejects(files.fs.rename(`${PEOPLE}/schema.json`, `${PEOPLE}/history.ndjson`), /not part of this share/);
+    for (const path of [`${PEOPLE}/history/0001.ndjson`, `${PEOPLE}/history`, ...Object.keys(ERASED)]) {
+      await assert.rejects(files.fs.remove(path), /not part of this share/, path);
+      await assert.rejects(files.fs.rename(path, `${PEOPLE}/attachments/out.txt`), /not part of this share|cannot be moved/, path);
+      await assert.rejects(files.fs.rename(`${PEOPLE}/schema.json`, path), /not part of this share/, path);
+    }
+    // A guest erases nothing, and takes back no erasure.
+    await assert.rejects(files.fs.writeText(`${PEOPLE}/erased.ndjson`, ''), /not part of this share/);
     await assert.rejects(files.fs.mkdir(`${PEOPLE}/held.ndjson`), /not part of this share/);
-    for (const [path, text] of Object.entries(WITHHELD)) assert.equal(await on(path), text, path);
+    for (const [path, text] of Object.entries({ ...WITHHELD, ...ERASED })) assert.equal(await on(path), text, path);
   });
 });
 
@@ -191,28 +201,80 @@ test('no folder of a table, nor the table, is moved by a guest to where its kept
   });
 });
 
-test('a guest’s edits are added to the table’s history, which the guest is never given', async () => {
+test('a guest’s edits are added to the table’s last history file, which the guest is never given', async () => {
   await shared([TABLE], 'edit', async (files, folder) => {
-    const path = `${PEOPLE}/history.ndjson`;
-    const on = () => readFile(join(folder, path), 'utf8');
-    // The page reads none, so what it writes is its own edit alone.
+    // As the `.table` library adds to a history it sees none of: a folder, and its first file.
+    const path = `${PEOPLE}/history/0001.ndjson`;
+    const on = (name = '0002.ndjson') => readFile(join(folder, PEOPLE, 'history', name), 'utf8');
+    await files.fs.mkdir(`${PEOPLE}/history`);
+    assert.equal(await files.fs.list(`${PEOPLE}/history`), null);
     assert.equal(await files.fs.readText(path), null);
     await files.fs.writeText(path, '{"op":"set","n":1}\n');
     assert.equal(await on(), `${HISTORY}{"op":"set","n":1}\n`);
+    assert.equal(await on('0001.ndjson'), WITHHELD[path]);
     assert.equal(await files.fs.readText(path), null);
     // Sent again with the one after it, as from a page holding what it wrote: each is there once.
     await files.fs.writeText(path, '{"op":"set","n":1}\n{"op":"set","n":2}');
     assert.equal(await on(), `${HISTORY}{"op":"set","n":1}\n{"op":"set","n":2}\n`);
     await files.fs.writeText(path, '');
     await assert.rejects(files.fs.writeText(path, 'not a line of history\n'), /not a table’s history/);
+    await assert.rejects(files.fs.writeText(`${PEOPLE}/history/notes.ndjson`, '{"n":1}\n'), /not part of this share/);
+    await assert.rejects(files.fs.writeText(`${PEOPLE}/history.ndjson`, '{"n":1}\n'), /not part of this share/);
     assert.equal(await on(), `${HISTORY}{"op":"set","n":1}\n{"op":"set","n":2}\n`);
-    // Two at once: both are kept.
-    await Promise.all([files.fs.writeText(path, '{"n":3}\n'), files.fs.writeText(`${TABLE}/tables/old/history.ndjson`, '{"n":4}\n')]);
+    // Two at once, one to a table with no history yet: both are kept.
+    await Promise.all([files.fs.writeText(path, '{"n":3}\n'), files.fs.writeText(`${TABLE}/tables/old/history/0001.ndjson`, '{"n":4}\n')]);
     assert.ok((await on()).endsWith('{"n":3}\n'));
-    assert.equal(await readFile(join(folder, TABLE, 'tables/old/history.ndjson'), 'utf8'), '{"n":4}\n');
+    assert.equal(await readFile(join(folder, TABLE, 'tables/old/history/0001.ndjson'), 'utf8'), '{"n":4}\n');
   });
   await shared([TABLE], 'view', async (files) => {
-    await assert.rejects(files.fs.writeText(`${PEOPLE}/history.ndjson`, '{"n":1}\n'), /can only view/);
+    await assert.rejects(files.fs.writeText(`${PEOPLE}/history/0001.ndjson`, '{"n":1}\n'), /can only view/);
+  });
+});
+
+test('a guest who edits is given what was erased, so its save can keep to it, and hears when more is', async () => {
+  const path = `${PEOPLE}/erased.ndjson`;
+  for (const [what, paths] of [['the table', [TABLE]], ['its folder', ['notes']]] as const) {
+    await shared([...paths], 'edit', async (files, _folder, sharing) => {
+      assert.equal(await files.fs.readText(path), ERASED[path], what);
+      assert.ok((await listed(files, PEOPLE)).includes(path));
+      const heard: string[] = [];
+      files.onChanged((p) => heard.push(p));
+      sharing.changed(path);
+      sharing.changed(`${PEOPLE}/answers.ndjson`);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(heard, [path]);
+    });
+  }
+});
+
+test('a guest who edits a document isn’t given what was erased from the tables it embeds', async () => {
+  await shared(['notes/plan.md'], 'edit', async (files) => {
+    assert.equal(await files.fs.readText(`${PEOPLE}/rows/0001.ndjson`), SHOWN[`${PEOPLE}/rows/0001.ndjson`]);
+    assert.deepEqual(await told(files, `${PEOPLE}/erased.ndjson`), NOTHING);
+  });
+});
+
+test('what a guest hadn’t heard was erased isn’t brought back by the history it sends', async () => {
+  await shared([TABLE], 'edit', async (files, folder) => {
+    const lines = [
+      { op: 'set', row: 'gone', field: 'name', to: 'KEPT' },
+      { op: 'delete', row: 'gone', values: { id: 'gone', name: 'KEPT' } },
+      { op: 'set', row: 'r1', field: 'email', to: 'KEPT@example.org' },
+      { op: 'set', row: 'r1', field: 'mail', to: 'KEPT@example.org' },
+      { op: 'later', row: 'r1', what: 'KEPT' },
+      { op: 'delete', row: 'r1', values: { id: 'r1', name: 'Ada', email: 'KEPT@example.org' }, cells: { email: { expr: 'KEPT' }, name: { expr: '(x)' } } },
+      { op: 'set', row: 'r1', field: 'email', to: 'new@example.org', 'erased.after': ['e2'] },
+      { op: 'set', row: 'r1', field: 'name', to: 'Ada' },
+      { op: 'page', row: 'r1', to: 'Text' },
+      { op: 'set', row: 'r2', field: 'email', to: 'other@example.org' },
+    ];
+    await files.fs.writeText(`${PEOPLE}/history/0001.ndjson`, lines.map((l) => JSON.stringify(l)).join('\n'));
+    const added = (await readFile(join(folder, PEOPLE, 'history/0002.ndjson'), 'utf8')).slice(HISTORY.length);
+    assert.ok(!added.includes('KEPT'));
+    assert.deepEqual(added.trim().split('\n').map((l) => JSON.parse(l) as unknown), [
+      { op: 'delete', row: 'r1', values: { id: 'r1', name: 'Ada' }, cells: { name: { expr: '(x)' } } },
+      ...lines.slice(6),
+    ]);
   });
 });
 
@@ -220,7 +282,7 @@ test('a guest isn’t told when a file it isn’t given changes', async () => {
   await shared(['notes'], 'view', async (files, _folder, sharing) => {
     const heard: string[] = [];
     files.onChanged((p) => heard.push(p));
-    for (const path of Object.keys(WITHHELD)) sharing.changed(path);
+    for (const path of Object.keys({ ...WITHHELD, ...ERASED })) sharing.changed(path);
     sharing.changed(TABLE);
     sharing.changed(`${PEOPLE}/schema.json`);
     await new Promise((r) => setTimeout(r, 300));

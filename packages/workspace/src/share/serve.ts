@@ -31,7 +31,7 @@ import { didFromPublicKey } from '@workspace.sh/p2p-runtime/did';
 import { checkGuestRequest } from './grant.ts';
 
 import { ShareScope, SharePathError, cleanPath, isPrivateName } from './paths.ts';
-import { historyWith, isGiven, isListed, isTableFolder, isTableHistory } from './tables.ts';
+import { historyFileFor, historyFiles, historyOf, historyWith, isGiven, isListed, isTableFolder } from './tables.ts';
 import { MAX_DOCUMENT_BYTES, assetsFolderOf, isMarkdownFile, isTextBundle, referencedPaths } from './resources.ts';
 import { CHUNK, MAX_WRITE_BYTES, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
 
@@ -342,10 +342,12 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     if (scope.covers(path) || within(path, assetsFolders()) || shows(path, await resources())) return path;
     throw new Refusal(`not part of this share: ${path}`);
   };
+  /** What this link lets its guest do at `path`: a table a document only embeds isn't its guest's to change. */
+  const reach = (path: string): Access => (access === 'edit' && (scope.covers(path) || within(path, assetsFolders())) ? 'edit' : 'view');
   /** A file the guest may read, or null for one kept back: it reads as not there. */
   const givenFile = async (value: unknown): Promise<string | null> => {
     const path = await shared(value);
-    return isGiven(path, 'file') ? path : null;
+    return isGiven(path, 'file', reach(path)) ? path : null;
   };
   /** A path an edit link may change: what the share was made with, and its documents' pictures folders. */
   const writable = (value: unknown): string => {
@@ -360,19 +362,34 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     if (!isGiven(path, kind)) throw new Refusal(`not part of this share: ${path}`);
     return path;
   };
-  /** Add a guest's edits to the history of the table they were made to. */
-  function addHistory(path: string, bytes: Uint8Array): Promise<void> {
+  const wholeFile = async (path: string): Promise<Uint8Array | null> => {
+    const size = await opts.fs.size(path);
+    return size === null ? null : opts.fs.readRange(path, 0, size);
+  };
+  const tableText = async (path: string): Promise<string | null> => {
+    const bytes = await wholeFile(path);
+    return bytes === null ? null : b4a.toString(bytes, 'utf8');
+  };
+  /** Add a guest's edits to the history of the table they were made to: in its last file, whichever the guest named, as it is given none. */
+  function addHistory(table: string, bytes: Uint8Array): Promise<void> {
     const add = async () => {
-      const size = await opts.fs.size(path);
-      const kept = size === null ? null : await opts.fs.readRange(path, 0, size);
+      const names = historyFiles(((await opts.fs.list(`${table}/history`)) ?? []).filter((e) => !e.directory).map((e) => e.name));
+      const last = names.at(-1);
+      const name = historyFileFor(names, last === undefined ? 0 : ((await opts.fs.size(`${table}/history/${last}`)) ?? 0));
+      const path = `${table}/history/${name}`;
+      const kept = await wholeFile(path);
       let next: string | null;
       try {
-        next = historyWith(kept ? b4a.toString(kept, 'utf8') : '', b4a.toString(bytes, 'utf8'));
+        next = historyWith(kept ? b4a.toString(kept, 'utf8') : '', b4a.toString(bytes, 'utf8'), {
+          erased: await tableText(`${table}/erased.ndjson`),
+          schema: await tableText(`${table}/schema.json`),
+        });
       } catch (error) {
         throw new Refusal((error as Error).message);
       }
       if (next === null) return;
       const whole = b4a.from(next, 'utf8') as Uint8Array;
+      if (names.length === 0) await opts.fs.mkdir(`${table}/history`);
       if (opts.save) await opts.save(path, whole, kept);
       else await opts.fs.writeBytes(path, whole);
     };
@@ -400,7 +417,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         if (scope.covers(path) || within(path, assetsFolders()) || within(path, names.filter(isTable))) {
           const entries = isGiven(path, 'folder') ? await opts.fs.list(path) : null;
           const at = path === '' ? '' : `${path}/`;
-          return { result: entries === null ? null : entries.filter((e) => !isPrivateName(e.name) && isListed(at + e.name, e.directory)) };
+          return { result: entries === null ? null : entries.filter((e) => !isPrivateName(e.name) && isListed(at + e.name, e.directory, reach(at + e.name))) };
         }
         const leads = new ShareScope([...scope.paths, ...assetsFolders(), ...names]).leadsTo(path);
         if (leads.length === 0) throw new Refusal(`not part of this share: ${path}`);
@@ -408,7 +425,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         for (const { name, beyond } of leads) {
           const full = path === '' ? name : `${path}/${name}`;
           if (beyond) entries.push({ name, directory: true });
-          else if (!isListed(full, false) && !isListed(full, true)) continue;
+          else if (!isListed(full, false, reach(full)) && !isListed(full, true)) continue;
           else if ((await opts.fs.size(full)) !== null) entries.push({ name, directory: false });
           else if ((await opts.fs.list(full)) !== null) entries.push({ name, directory: true });
         }
@@ -434,8 +451,8 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         return { result: { size }, data: bytes };
       }
       case 'write': {
-        const history = isTableHistory(writable(req.path));
-        const path = history ? writable(req.path) : writableOf(req.path, 'file');
+        const history = historyOf(writable(req.path), 'file');
+        const path = history !== null ? writable(req.path) : writableOf(req.path, 'file');
         // `base`: a piece of what the edit was made to, sent before the edit's own pieces.
         const base = req.part === 'base';
         const pieces = base ? stagedBase : staged;
@@ -456,8 +473,8 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         const basedOn = stagedBase.get(path);
         stagedBase.delete(path);
         const bytes = b4a.concat(parts) as Uint8Array;
-        if (history) {
-          await addHistory(path, bytes);
+        if (history !== null) {
+          await addHistory(history, bytes);
           return {};
         }
         await checkNames(path, bytes);
@@ -467,6 +484,8 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         return {};
       }
       case 'mkdir':
+        // A table's history folder is made with the first edit there is to put in it.
+        if (historyOf(writable(req.path), 'folder') !== null) return {};
         await opts.fs.mkdir(writableOf(req.path, 'folder'));
         return {};
       case 'rename': {
@@ -504,7 +523,7 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         return;
       }
       // A file kept back isn't the guest's to hear of. A table by its own path is: it changed.
-      if (!isGiven(clean, 'file') && !isGiven(clean, 'folder')) return;
+      if (!isGiven(clean, 'file', reach(clean)) && !isGiven(clean, 'folder')) return;
       if (isDocumentText(clean)) void resources().catch(() => undefined);
       if (scope.covers(clean) || within(clean, assetsFolders()) || shows(clean, needed)) send({ t: 'changed', path: clean });
     },
