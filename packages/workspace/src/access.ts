@@ -21,6 +21,7 @@ import type { Envelope } from '@workspace.sh/portable-bootstrap';
 import { chainFor, containerEncode, delegate, readChains, type Principal } from '@workspace.sh/ucan-boundary';
 
 import { groupHolders, groupPathBoxes, recordGroupGrant } from './groups.ts';
+import { editorBoxes } from './editors.ts';
 import { appendKey, boxedTo, keyRecords, membership, pathGrantCommands, recordGrant, recordUngrant, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
 import {
   boxTo,
@@ -410,6 +411,16 @@ export async function moveShared(
     for (const [path, role] of g.paths) if (moved(path)) await recordGroupGrant(actor.base, actor.signer, actor.rootDid, { path: renamed(path), id: g.id, role });
   }
   await actor.base.update();
+  // Its editors' keys too, for whoever edits there now: every one, as what waits there was sealed under any of them.
+  const after = await stateOf(actor);
+  for (const scope of ring.scopes()) {
+    if (scope.kind !== 'editors' || !moved(scope.path)) continue;
+    const at: KeyScope = { kind: 'editors', path: renamed(scope.path) };
+    let epoch = epochOf(after.records, at);
+    for (const { ref, key } of ring.all(scope)) {
+      await appendKey(actor.base, actor.signer, actor.rootDid, { scope: at, epoch: ++epoch, id: ref.id }, editorBoxes(actor, after.state, at.path, key), true);
+    }
+  }
 }
 
 

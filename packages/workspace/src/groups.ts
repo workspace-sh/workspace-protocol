@@ -288,6 +288,7 @@ export async function selfInvoked(
 export function groupKeyAuthority(state: Membership, did: Did, scope: KeyScope, need: number): boolean {
   if (scope.kind === 'group') return inGroup(state, scope.id, did);
   if (scope.kind === 'path') return groupPathRank(state, did, scope.path) >= need;
+  if (scope.kind === 'editors') return groupPathRank(state, did, scope.path) >= RANK.editor;
   return false;
 }
 

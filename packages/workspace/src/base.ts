@@ -170,7 +170,8 @@ export type SystemRecord =
   | { t: 'deliver'; to: Did; role: Role; by: Did; envelope: string; cid: string }
   /** The admin sets what a member it admitted may do; the latest one counts. */
   | { t: 'role'; did: Did; role: Role; cid?: string }
-  | { t: 'writer'; did: Did; key: LogKey; blobs?: LogKey }
+  /** `values`: its values log (values.ts), which only entries from this writer bring anything from. */
+  | { t: 'writer'; did: Did; key: LogKey; blobs?: LogKey; values?: LogKey }
   /**
    * What the device writing to `key` calls itself; the latest one counts.
    * `at` is how long the data view was when it was applied: the entries from
@@ -783,11 +784,13 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
             await record({ t: 'key', ...ref, by: a.issuer, sealedBy: boxes, cid: a.cid });
             continue;
           }
-          const scopePath = ref.scope.kind === 'path' ? ref.scope.path : null;
+          const scopePath = ref.scope.kind === 'root' ? null : ref.scope.path;
+          // A path's editors' key (editors.ts) is minted, given and held by those who edit there, and nobody else.
           if (scopePath !== null && (a.args.path !== scopePath || !isWorkspacePath(scopePath))) continue;
           const issuer = a.issuer === rootDid ? rootDid : (state.via.get(a.issuer) ?? a.issuer);
           const reach = scopePath === null ? wholeRank(state, rootDid, a.issuer) : pathRank(state, rootDid, a.issuer, scopePath);
-          if (reach < (minted !== null ? RANK.editor : RANK.viewer)) continue;
+          const editors = ref.scope.kind === 'editors';
+          if (reach < (minted !== null || editors ? RANK.editor : RANK.viewer)) continue;
           const known = records.some((r) => r.t === 'key' && sameKey(r, ref));
           if (minted === null && !known) continue;
           // A new key is minted at the next epoch for its scope, or at the newest one, as two devices minting at once
@@ -802,17 +805,18 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
               // Never the root key to someone admitted to paths alone; otherwise anyone the log admits to the scope.
               const rank = scopePath === null ? wholeRank(state, rootDid, b.to) : pathRank(state, rootDid, b.to, scopePath);
               if (scopePath === null && state.scoped.has(state.via.get(b.to) ?? b.to)) fits = false;
-              else if (issuer !== rootDid && b.to !== rootDid && rank < RANK.viewer) fits = false;
+              else if (issuer !== rootDid && b.to !== rootDid && rank < (editors ? RANK.editor : RANK.viewer)) fits = false;
             } else {
               // Under a key of a folder above it, already in the log; the root's key has nothing above it.
               const parent = b.under;
               const above =
                 scopePath !== null &&
+                !editors &&
                 (parent.scope.kind === 'root' ||
                   (parent.scope.kind === 'path' && parent.scope.path.endsWith('/') && parent.scope.path !== scopePath && pathUnder(scopePath, parent.scope.path)));
               const known = (ref: KeyRef) => records.some((r) => r.t === 'key' && sameKey(r, ref));
               // Or under the key of a group the path was given to (groups.ts).
-              if (!(above && known(parent)) && !(scopePath !== null && groupHoldsUnder(state, parent, scopePath, known))) fits = false;
+              if (!(above && known(parent)) && !(scopePath !== null && !editors && groupHoldsUnder(state, parent, scopePath, known))) fits = false;
             }
             if (!fits) break;
           }
@@ -1009,13 +1013,14 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
           if (a === null || a.args.base !== baseKey() || a.args.writerKey !== node.from) continue;
           const did = a.issuer;
           const blobs = typeof a.args.blobs === 'string' ? (a.args.blobs as LogKey) : undefined;
+          const values = typeof a.args.values === 'string' && /^[0-9a-f]{64}$/.test(a.args.values) ? (a.args.values as LogKey) : undefined;
           if (!state.members.has(did) || state.removed.has(did)) continue;
           if (a.held === null ? !groupWrites(state, did) : !writesAnywhere(state, did, roleOf)) continue;
           if ((state.writers.get(did) ?? []).some((w) => w.key === node.from)) continue;
           await host.ackWriter(node.from);
           await host.addWriter(node.from, { indexer: false });
           state.writers.set(did, [...(state.writers.get(did) ?? []), { key: node.from, ...(blobs ? { blobs } : {}) }]);
-          await record({ t: 'writer', did, key: node.from, ...(blobs ? { blobs } : {}) });
+          await record({ t: 'writer', did, key: node.from, ...(blobs ? { blobs } : {}), ...(values ? { values } : {}) });
         } else if (v.t === 'share' && !node.optimistic) {
           const a = await authorisedOnce(v, SHARE);
           const share = parseShare(a?.args);
@@ -1304,7 +1309,7 @@ export async function appendKey(base: MultiLog, signer: Signer, rootDid: Did, re
   for (let at = 0; at < boxes.length || at === 0; at += MAX_BOXES) {
     const sealedBy = boxes.slice(at, at + MAX_BOXES);
     // A path scope's invocation names its path, for the `.path` policy of a grant limited to one.
-    const path = ref.scope.kind === 'path' ? { path: ref.scope.path } : {};
+    const path = 'path' in ref.scope ? { path: ref.scope.path } : {};
     // A group's member may hold what it gives through its group alone: its own invocation then (groups.ts).
     const cmd = mint && at === 0 ? KEY_MINT : KEY_GIVE;
     const args = { ...ref, ...path, sealedBy };
@@ -1450,7 +1455,7 @@ function boxesGiven(records: readonly SystemRecord[], ref: KeyRef, state: Member
  */
 export function boxedTo(records: readonly SystemRecord[], state: Membership, rootDid: Did, ref: KeyRef, me: Did): Set<Did> {
   const rank = (did: Did) =>
-    did === rootDid ? OWNER_RANK : ref.scope.kind === 'path' ? pathRank(state, rootDid, did, ref.scope.path) : wholeRank(state, rootDid, did);
+    did === rootDid ? OWNER_RANK : 'path' in ref.scope ? pathRank(state, rootDid, did, ref.scope.path) : wholeRank(state, rootDid, did);
   const mine = rank(me);
   const out = new Set<Did>();
   let minted = false;
@@ -1827,7 +1832,7 @@ export async function recordUnshare(
  * view, so the join comes causally after it and is never ordered before it.
  * True when a join was appended.
  */
-export async function askToWrite(base: MultiLog, signer: Signer, rootDid: Did, blobs: LogKey | undefined): Promise<boolean> {
+export async function askToWrite(base: MultiLog, signer: Signer, rootDid: Did, blobs: LogKey | undefined, values?: LogKey): Promise<boolean> {
   if (base.writable) return false;
   const did = signer.principal.did();
   const state = membership(await systemRecords(base));
@@ -1836,7 +1841,7 @@ export async function askToWrite(base: MultiLog, signer: Signer, rootDid: Did, b
   // A Viewer's join would not be applied; it asks once its role writes files.
   if (!writesAnywhere(state, did, roleOf)) return false;
   if ((writers.get(did) ?? []).some((w) => w.key === base.localWriterKey)) return false;
-  const args = { base: base.key, writerKey: base.localWriterKey, ...(blobs ? { blobs } : {}) };
+  const args = { base: base.key, writerKey: base.localWriterKey, ...(blobs ? { blobs } : {}), ...(values ? { values } : {}) };
   const { ucan, self } = groupWrites(state, did) ? await signedOrSelf(signer, rootDid, JOIN, args) : { ucan: await signed(signer, rootDid, JOIN, args), self: undefined };
   await base.append(tagged(SYSTEM, enc({ t: 'join', ucan, ...(self ? { self } : {}) })), { optimistic: true });
   return true;

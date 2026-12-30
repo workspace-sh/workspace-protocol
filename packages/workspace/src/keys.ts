@@ -5,7 +5,8 @@
 // `apply` has to read every block. What a document says is sealed again, under
 // the key of the scope that covers it: the workspace root's for now, a
 // folder's or a file's once paths are shared, a group's for what a group is
-// given. Holding `K0` alone opens no document.
+// given, a path's editors' for what its viewers may not open (editors.ts).
+// Holding `K0` alone opens no document.
 //
 // A key is minted in a `key` record: its scope, its epoch, its id, and boxes,
 // each the key sealed either to one device's public key (`to`) or under
@@ -23,7 +24,7 @@ import b4a from 'b4a';
 
 import { open, publicKeyFromDid, seal, sha256, unwrap, wrap, type Did, type Log, type LogKey } from '@workspace.sh/p2p-runtime';
 
-export type KeyScope = { kind: 'root' } | { kind: 'path'; path: string } | { kind: 'group'; id: string };
+export type KeyScope = { kind: 'root' } | { kind: 'path'; path: string } | { kind: 'group'; id: string } | { kind: 'editors'; path: string };
 
 /** A key, named: its scope, its epoch, and its id. */
 export interface KeyRef {
@@ -76,10 +77,11 @@ export function isWorkspacePath(path: unknown): path is string {
   return parts.length > 0 && parts.every((p) => p !== '' && p !== '.' && p !== '..') && parts[0] !== '.workspace';
 }
 
-/** Whether a scope's key may seal what touches `path`: the root's covers everything, a folder's (ending `/`) what is under it, a file's itself. */
+/** Whether a scope's key may seal what touches `path`: the root's covers everything, a folder's (ending `/`) what is under it, a file's itself, and an editors' key the one path it is for. */
 export function scopeCovers(scope: KeyScope, path: string): boolean {
   if (scope.kind === 'root') return true;
   if (scope.kind === 'path') return scope.path.endsWith('/') ? path.startsWith(scope.path) || `${path}/` === scope.path : path === scope.path;
+  if (scope.kind === 'editors') return path === scope.path;
   return false;
 }
 
@@ -112,7 +114,7 @@ export function keyId(key: Uint8Array): string {
 
 /** One string per scope, for maps. */
 export function scopeName(scope: KeyScope): string {
-  return scope.kind === 'root' ? 'root' : scope.kind === 'path' ? `path:${scope.path}` : `group:${scope.id}`;
+  return scope.kind === 'root' ? 'root' : scope.kind === 'group' ? `group:${scope.id}` : `${scope.kind}:${scope.path}`;
 }
 
 export const ROOT_SCOPE: KeyScope = { kind: 'root' };
@@ -121,7 +123,7 @@ function readScope(v: unknown): KeyScope | null {
   if (typeof v !== 'object' || v === null) return null;
   const s = v as Record<string, unknown>;
   if (s.kind === 'root') return ROOT_SCOPE;
-  if (s.kind === 'path' && typeof s.path === 'string' && s.path.length > 0 && s.path.length <= MAX_PATH_CHARS) return { kind: 'path', path: s.path };
+  if ((s.kind === 'path' || s.kind === 'editors') && typeof s.path === 'string' && s.path.length > 0 && s.path.length <= MAX_PATH_CHARS) return { kind: s.kind, path: s.path };
   if (s.kind === 'group' && typeof s.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(s.id)) return { kind: 'group', id: s.id };
   return null;
 }
@@ -185,11 +187,12 @@ export function boxUnder(key: Uint8Array, under: KeyRef, parent: Uint8Array): Ke
 /** The keys one device holds: scope → epoch → id → key. */
 export class Keyring {
   private readonly keys = new Map<string, Map<number, Map<string, Uint8Array>>>();
-  private readonly named = new Map<string, KeyScope>();
+  private readonly byName = new Map<string, KeyScope>();
+  private readonly ids = new Map<string, Uint8Array>();
 
   /** Every scope this device holds a key for. */
   scopes(): KeyScope[] {
-    return [...this.named.values()];
+    return [...this.byName.values()];
   }
 
   get size(): number {
@@ -206,14 +209,20 @@ export class Keyring {
     return this.keys.get(scopeName(ref.scope))?.get(ref.epoch)?.get(ref.id) ?? null;
   }
 
+  /** A key by its id alone, whichever scope it is held under: the id is a hash of the key, so it is that key and no other. */
+  named(id: string): Uint8Array | null {
+    return this.ids.get(id) ?? null;
+  }
+
   add(ref: KeyRef, key: Uint8Array): void {
     const name = scopeName(ref.scope);
-    this.named.set(name, ref.scope);
+    this.byName.set(name, ref.scope);
     const epochs = this.keys.get(name) ?? new Map<number, Map<string, Uint8Array>>();
     this.keys.set(name, epochs);
     const ids = epochs.get(ref.epoch) ?? new Map<string, Uint8Array>();
     epochs.set(ref.epoch, ids);
     ids.set(ref.id, key);
+    this.ids.set(ref.id, key);
   }
 
   /** Every key held for `scope`, the oldest epoch first. */
@@ -282,20 +291,21 @@ const SEALED = 0xb1;
 const MAX_HEADER_BYTES = 16 * 1024;
 
 /** A document entry sealed under `key`, with a header naming it. */
-export function sealBlock(entry: Uint8Array, ref: KeyRef, key: Uint8Array, paths: readonly string[] = []): Uint8Array {
-  return block({ paths: [...paths], key: ref }, seal(entry, key));
+export function sealBlock(entry: Uint8Array, ref: KeyRef, key: Uint8Array, paths: readonly string[] = [], more: Record<string, unknown> = {}): Uint8Array {
+  return block({ ...more, paths: [...paths], key: ref }, seal(entry, key));
 }
 
 /** A document entry sealed under a fresh key, boxed to each of `readers` alone. */
-export function sealBlockTo(entry: Uint8Array, readers: readonly Did[], paths: readonly string[], random: (n: number) => Uint8Array): Uint8Array {
+export function sealBlockTo(entry: Uint8Array, readers: readonly Did[], paths: readonly string[], random: (n: number) => Uint8Array, more: Record<string, unknown> = {}): Uint8Array {
   if (readers.length === 0 || readers.length > MAX_BOXES) throw new Error('an entry sealed to its readers needs between 1 and 256 of them');
   const key = random(KEY_BYTES);
   const sealedTo = readers.map((to) => ({ to, box: b4a.toString(wrap(key, publicKeyFromDid(to)), 'base64') }));
-  return block({ paths: [...paths], key: { sealedTo } }, seal(entry, key));
+  return block({ ...more, paths: [...paths], key: { sealedTo } }, seal(entry, key));
 }
 
 function block(head: BlockHeader, body: Uint8Array): Uint8Array {
   const header = b4a.from(JSON.stringify(head));
+  if (header.length > MAX_HEADER_BYTES) throw new Error('an entry names too many paths or values: write it as several');
   const out = new Uint8Array(5 + header.length + body.length);
   out[0] = SEALED;
   new DataView(out.buffer, out.byteOffset).setUint32(1, header.length);
