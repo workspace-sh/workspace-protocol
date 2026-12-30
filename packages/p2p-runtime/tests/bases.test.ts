@@ -197,6 +197,44 @@ test('a base replicates over the swarm, writers announced', async t => {
   assert.equal((await view(a))[0]!.path, 'from-b.md');
 });
 
+test('a block read while the base has it off its view for a moment is read once it is back', async t => {
+  const runtime = new NodeRuntime({ swarm: false });
+  await runtime.ready();
+  t.after(() => runtime.close());
+  const base = await runtime.createBase(options());
+  await base.append(enc({ t: 'put', path: 'a.md' }));
+  await base.update();
+  const { view } = (base as unknown as { base: { view: { data: { get(i: number, o?: object): Promise<Uint8Array | null> } } } }).base;
+  // Asked for between the two, nobody has it to give: that request is never answered.
+  const { get } = view.data;
+  let gone = true;
+  view.data.get = async (i, o) => (!gone ? get.call(view.data, i, o) : (o as { wait?: boolean } | undefined)?.wait === false ? null : new Promise(() => {}));
+  const read = base.get(0);
+  await new Promise((r) => setTimeout(r, 20));
+  gone = false;
+  await base.append(enc({ t: 'put', path: 'b.md' }));
+  assert.match(new TextDecoder().decode(await read), /a\.md/);
+});
+
+test('a device with a new store writes a log of its own, not the one it wrote with the old store', async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dirs = ['old', 'new'].map((name) => mkdtempSync(join(tmpdir(), `base-${name}-`)));
+  t.after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+  const key = 'ab'.repeat(32);
+  const writer = async (storage: string) => {
+    const runtime = new NodeRuntime({ storage, swarm: false, identitySeed: new Uint8Array(32).fill(6) });
+    await runtime.ready();
+    const { localWriterKey } = await runtime.openBase(key, options());
+    await runtime.close();
+    return localWriterKey;
+  };
+  const first = await writer(dirs[0]!);
+  assert.equal(await writer(dirs[0]!), first, 'the same store, the same log');
+  assert.notEqual(await writer(dirs[1]!), first);
+});
+
 test('the creator is still a writer after its runtime restarts', async t => {
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');

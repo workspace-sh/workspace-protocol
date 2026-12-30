@@ -20,7 +20,7 @@
 // hyperswarm call. The whole point of this package is that the consuming app
 // shouldn't care about Hypercore at all, only about logs and topics.
 
-import { existsSync, mkdirSync, mkdtempSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -1850,6 +1850,20 @@ export class NodeRuntime implements P2PRuntime {
     return log;
   }
 
+  /**
+   * A name this store alone has, made once and kept beside it. The keys of its
+   * logs are made from the device's identity, which outlives the store: a
+   * device that joins a workspace again in a new folder is the same device with
+   * nothing it wrote before. Were its log there the same log, its first block
+   * would be a second first block, and no other device could take either from
+   * then on.
+   */
+  private storeName(): string {
+    const at = join(this.storagePath, 'store-name');
+    if (!existsSync(at)) writeFileSync(at, randomName());
+    return String(readFileSync(at, 'utf8'));
+  }
+
   /** Replicate over an admitted connection: the store, and the bases' writer announcements. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private replicate(conn: any): void {
@@ -1891,7 +1905,7 @@ export class NodeRuntime implements P2PRuntime {
     if (existing) return existing;
     // Named by its key, so this device's input core for it is the same one
     // each time the base is opened.
-    const base = new NodeBase(this.store.namespace(`base/${key}`), b4a.from(key, 'hex'), opts, this.wakeup);
+    const base = new NodeBase(this.store.namespace(`base/${key}/${this.storeName()}`), b4a.from(key, 'hex'), opts, this.wakeup);
     await base.ready();
     this.bases.set(key, base);
     return base;

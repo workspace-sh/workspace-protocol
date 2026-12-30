@@ -385,8 +385,8 @@ export class Values {
     let ready: (values: Values) => void;
     const opened = new Promise<Values>((resolve) => (ready = resolve));
     const store = await args.openValues({ dir: `${args.folder}/.workspace/values/v1`, settled: async () => (await opened).settled() });
-    const own = await store.create(`values/${args.base.key}`);
-    const values = new Values({ base: args.base, store, own, k0: args.k0, creators: args.creators ?? (args.base.localWriterKey === args.base.key ? own.key : undefined) });
+    const own = await store.create(`values/${args.base.localWriterKey}`);
+    const values = new Values({ base: args.base, store, own, k0: args.k0, creators: args.creators ?? (args.base.localWriterKey === args.base.key ? own.key : undefined), rootDid: args.rootDid });
     ready!(values);
     void values.follow().catch(() => {});
     return values;
