@@ -111,6 +111,13 @@ interface SharedSwarm {
    */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   connections: Set<any>;
+  /**
+   * Direct connections something has arrived over. One that has only opened
+   * may carry nothing: a device can finish its side of the handshake while
+   * the other never hears of it, and such a connection ends 10 s later.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  heard: WeakSet<any>;
   /** Hands a connection that did not come from the swarm (a relayed one) to the same path. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   offer: (conn: any) => void;
@@ -246,6 +253,8 @@ class RelayManager {
   private soon: ReturnType<typeof setTimeout> | null = null;
   private soonAt = Infinity;
   private readonly onSwarmUpdate = () => this.wake();
+  /** Devices whose last direct connection opened and ended without carrying anything. */
+  private readonly nothingCame = new Set<string>();
   /** When each relayed device's direct path is next tried, and how long the wait is now. */
   private readonly directRetries = new Map<string, {at: number; wait: number}>();
   /** On a new network every relayed device is worth trying straight away. */
@@ -288,6 +297,7 @@ class RelayManager {
   /** What was learnt on the last link says nothing of this one. */
   linkChanged(): void {
     this.failures.clear();
+    this.nothingCame.clear();
     this.notBefore.clear();
     this.firstWanted.clear();
     this.wake();
@@ -297,12 +307,19 @@ class RelayManager {
     return this.wanted.size === 0;
   }
 
+  /** Over a relay, or directly once something has arrived: a direct connection that has only opened is still an attempt. */
   private connected(hex: string): boolean {
     for (const conn of this.made.connections) {
-      const key = (conn as { remotePublicKey?: Uint8Array }).remotePublicKey;
-      if (key && b4a.toString(b4a.from(key), 'hex') === hex) return true;
+      if (hexOf(conn) === hex && (conn.relayed === true || this.made.heard.has(conn))) return true;
     }
     return false;
+  }
+
+  /** A direct connection to this device works, or ended without having carried anything. */
+  directCame(hex: string, worked: boolean): void {
+    if (worked) this.nothingCame.delete(hex);
+    else this.nothingCame.add(hex);
+    this.wake();
   }
 
   /**
@@ -329,8 +346,12 @@ class RelayManager {
    * that cannot succeed does. The grace is there to give a direct connection
    * the chance to form first, and this one has had it. The swarm keeps
    * retrying, and a direct connection still ends a relayed one.
+   *
+   * One that opened and ended without carrying anything failed too, though
+   * the swarm counts it as made. While another is open it has its chance.
    */
   private directFailed(hex: string): boolean {
+    if (this.nothingCame.has(hex) && ![...this.made.connections].some((conn) => hexOf(conn) === hex)) return true;
     const info = this.made.swarm?.peers?.get?.(hex) as { attempts?: number; proven?: boolean } | undefined;
     return info !== undefined && (info.attempts ?? 0) > 0 && info.proven !== true;
   }
@@ -501,6 +522,7 @@ class RelayManager {
     this.suspended = false;
     // What was learnt before says nothing of the network it wakes on.
     this.failures.clear();
+    this.nothingCame.clear();
     this.notBefore.clear();
     this.firstWanted.clear();
     this.wake();
@@ -538,11 +560,36 @@ class RelayManager {
   }
 }
 
+/** The device at the other end of a connection, by its key in hex; undefined before it is known. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function hexOf(conn: any): string | undefined {
+  return conn?.remotePublicKey ? b4a.toString(b4a.from(conn.remotePublicKey), 'hex') : undefined;
+}
+
+/**
+ * Call `cb` once something from the other device has arrived over `conn`, not
+ * when it opens. The stream counts what it has decrypted; its raw stream is
+ * listened to, as listening to the connection itself would start it flowing
+ * before a workspace reads it.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function onceHeard(conn: any, cb: () => void): void {
+  const raw = conn.rawStream;
+  const look = () => {
+    if (!(conn.rawBytesRead > 0)) return;
+    raw?.off?.('data', look);
+    cb();
+  };
+  raw?.on?.('data', look);
+  look();
+}
+
 /**
  * A direct connection to a device ends the relayed one to it: the relay is
  * for when no direct path exists, and once one does the devices use it. The
  * workspaces have already been offered the direct connection, so replication
- * carries on over it.
+ * carries on over it. Only for one something has arrived over (`onceHeard`):
+ * giving up the relay for one that carries nothing leaves the devices apart.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function supersedeRelayed(made: Pick<SharedSwarm, 'connections'>, conn: any): void {
@@ -643,6 +690,7 @@ function acquireSwarm(
       pending: new Map(),
       connections: new Set(),
       offer: (conn) => accept(conn),
+      heard: new WeakSet(),
       relay: null,
       quiet: false,
       asleep: false,
@@ -651,6 +699,7 @@ function acquireSwarm(
       link: null,
     };
     const accept = (conn: unknown) => {
+      const direct = (conn as { relayed?: boolean }).relayed !== true;
       // Nobody has admitted it yet. If nobody does, it goes: with the gate no
       // longer destroying connections, this is what stops a peer holding one
       // open on a topic it has no access to.
@@ -671,10 +720,18 @@ function acquireSwarm(
           if (t !== undefined) clearTimeout(t);
           made.pending.delete(conn);
           made.connections.delete(conn);
+          const hex = hexOf(conn);
+          if (direct && hex !== undefined && !made.heard.has(conn)) made.relay?.directCame(hex, false);
         });
       }
       for (const member of made.members) member(conn);
-      supersedeRelayed(made, conn);
+      if (!direct) return;
+      onceHeard(conn, () => {
+        made.heard.add(conn as object);
+        const hex = hexOf(conn);
+        if (hex !== undefined) made.relay?.directCame(hex, true);
+        supersedeRelayed(made, conn);
+      });
     };
     swarm.on('connection', accept);
     made.link = linkSource.watch(swarm, bootstrap !== undefined);
