@@ -570,17 +570,22 @@ function hexOf(conn: any): string | undefined {
  * Call `cb` once something from the other device has arrived over `conn`, not
  * when it opens. The stream counts what it has decrypted; its raw stream is
  * listened to, as listening to the connection itself would start it flowing
- * before a workspace reads it.
+ * before a workspace reads it. Looked at once the stream has taken in what
+ * came: on the device that was connected to, it hears its raw stream after
+ * this does.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function onceHeard(conn: any, cb: () => void): void {
   const raw = conn.rawStream;
+  let heard = false;
   const look = () => {
-    if (!(conn.rawBytesRead > 0)) return;
-    raw?.off?.('data', look);
+    if (heard || !(conn.rawBytesRead > 0)) return;
+    heard = true;
+    raw?.off?.('data', came);
     cb();
   };
-  raw?.on?.('data', look);
+  const came = () => queueMicrotask(look);
+  raw?.on?.('data', came);
   look();
 }
 
@@ -726,6 +731,11 @@ function acquireSwarm(
       }
       for (const member of made.members) member(conn);
       if (!direct) return;
+      // Each side says something at once, so one that works is known to within
+      // a trip. With nothing to replicate, the first thing over it was the
+      // stream's own keep-alive, 5 to 10 s later: long enough to have gone to
+      // the relay with a direct connection there.
+      (conn as { sendKeepAlive?: () => void }).sendKeepAlive?.();
       onceHeard(conn, () => {
         made.heard.add(conn as object);
         const hex = hexOf(conn);

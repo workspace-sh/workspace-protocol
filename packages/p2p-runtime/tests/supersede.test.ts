@@ -26,17 +26,22 @@ test('a relayed connection ends nothing', () => {
   assert.equal(relayedOld.destroyed, false);
 });
 
-test('a connection counts once something has arrived over it, not when it opens', () => {
+test('a connection counts once something has arrived over it, not when it opens', async () => {
   const rawStream = new EventEmitter();
   const conn = { rawStream, rawBytesRead: 0 };
   let heard = 0;
   onceHeard(conn, () => void heard++);
+  // The stream listens after, as it does on the device that was connected to.
+  let arriving = 0;
+  rawStream.on('data', () => void (conn.rawBytesRead += arriving));
   // The end of the handshake: bytes, but nothing from the other device yet.
   rawStream.emit('data');
+  await Promise.resolve();
   assert.equal(heard, 0);
-  conn.rawBytesRead = 40;
+  arriving = 17;
   rawStream.emit('data');
   rawStream.emit('data');
+  await Promise.resolve();
   assert.equal(heard, 1);
-  assert.equal(rawStream.listenerCount('data'), 0);
+  assert.equal(rawStream.listenerCount('data'), 1);
 });
