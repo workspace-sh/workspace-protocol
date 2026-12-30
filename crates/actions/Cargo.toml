@@ -15,6 +15,11 @@ jiff = "0.2"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 hmac-sha256 = { version = "1", default-features = false }
 
+# A run is held to a depth measured in bytes of stack, and an unoptimised build
+# takes several times what a released one does: tests are held to the real one.
+[profile.test]
+opt-level = 1
+
 [profile.release]
 opt-level = 3
 lto = true

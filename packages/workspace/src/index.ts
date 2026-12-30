@@ -3261,8 +3261,14 @@ export class Workspace {
   private deliveryCursor = 0;
   /** The base's deliveries to this device already looked at, by CID. */
   private readonly baseDeliveriesSeen = new Set<string>();
-  /** One take-up at a time: each reads what the last one left. */
+  /** One take-up at a time, which closing waits for: it writes the folder. */
   private takingUp: Promise<boolean> = Promise.resolve(false);
+  /**
+   * One look for deliveries at a time: each goes on from where the last one
+   * stopped. Closing never waits for it: a record this device knows of but
+   * doesn't hold comes only from a peer, and none may ever let it in again.
+   */
+  private lookingForGrants: Promise<unknown> = Promise.resolve();
 
   /** Look for a newer grant whenever the base changes; ask to write when one was taken up. */
   private takeUpGrantInBackground(records: readonly SystemRecord[]): void {
@@ -3285,22 +3291,25 @@ export class Workspace {
    * presented from then on. True when one was taken up.
    */
   private takeUpDeliveredGrant(): Promise<boolean> {
-    const next = this.takingUp.then(
-      () => this.takeUpDeliveredGrantNow(),
-      () => this.takeUpDeliveredGrantNow(),
-    );
-    this.takingUp = next.catch(() => false);
-    return next;
+    const looked = this.lookingForGrants.then(() => this.newestDeliveredGrant());
+    this.lookingForGrants = looked.catch(() => {});
+    return looked.then((fresh) => {
+      if (!fresh || this.closed) return false;
+      const next = this.takingUp.then(() => (this.closed ? false : this.adoptGrant(fresh)));
+      this.takingUp = next.catch(() => false);
+      return next;
+    });
   }
 
-  private async takeUpDeliveredGrantNow(): Promise<boolean> {
-    if (this.closed) return false;
+  private async newestDeliveredGrant(): Promise<{ key: Uint8Array; chains: Awaited<ReturnType<typeof readChains>> } | undefined> {
+    if (this.closed) return undefined;
     const { deliveries, cursor } = await scanDeliveries(this.keyDeliveryLog, {
       selfDid: this.did,
       selfSecretKey: this.identitySecretKey,
       rootDid: this.rootDid,
       fromCursor: this.deliveryCursor,
     });
+    if (this.closed) return undefined;
     this.deliveryCursor = cursor;
     const found: Array<{ resource: string; key: Uint8Array; chains: Awaited<ReturnType<typeof readChains>> }> = [...deliveries];
     for (const r of await systemRecords(this.base)) {
@@ -3315,9 +3324,7 @@ export class Workspace {
       }
     }
     // A grant whose key is not this workspace's would leave the folder unopenable: never taken up.
-    const fresh = found.filter((d) => d.resource === this.resource && b4a.equals(d.key, this.k0) && this.chainsHold(d.chains)).at(-1);
-    if (!fresh || this.closed) return false;
-    return this.adoptGrant(fresh);
+    return found.filter((d) => d.resource === this.resource && b4a.equals(d.key, this.k0) && this.chainsHold(d.chains)).at(-1);
   }
 
   /**

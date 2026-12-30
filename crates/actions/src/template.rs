@@ -11,7 +11,7 @@ use crate::action::closest;
 use crate::markdown::{escaped, fragment, plain_text};
 
 const INLINE: &[&str] = &[
-    "span", "strong", "em", "del", "sub", "sup", "ins", "code", "a", "img", "br",
+    "span", "strong", "em", "del", "sub", "sup", "ins", "code", "a", "img", "br", "clock",
 ];
 const BLOCK: &[&str] = &[
     "p",
@@ -134,8 +134,184 @@ pub fn is_list(v: &Value) -> bool {
     matches!(el(v), Ok(Some(e)) if e.tag == "ul" || e.tag == "ol")
 }
 
+/// The longest an `:id` may be.
+const ID_CHARS: usize = 64;
+
+/// The `:id` that names an element a person can tap.
+fn id_of(e: &El) -> R<Option<String>> {
+    let Some(id) = e.word("id").filter(|_| e.attr("id") != Some(&Value::Nil)) else {
+        return Ok(None);
+    };
+    if e.tag == "a" {
+        return Err("a tap on :a follows its link, so it can't have an :id".into());
+    }
+    let ok = |c: char| c.is_ascii_alphanumeric() || "-_.:".contains(c);
+    if id.is_empty() || id.len() > ID_CHARS || !id.chars().all(ok) {
+        return Err(format!(
+            "{id:?} can't be an :id: it's 1 to {ID_CHARS} letters, digits, -, _, . or :"
+        ));
+    }
+    Ok(Some(id))
+}
+
+/// Every `:id` in `v` is well formed and used once, so a tap names one element.
+fn check_ids(v: &Value, seen: &mut std::collections::HashSet<String>) -> R<()> {
+    match el(v) {
+        Ok(Some(e)) => {
+            if let Some(id) = id_of(&e)? {
+                if seen.contains(&id) {
+                    return Err(format!("two elements have the :id {id:?}"));
+                }
+                seen.insert(id);
+            }
+            e.kids.iter().try_for_each(|k| check_ids(k, seen))
+        }
+        _ => items(v)
+            .unwrap_or(&[])
+            .iter()
+            .try_for_each(|k| check_ids(k, seen)),
+    }
+}
+
+/// How many pictures `v` has.
+fn pictures(v: &Value) -> usize {
+    match el(v) {
+        Ok(Some(e)) => {
+            usize::from(e.tag == "img") + e.kids.iter().map(|k| pictures(k)).sum::<usize>()
+        }
+        _ => items(v).unwrap_or(&[]).iter().map(pictures).sum(),
+    }
+}
+
+/// What holds of a whole value before any of it is written.
+fn check(v: &Value) -> R<()> {
+    let most = crate::totals::PICTURES;
+    if pictures(v) > most {
+        return Err(format!("one value shows at most {most} pictures"));
+    }
+    check_ids(v, &mut Default::default())
+}
+
+/// Whether `v` has a clock, which only a value drawn live can count.
+pub fn counts(v: &Value) -> bool {
+    match el(v) {
+        Ok(Some(e)) => e.tag == "clock" || e.kids.iter().any(|k| counts(k)),
+        _ => items(v).unwrap_or(&[]).iter().any(counts),
+    }
+}
+
+/// `[:clock {:from t}]`: the time since `t`, which the app counts.
+fn clock(e: &El) -> R<String> {
+    let from = e
+        .text("from")
+        .filter(|t| crate::markdown::is_time(t))
+        .ok_or(":clock needs {:from \"2026-12-30T18:00:00Z\"}")?;
+    Ok(format!(
+        "<time datetime=\"{}\" data-count=\"up\">0:00</time>",
+        html_text(&from)
+    ))
+}
+
+/// A size as HTML takes it: whole pixels, or a percentage.
+fn size(e: &El, name: &str) -> R<Option<String>> {
+    let Some(v) = e.attr(name).filter(|v| **v != Value::Nil) else {
+        return Ok(None);
+    };
+    let t = plain_text(v);
+    let digits = t.strip_suffix('%').unwrap_or(&t);
+    let fits = digits.len() <= 4 && digits.parse::<u32>().is_ok_and(|n| n > 0);
+    if !fits || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!(
+            "{name} is whole pixels, or like \"50%\", not {t:?}"
+        ));
+    }
+    Ok(Some(t))
+}
+
+/// One of `words`, as an attribute.
+fn one_of(e: &El, name: &str, words: &[&str]) -> R<Option<String>> {
+    let Some(w) = e.word(name).filter(|_| e.attr(name) != Some(&Value::Nil)) else {
+        return Ok(None);
+    };
+    if !words.contains(&w.as_str()) {
+        return Err(format!("{name} is {}, not {w:?}", words.join(", ")));
+    }
+    Ok(Some(w))
+}
+
+/// The most rows or columns one cell may cover, and the most places a table
+/// that's laid out may have, counting every one its cells cover: a few bytes
+/// can't ask for a grid no screen could draw. For raising if a board needs it.
+const SPAN: usize = 50;
+const PLACES: usize = 2_500;
+
+/// How many rows or columns a cell covers, when it says.
+fn span(e: &El, name: &str) -> R<Option<usize>> {
+    let Some(v) = e.attr(name).filter(|v| **v != Value::Nil) else {
+        return Ok(None);
+    };
+    match plain_text(v).parse::<usize>() {
+        Ok(n) if (1..=SPAN).contains(&n) => Ok(Some(n)),
+        _ => Err(format!("{name} is a whole number from 1 to {SPAN}")),
+    }
+}
+
+/// Fails when a table has more places than `PLACES`: its widest row, cells
+/// reaching down into it included, by its rows.
+fn check_places(e: &El) -> R<()> {
+    let mut across: Vec<usize> = Vec::new();
+    for (n, r) in e.kids.iter().enumerate() {
+        let Some(r) = el(r)? else { continue };
+        across.resize(across.len().max(n + 1), 0);
+        for c in &r.kids {
+            let (wide, tall) = match el(c)? {
+                Some(c) => (span(&c, "colspan")?, span(&c, "rowspan")?),
+                None => (None, None),
+            };
+            let end = n + tall.unwrap_or(1);
+            across.resize(across.len().max(end), 0);
+            for row in &mut across[n..end] {
+                *row += wide.unwrap_or(1);
+            }
+        }
+        let widest = across.iter().max().copied().unwrap_or(0);
+        if widest.saturating_mul(across.len()) > PLACES {
+            return Err(format!(
+                "a table with sized or named cells has at most {PLACES} places"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An element's own attributes, as HTML writes them. Nothing else it's given
+/// is written: no style, class or script.
+fn attributes(e: &El) -> R<String> {
+    let mut out = String::new();
+    let mut put = |name: &str, v: Option<String>| {
+        if let Some(v) = v {
+            out.push_str(&format!(" {name}=\"{v}\""));
+        }
+    };
+    put("id", id_of(e)?);
+    let cell = e.tag == "td" || e.tag == "th";
+    if cell || e.tag == "div" || e.tag == "table" {
+        put("width", size(e, "width")?);
+        put("align", one_of(e, "align", &["left", "center", "right"])?);
+    }
+    if cell {
+        put("height", size(e, "height")?);
+        put("valign", one_of(e, "valign", &["top", "middle", "bottom"])?);
+        for name in ["colspan", "rowspan"] {
+            put(name, span(e, name)?.map(|n| n.to_string()));
+        }
+    }
+    Ok(out)
+}
+
 /// `v` within a line. A list there is its items joined by commas.
 pub fn inline(v: &Value, at: At) -> R<String> {
+    check(v)?;
     Ok(edges(&emphasised(&inline_parts(v, at)?)).1.to_string())
 }
 
@@ -143,6 +319,11 @@ pub fn inline(v: &Value, at: At) -> R<String> {
 /// words and formatting, as HTML. It never breaks the line, since a blank one
 /// would end the block.
 pub fn inline_html(v: &Value) -> R<String> {
+    check(v)?;
+    html_line(v)
+}
+
+fn html_line(v: &Value) -> R<String> {
     let t = html_parts(v)?;
     let mut t = t.trim();
     while let Some(r) = t
@@ -169,7 +350,20 @@ fn html_text(s: &str) -> String {
         .collect()
 }
 
+/// `written`, named so a tap on it can be told from one beside it.
+fn named(id: Option<String>, written: String) -> String {
+    match id {
+        Some(id) => format!("<span id=\"{id}\">{written}</span>"),
+        None => written,
+    }
+}
+
 fn html_parts(v: &Value) -> R<String> {
+    let id = el(v)?.map(|e| id_of(&e)).transpose()?.flatten();
+    Ok(named(id, html_unnamed(v)?))
+}
+
+fn html_unnamed(v: &Value) -> R<String> {
     let every = |kids: &[&Value], between: &str| -> R<String> {
         let parts: R<Vec<String>> = kids.iter().map(|k| html_parts(k)).collect();
         Ok(parts?.join(between))
@@ -198,6 +392,7 @@ fn html_parts(v: &Value) -> R<String> {
             }
         }
         "br" => " <br>".into(),
+        "clock" => clock(&e)?,
         "a" => {
             let to = html_address(&e.text("href").ok_or(":a needs {:href address}")?)?;
             format!("<a href=\"{to}\">{}</a>", every(&e.kids, "")?)
@@ -296,6 +491,21 @@ fn edges(t: &str) -> (bool, &str, bool) {
 }
 
 fn inline_parts(v: &Value, at: At) -> R<String> {
+    let Some(id) = el(v)?.map(|e| id_of(&e)).transpose()?.flatten() else {
+        return inline_unnamed(v, at);
+    };
+    let t = inline_unnamed(v, At { first: false, ..at })?;
+    let (l, core, r) = edges(&t);
+    let gap = |on: bool| if on { " " } else { "" };
+    Ok(format!(
+        "{}{}{}",
+        gap(l),
+        named(Some(id), core.to_string()),
+        gap(r)
+    ))
+}
+
+fn inline_unnamed(v: &Value, at: At) -> R<String> {
     let Some(e) = el(v)? else {
         if let Some(xs) = items(v).filter(|xs| xs.iter().any(|x| items(x).is_some())) {
             let mut kids = Vec::new();
@@ -328,6 +538,7 @@ fn inline_parts(v: &Value, at: At) -> R<String> {
         "sup" => wrap("<sup>", "</sup>"),
         "ins" => wrap("<ins>", "</ins>"),
         "br" => Ok(if at.one_line { " " } else { "\\\n" }.into()),
+        "clock" => clock(&e),
         "code" => Ok(code(&e.kids, at.one_line)),
         "a" => {
             let to = address(&e.text("href").ok_or(":a needs {:href address}")?)?;
@@ -424,6 +635,7 @@ fn address(to: &str) -> R<String> {
 
 /// `v` on lines of its own.
 pub fn block(v: &Value) -> R<String> {
+    check(v)?;
     Ok(emphasised(&block_parts(v)?))
 }
 
@@ -433,6 +645,21 @@ fn line(kids: &[&Value], at: At) -> R<String> {
 }
 
 fn block_parts(v: &Value) -> R<String> {
+    let body = block_unnamed(v)?;
+    match el(v)? {
+        // These carry their own name: a table's is HTML's, and a word's is in its line.
+        Some(e) if BLOCK.contains(&e.tag) && e.tag != "table" => {
+            let attrs = attributes(&e)?;
+            Ok(match attrs.is_empty() {
+                true => body,
+                false => format!("<div{attrs}>\n\n{body}\n\n</div>"),
+            })
+        }
+        _ => Ok(body),
+    }
+}
+
+fn block_unnamed(v: &Value) -> R<String> {
     let start = At {
         first: true,
         one_line: false,
@@ -582,13 +809,15 @@ fn list(e: &El) -> R<String> {
         let (inner, below): (Vec<&Value>, Vec<&Value>) =
             kids.iter().copied().partition(|k| !is_block(k));
         let pad = " ".repeat(mark.len());
+        let id = item.as_ref().map(id_of).transpose()?.flatten();
         let mut text = line(
             &inner,
             At {
-                first: tick.is_empty(),
+                first: tick.is_empty() && id.is_none(),
                 one_line: false,
             },
         )?;
+        text = named(id, text);
         for b in below {
             if !text.is_empty() {
                 text.push('\n');
@@ -613,7 +842,66 @@ fn list(e: &El) -> R<String> {
     Ok(out.join("\n"))
 }
 
+/// Whether a table says something a Markdown one can't hold: a name, a size,
+/// or a cell across others.
+fn needs_html(e: &El) -> R<bool> {
+    let has = |e: &El, names: &[&str]| {
+        names
+            .iter()
+            .any(|n| e.attr(n).is_some_and(|v| *v != Value::Nil))
+    };
+    if has(e, &["id", "width", "align"]) {
+        return Ok(true);
+    }
+    for r in &e.kids {
+        let Some(r) = el(r)? else { continue };
+        if has(&r, &["id"]) {
+            return Ok(true);
+        }
+        for c in &r.kids {
+            let laid_out = ["id", "width", "height", "valign", "colspan", "rowspan"];
+            if el(c)?.is_some_and(|c| has(&c, &laid_out)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A table as HTML, one row to a line: a blank one would end it.
+fn html_table(e: &El) -> R<String> {
+    check_places(e)?;
+    let mut out = vec![format!("<table{}>", attributes(e)?)];
+    for k in &e.kids {
+        let Some(r) = el(k)?.filter(|r| r.tag == "tr") else {
+            return Err("a :table holds :tr rows".into());
+        };
+        let mut row = format!("<tr{}>", attributes(&r)?);
+        for c in &r.kids {
+            match el(c)? {
+                Some(c) if c.tag == "td" || c.tag == "th" => {
+                    let inside: R<Vec<String>> = c.kids.iter().map(|k| html_parts(k)).collect();
+                    let inside = inside?.concat();
+                    let tag = c.tag;
+                    row.push_str(&format!(
+                        "<{tag}{}>{}</{tag}>",
+                        attributes(&c)?,
+                        inside.trim()
+                    ));
+                }
+                _ => row.push_str(&format!("<td>{}</td>", html_line(c)?)),
+            }
+        }
+        out.push(row + "</tr>");
+    }
+    out.push("</table>".into());
+    Ok(out.join("\n"))
+}
+
 fn table(e: &El) -> R<String> {
+    if needs_html(e)? {
+        return html_table(e);
+    }
     let mut rows: Vec<Vec<(String, Option<String>)>> = Vec::new();
     for k in &e.kids {
         let Some(r) = el(k)?.filter(|r| r.tag == "tr") else {

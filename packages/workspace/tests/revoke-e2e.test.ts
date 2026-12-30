@@ -89,4 +89,74 @@ test('a member revoked while connected is dropped, is told why, and the admin’
   await new Promise((r) => setTimeout(r, 5_000));
   assert.equal(member.length, before, 'a write made after the revocation reached the revoked member');
   assert.equal(admin.status().peers, 0, 'the revoked member was let back in');
+
+  // Cut off knowing of a record it never got, and nobody will send it now: its
+  // workspace still opens, and still closes.
+  await member.close();
+  await closesLackingARecord({ store: join(base, 'bob-store'), folder: join(base, 'bob'), bootstrap });
 });
+
+test('a member who is offline and lacks a record it knows of still closes its workspace', { timeout: 120_000 }, async (t) => {
+  const createTestnet = require('hyperdht/testnet.js');
+  const testnet = await createTestnet(3);
+  const base = await mkdtemp(join(tmpdir(), 'ws-offline-close-'));
+  const bootstrap = testnet.bootstrap;
+  t.after(async () => {
+    await testnet.destroy();
+    await rm(base, { recursive: true, force: true });
+  });
+  const { decodeInvite } = await import('@workspace.sh/portable-bootstrap');
+  const admin = await Workspace.create({ createRuntime: runtimeIn(join(base, 'admin-store')), folder: join(base, 'admin'), rootSeed: ROOT_SEED, bootstrap });
+  await admin.write(new TextEncoder().encode('{"v":"first"}'));
+  const { link } = await admin.createInvite({ role: 'viewer' });
+  const member = await Workspace.askToJoin({
+    createRuntime: runtimeIn(join(base, 'bob-store')),
+    link: `workspace://v1/${admin.id}`,
+    folder: join(base, 'bob'),
+    identitySeed: BOB_SEED,
+    name: 'Bob',
+    invite: decodeInvite(link.slice(link.indexOf('#invite=') + '#invite='.length)),
+    bootstrap,
+    timeoutMs: 60_000,
+  });
+  await until('the member to read', () => member.length >= 1);
+  await member.close();
+  // Nobody else is there from here on.
+  await admin.close();
+  await closesLackingARecord({ store: join(base, 'bob-store'), folder: join(base, 'bob'), bootstrap });
+});
+
+/** Opens Bob's workspace with a key delivery log one record longer than what he holds, which nobody sends him, and closes it: within seconds. */
+async function closesLackingARecord({ store, folder, bootstrap }: { store: string; folder: string; bootstrap: CreateRuntimeOptions['bootstrap'] }): Promise<void> {
+  let asked = false;
+  const again = await Workspace.open({
+    createRuntime: async (opts: CreateRuntimeOptions) => {
+      const runtime = await runtimeIn(store)(opts);
+      const openLog = runtime.openLog.bind(runtime);
+      let opened = 0;
+      runtime.openLog = async (key) => {
+        const log = await openLog(key);
+        // The key delivery log is the first it opens.
+        if (opened++ > 0) return log;
+        const length = log.length + 1;
+        return new Proxy(log, {
+          get(target, name) {
+            if (name === 'length') return length;
+            if (name === 'get') return (index: number) => (index < target.length ? target.get(index) : ((asked = true), new Promise<never>(() => {})));
+            const value = Reflect.get(target, name, target) as unknown;
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      };
+      return runtime;
+    },
+    folder,
+    identitySeed: BOB_SEED,
+    bootstrap,
+  });
+  await until('the member to read the record it lacks', () => asked, 10_000);
+  await new Promise((r) => setTimeout(r, 1_000));
+  let closed = false;
+  void again.close().then(() => (closed = true));
+  await until('the workspace to close', () => closed, 3_000);
+}

@@ -24,8 +24,31 @@ pub enum Trigger {
     /// Once, at that moment.
     At(Timestamp),
     Cron(Cron, Zone),
+    /// A set of them, `#{:open :tap}`: any one runs the action. In the order they're tried.
+    Any(Vec<Trigger>),
     /// A trigger a later version adds: kept, never fired by this one.
     Unknown(Value),
+}
+
+impl Trigger {
+    /// Each trigger: itself, or every one of a set.
+    pub fn each(&self) -> &[Trigger] {
+        match self {
+            Trigger::Any(all) => all,
+            one => std::slice::from_ref(one),
+        }
+    }
+
+    /// Where it's tried among a set's. A set has no order of its own, and one
+    /// event can fire two (`:open` and a clock that's due): the one that says
+    /// more about why it ran comes first.
+    fn order(&self) -> u8 {
+        match self {
+            Trigger::At(_) | Trigger::Cron(..) => 0,
+            Trigger::Edit(_) | Trigger::Change(_) => 1,
+            _ => 2,
+        }
+    }
 }
 
 /// Which clock a schedule reads.
@@ -69,6 +92,20 @@ pub fn parse(on: Option<&Value>) -> Result<Trigger, String> {
         return Ok(Trigger::None);
     };
     match on {
+        Value::Set(all) => {
+            if all.is_empty() {
+                return Err("a set of triggers has at least one".into());
+            }
+            let mut each = all
+                .iter()
+                .map(|t| match t {
+                    Value::Set(_) => Err("a set of triggers can't hold another set".to_string()),
+                    t => parse(Some(t)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            each.sort_by_key(Trigger::order);
+            Ok(Trigger::Any(each))
+        }
         Value::Keyword(k) if k == "open" => Ok(Trigger::Open),
         Value::Keyword(k) if k == "tap" => Ok(Trigger::Tap),
         Value::Vector(items) => match items.as_slice() {

@@ -1,0 +1,46 @@
+{:id :game/word
+ :on #{:open :tap}
+ :needs {:who true :add ["Scores.table"]}
+ :as [:div
+      [:table {:align :center}
+       (for [row (:rows value)]
+         [:tr (for [c row] [:td {:width 40 :height 40 :align :center} (:mark c) [:br] [:strong (:letter c)]])])]
+      [:p (:says value)]
+      (for [keys (:keys value)]
+        [:p (for [k keys] [:span [:code {:id k} k] " "])])]
+ :fn
+ (fn [request env ctx]
+   (let [words ["crane" "slate" "pious" "mango" "tiger"]
+         day (quot (seconds-between "2026-12-30T00:00:00Z" (env/now)) 86400)
+         answer (nth words (mod day (count words)))
+         kept (:state ctx)
+         old (if (= day (:day kept)) kept {:day day :guesses [] :typed ""})
+         key (:part ctx)
+         over (or (some (fn [g] (= g answer)) (:guesses old)) (= 6 (count (:guesses old))))
+         typed (:typed old)
+         now (if (or over (nil? key)) old
+               (if (= key "delete") (assoc old :typed (subs typed 0 (max 0 (- (count typed) 1))))
+                 (if (= key "enter")
+                   (if (= 5 (count typed)) (assoc old :guesses (conj (:guesses old) typed) :typed "") old)
+                   (if (< (count typed) 5) (assoc old :typed (str typed key)) old))))
+         won (some (fn [g] (= g answer)) (:guesses now))
+         marks (fn [guess]
+                 (let [letters (str/split guess "") goal (str/split answer "")
+                       right (fn [i] (= (nth letters i) (nth goal i)))
+                       spare (fn [l] (count (filter (fn [i] (and (= l (nth goal i)) (not (right i)))) (range 5))))]
+                   (for [i (range 5)]
+                     (let [l (nth letters i)
+                           used (count (filter (fn [j] (and (= l (nth letters j)) (not (right j)))) (range i)))]
+                       {:letter (str/upper-case l)
+                        :mark (if (right i) "🟩" (if (< used (spare l)) "🟨" "⬛"))}))))
+         blank (fn [text] (let [ls (str/split text "")]
+                            (for [i (range 5)] {:letter (str/upper-case (or (nth ls i) "")) :mark "⬜"})))
+         rows (concat (map marks (:guesses now)) (if (or won (= 6 (count (:guesses now)))) [] [(blank (:typed now))]))]
+     {:state now
+      :show {:rows (concat rows (for [i (range (- 6 (count rows)))] (blank "")))
+             :says (if won (str "Solved in " (count (:guesses now)))
+                     (if (= 6 (count (:guesses now))) (str "It was " (str/upper-case answer)) "Guess the word"))
+             :keys [(str/split "qwertyuiop" "") (str/split "asdfghjkl" "")
+                    (concat ["enter"] (str/split "zxcvbnm" "") ["delete"])]}
+      :add (when (and won (not over))
+             {:to "Scores.table" :row {:day day :who (:id (:member ctx)) :guesses (count (:guesses now))}})}))}

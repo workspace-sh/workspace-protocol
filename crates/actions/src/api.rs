@@ -17,9 +17,10 @@ use serde_json::{json, Map, Value as J};
 use workspace_edn::{print, read, Value};
 
 use crate::action::{answer_of, parse_action, read_input, run, Limits, Needs, Outcome};
+use crate::chain::Chain;
 use crate::json::{from_json, read_json, to_json};
 use crate::place::{content_hash, Doc, Problem, Update};
-use crate::plan::{plan, Event};
+use crate::plan::{plan_with, Event, Led};
 use crate::size::READ_BYTES;
 use crate::trigger::Trigger;
 use crate::{canvas, markdown, table};
@@ -52,6 +53,9 @@ pub const OPS: &[&str] = &[
     "check",
     "block",
     "store",
+    "limits",
+    "spent",
+    "spend",
     "jsonToEdn",
     "ednToJson",
 ];
@@ -74,6 +78,9 @@ fn dispatch(op: &str, input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<
             let (text, files) = crate::assets::store(text(input, "text")?);
             Ok(json!({ "text": text, "files": files }))
         }
+        "limits" => Ok(crate::totals::limits()),
+        "spent" => spent_op(input),
+        "spend" => spend_op(input),
         "jsonToEdn" => {
             Ok(json!({ "edn": print(&from_json(input.get("json").unwrap_or(&J::Null))) }))
         }
@@ -128,7 +135,7 @@ fn needs_of(j: Option<&J>) -> Needs {
 
 fn describe(edn: &str) -> Result<J, String> {
     let a = parse_action(edn).map_err(|e| e.to_string())?;
-    let (on, of) = match &a.on {
+    let named = |t: &Trigger| match t {
         Trigger::None => ("none", None),
         Trigger::Open => ("open", None),
         Trigger::Tap => ("tap", None),
@@ -136,11 +143,27 @@ fn describe(edn: &str) -> Result<J, String> {
         Trigger::Change(p) => ("change", Some(p.clone())),
         Trigger::At(t) => ("at", Some(t.to_string())),
         Trigger::Cron(..) => ("cron", None),
+        Trigger::Any(_) => ("any", None),
         Trigger::Unknown(_) => ("unknown", None),
     };
-    Ok(
-        json!({ "id": a.id, "hash": content_hash(edn), "on": on, "of": of, "fresh": a.fresh, "needs": needs_json(&a.needs) }),
-    )
+    let (on, of) = named(&a.on);
+    let triggers: Vec<J> =
+        a.on.each()
+            .iter()
+            .map(|t| {
+                let (on, of) = named(t);
+                json!({ "on": on, "of": of })
+            })
+            .collect();
+    let commands: Vec<J> = a
+        .commands
+        .iter()
+        .map(|(name, label)| json!({ "name": name, "label": label }))
+        .collect();
+    Ok(json!({
+        "id": a.id, "hash": content_hash(edn), "on": on, "of": of, "triggers": triggers, "commands": commands,
+        "fresh": a.fresh, "needs": needs_json(&a.needs),
+    }))
 }
 
 // ----------------------------------------------------------------------------
@@ -187,7 +210,7 @@ fn doc_json(doc: &Doc) -> J {
 
 fn event_of(j: Option<&J>) -> Result<Event, String> {
     let bad = || {
-        "the event is \"open\", \"tick\", {\"tap\": key}, {\"edit\": name, \"row\": id} or {\"change\": path}".to_string()
+        "the event is \"open\", \"tick\", {\"tap\": key, \"part\": id, \"command\": name}, {\"edit\": name, \"row\": id} or {\"change\": path}".to_string()
     };
     match j {
         Some(J::String(s)) if s == "open" => Ok(Event::Open),
@@ -195,7 +218,11 @@ fn event_of(j: Option<&J>) -> Result<Event, String> {
         Some(J::Object(o)) => {
             let s = |k: &str| o.get(k).and_then(J::as_str).map(str::to_string);
             if let Some(key) = s("tap") {
-                Ok(Event::Tap(key))
+                Ok(Event::Tap {
+                    key,
+                    part: s("part"),
+                    command: s("command"),
+                })
             } else if let Some(name) = s("edit") {
                 Ok(Event::Edit {
                     name,
@@ -217,6 +244,47 @@ fn time(input: &J, key: &str) -> Result<Timestamp, String> {
         .map_err(|e| format!("{key}: {s:?} isn't an RFC 3339 time: {e}"))
 }
 
+/// What this device put aside for each action, by its id and its inputs: two
+/// markers alike share it, wherever they are in the document.
+fn states(input: &J) -> Result<Vec<(String, Value, Value)>, String> {
+    input
+        .get("states")
+        .and_then(J::as_array)
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            Ok((
+                text(s, "action")?.to_string(),
+                edn(s, "inputs")?,
+                edn(s, "stateEdn")?,
+            ))
+        })
+        .collect()
+}
+
+/// Whether an action, its document or a site has used all it may: the first
+/// of `of` that has, as `{"why", "until"}`, or null.
+fn spent_op(input: &J) -> Result<J, String> {
+    let now = time(input, "now")?;
+    let lower = input.get("lower");
+    for one in input.get("of").and_then(J::as_array).into_iter().flatten() {
+        let of = text(one, "of")?;
+        if let Some(s) = crate::totals::spent(of, one.get("used"), now, lower) {
+            return Ok(json!({ "spent": { "why": s.why, "until": s.until.to_string() } }));
+        }
+    }
+    Ok(json!({ "spent": null }))
+}
+
+/// What's been used, with `more` added to each: `{"used": […]}`, as given.
+fn spend_op(input: &J) -> Result<J, String> {
+    let now = time(input, "now")?;
+    let more = input.get("more").unwrap_or(&J::Null);
+    let used = input.get("used").and_then(J::as_array);
+    Ok(json!({ "used": used.into_iter().flatten()
+        .map(|u| crate::totals::add(Some(u), now, more)).collect::<Vec<_>>() }))
+}
+
 fn plan_op(input: &J) -> Result<J, String> {
     let doc = load(input)?;
     let event = event_of(input.get("event"))?;
@@ -224,13 +292,31 @@ fn plan_op(input: &J) -> Result<J, String> {
     let zone = input.get("zone").and_then(J::as_str);
     let grants = input.get("grants");
     let base = input.get("ctx").map_or(Value::Nil, from_json);
-    let p = plan(
+    let states = states(input)?;
+    let chain = Chain::read(input.get("chain"));
+    let path = input.get("path").and_then(J::as_str).unwrap_or("");
+    // What a person does, and a clock, start a chain of their own.
+    let from = match event {
+        Event::Change(_) | Event::Edit { .. } => &chain,
+        _ => &Chain::Person,
+    };
+    let p = plan_with(
         &doc,
         &event,
         now,
         zone,
         &|hash| needs_of(grants.and_then(|g| g.get(hash))),
         &base,
+        &|place| {
+            states
+                .iter()
+                .find(|(action, inputs, _)| *action == place.action && *inputs == place.inputs)
+                .map(|(_, _, state)| state.clone())
+        },
+        Led {
+            chain: &chain,
+            path,
+        },
     );
     Ok(json!({
         "runs": p.runs.iter().map(|r| json!({
@@ -242,6 +328,7 @@ fn plan_op(input: &J) -> Result<J, String> {
                 (Value::Keyword("granted".into()), r.granted.to_value()),
             ])),
             "slot": r.slot.map(|s| s.to_string()),
+            "chain": from.then(path, &r.action),
         })).collect::<Vec<_>>(),
         "held": p.held.iter().map(|h| json!({
             "key": h.key, "action": h.action, "why": h.why, "until": h.until.map(|u| u.to_string()),
@@ -254,6 +341,9 @@ fn plan_op(input: &J) -> Result<J, String> {
             j
         }).collect::<Vec<_>>(),
         "problems": problems_json(&p.problems),
+        "stopped": p.stopped,
+        // For a write that several of its actions made at once.
+        "chain": from.then(path, ""),
     }))
 }
 
@@ -278,11 +368,17 @@ fn apply_op(input: &J) -> Result<J, String> {
             keep: edn(r, "keepEdn")?,
         });
     }
+    // Drawn on this device from `{:show …}`, never saved.
+    let live = input.get("shown").and_then(J::as_bool).unwrap_or(false);
     match text(input, "format")? {
         "markdown" => {
-            let (text, skipped, problems) =
-                markdown::apply_reporting_with(text(input, "text")?, files(input), &updates);
-            Ok(json!({ "text": text, "skipped": skipped, "problems": problems_json(&problems) }))
+            let (text, skipped, problems, sizes) =
+                markdown::apply_as(text(input, "text")?, files(input), &updates, live);
+            // What each value took, for the totals.
+            let written: Map<String, J> = sizes.into_iter().map(|(k, n)| (k, json!(n))).collect();
+            Ok(
+                json!({ "text": text, "skipped": skipped, "problems": problems_json(&problems), "written": written }),
+            )
         }
         "canvas" => {
             let (text, skipped, problems) = canvas::apply_reporting(text(input, "text")?, &updates);
@@ -372,6 +468,13 @@ fn outcome_of(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<(Outcome
 }
 
 fn run_op(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String> {
+    let from = std::time::Instant::now();
+    let mut out = ran(input, interrupt)?;
+    out["computeUs"] = json!(from.elapsed().as_micros() as u64);
+    Ok(out)
+}
+
+fn ran(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String> {
     let (outcome, granted) = outcome_of(input, interrupt)?;
     let fetch_timeout = input
         .get("fetchTimeoutMs")
@@ -387,12 +490,14 @@ fn run_op(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String> {
     Ok(match &outcome {
         Outcome::Done {
             keep,
+            state,
             show,
             add,
             asked: a,
         } => json!({
             "status": "done",
             "keepEdn": keep.as_ref().map(print),
+            "stateEdn": state.as_ref().map(print),
             "showEdn": show.as_ref().map(print),
             "show": show.as_ref().map(markdown::plain_text),
             "addEdn": add.as_ref().map(print),
@@ -404,6 +509,8 @@ fn run_op(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String> {
             if let Some(href) = href(request) {
                 j["http"] = http(request, &href, &granted, fetch_timeout);
                 j["href"] = json!(href);
+                // What its requests are counted by, across every document.
+                j["site"] = json!(crate::action::https_host(&href).map(str::to_ascii_lowercase));
             }
             if matches!(get(request, "op"), Some(Value::Keyword(k)) if k == "read") {
                 j["maxBytes"] = json!(READ_BYTES);
@@ -631,7 +738,9 @@ fn answer_op(input: &J) -> Result<J, String> {
     } else {
         return Err("an answer has failed, status and body, text, table, or value".into());
     };
-    Ok(json!({ "answerEdn": print(&answer) }))
+    // What came back, for the totals: a fetch's answer, before it's read.
+    let bytes = input.get("body").and_then(J::as_str).map_or(0, str::len);
+    Ok(json!({ "answerEdn": print(&answer), "bytes": bytes }))
 }
 
 fn read_too_large() -> String {
@@ -758,7 +867,12 @@ fn record(input: &J) -> Result<Value, String> {
     let mut result = Vec::new();
     match text(outcome, "status")? {
         "done" => {
-            for (name, key) in [("keep", "keepEdn"), ("show", "showEdn"), ("add", "addEdn")] {
+            for (name, key) in [
+                ("keep", "keepEdn"),
+                ("state", "stateEdn"),
+                ("show", "showEdn"),
+                ("add", "addEdn"),
+            ] {
                 if outcome.get(key).is_some_and(J::is_string) {
                     result.push((k(name), edn(outcome, key)?));
                 }
@@ -799,11 +913,18 @@ fn check_op(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String>
     );
     let got = match &outcome {
         Outcome::Done {
-            keep, show, add, ..
+            keep,
+            state,
+            show,
+            add,
+            ..
         } => {
             let mut m = Vec::new();
             if let Some(v) = keep {
                 m.push((k("keep"), v.clone()));
+            }
+            if let Some(v) = state {
+                m.push((k("state"), v.clone()));
             }
             if let Some(v) = show {
                 m.push((k("show"), v.clone()));

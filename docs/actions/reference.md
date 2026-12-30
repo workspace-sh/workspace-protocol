@@ -16,11 +16,11 @@ differs. Decided 25 Nov 2026 unless marked **proposed**.
 | Key | What it says | Example |
 | --- | --- | --- |
 | `:id` | Its name: a keyword, unique where it's defined | `:geo/place` |
-| `:on` | When it runs (see [Triggers](#triggers)) | `:open` |
+| `:on` | When it runs (see [Triggers](#triggers)): one trigger, or a set of them | `:open`, `#{:open :tap}` |
 | `:fresh` | How long a kept value is good for, in `:seconds`, `:minutes`, `:hours`, `:days`, `:weeks`, `:months` or `:years` | `{:minutes 2}` |
 | `:as` | How its values are shown ([Templates](./templates.md)) | `[:strong value]` |
 | `:needs` | What it may ask for (see [Requests](#requests)) | `{:fetch ["nominatim.openstreetmap.org"]}` |
-| `:commands` | What a person can do to one of its values, in order; a tap runs the first ([Commands](#commands)). Not built yet | `[[:reveal "Reveal"] [:flag "Flag"]]` |
+| `:commands` | What a person can do to one of its values, in order; a tap runs the first ([Commands](#commands)) | `[[:reveal "Reveal"] [:flag "Flag"]]` |
 | `:fn` | The function: `(fn [request env ctx] …)` | |
 
 A key this version doesn't know is kept and ignored, so a later version
@@ -39,6 +39,8 @@ rest.
 | `:place` | Which kept value this run is for: `"m:0"` (a document's first marker), `"n:<node id>"`, `"r:<row id>:<field>"` |
 | `:last`, `:last-at` | The value kept now, as text in Markdown, and when it was kept, if it has run before |
 | `:places` | Not built yet. Every other place in this document that names this action, each as `{:place "m:3" :request {…} :last "…" :last-at "…"}`. A run may write these too ([Results](#results)). A line-start value whose words no longer match its `:check` isn't listed |
+| `:part` | Which part of the value was tapped: the `:id` its template gave that element, as text. Absent when the value has no parts, or the tap was on none of them |
+| `:state` | What this action last put aside on this device for this value ([Results](#results)). Absent before the first time. Two markers with the same action and inputs share it |
 | `:slot` | The moment a clock run is for |
 | `:member`, `:device` | Who is running it: `{:id … :name …}` and the device. Only with `:needs {:who true}`, granted; otherwise absent, from the run's record too. Decided 27 Dec 2026 |
 | `:locale` and others | Whatever the app supplied |
@@ -139,9 +141,10 @@ other name stays a string (`(get row "unit price")`).
 ## Commands
 
 What a person can do to a value, named by the action and offered by each
-app in its own way. The format names no gestures. Proposed 21 Dec 2026,
-not built yet. Decided 27 Dec 2026: a document's commands have no icons
-and sit apart from the app's own items, so none can look built in.
+app in its own way: a press and hold on a phone. The format names no
+gestures, and there's no trigger for pressing down or letting go. Decided
+30 Dec 2026. Decided 27 Dec 2026: a document's commands have no icons and
+sit apart from the app's own items, so none can look built in.
 
 ```clojure
 {:id :field/square :on :tap
@@ -219,7 +222,8 @@ seed. A template can't use them.
 | Result | Means |
 | --- | --- |
 | `{:keep v}` | Written into the document: synced, undoable, and marked with where it came from |
-| `{:show v}` | Drawn on this device only, never saved |
+| `{:show v}` | Drawn on this device only, never saved in the document |
+| `{:state s}` | Put aside on this device and given back as `ctx`'s `:state` next time; `nil` clears it. Never drawn, never synced, and not secret from whoever's device it is. At most 64 KB |
 | `{:add {:to "scores.table" :row {…}}}` | A row added to a `.table` ([Adding a row](#adding-a-row)). `nil` adds nothing |
 | `{:also {"m:3" v …}}` | Not built yet. Kept in other places of this document that name this action, by their `:place` from `ctx`'s `:places`. Written with `:keep` as one edit, so one undo takes them all back. Decided 21 Dec 2026 |
 
@@ -291,7 +295,7 @@ A small, pure part of Clojure over EDN values, with Clojure's names:
 
 - Forms: `let`, `if`, `when`, `do`, `and`, `or`, `fn`, `for`.
 - Functions: `=`, `not=`, `<`, `>`, `<=`, `>=`, `+`, `-`, `*`, `/`, `not`, `nil?`, `empty?`, `string?`, `number?`, `map?`, `vector?`, `count`, `first`, `second`, `last`, `rest`, `nth`, `get`, `get-in`, `assoc`, `contains?`, `keys`, `vals`, `vector`, `hash-map`, `concat`, `range`, `str`, `map`, `filter`, `reduce`, `sum`, `min`, `max`, `round`, `parse-number`.
-- Not built yet: text, with `clojure.string`'s names under `str/` (decided 21 Dec 2026): `subs`, `str/split`, `str/join`, `str/trim`, `str/blank?`, `str/includes?`, `str/starts-with?`, `str/ends-with?`, `str/index-of`, `str/replace`, `str/upper-case`, `str/lower-case`. They count in characters, as `count` does. A separator or pattern is plain text: EDN has no regular expressions.
+- Text, with `clojure.string`'s names under `str/` (decided 21 Dec 2026): `subs`, `str/split`, `str/join`, `str/trim`, `str/blank?`, `str/includes?`, `str/starts-with?`, `str/ends-with?`, `str/index-of`, `str/replace`, `str/upper-case`, `str/lower-case`. They count in characters, as `count` does. A separator or pattern is plain text: EDN has no regular expressions. `(str/split "cat" "")` is its letters.
 - Chance: `rand`, `rand-int`, `rand-nth`, `shuffle` ([Randomness](#randomness)).
 - Lists and whole numbers, with Clojure's names: `conj`, `some`, `every?`, `mod`, `quot`, `abs`, `sort`, `sort-by`, `distinct`. `sort` orders numbers or text, not a mix.
 - Time: `(seconds-between from to)`, whole seconds from one moment to another, each as `env/now` or `:last-at` gives it.
