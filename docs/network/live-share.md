@@ -21,6 +21,7 @@ says in each state.
 | Grant | `@workspace.sh/workspace/share` (`grant.ts`) | The sharing member's chain, then a UCAN delegation from it to the guest's key |
 | Guest | `@workspace.sh/workspace/share/guest` | `connect(link)`: the files as a TableFs, the access, change and close events. Browser-safe |
 | File service | `@workspace.sh/workspace/share` (`serve.ts`) | The sharing device's side of one guest connection |
+| Tables | `@workspace.sh/workspace/share` (`tables.ts`) | What a link gives of a `.table` |
 | Folder | `@workspace.sh/workspace/share/folder` | A folder on the sharing device as the share's files |
 | Sharing application | `@workspace.sh/share` | Holds a device's shares open at a relay and serves them |
 | Relay | `@workspace.sh/relay` | Unchanged: pairs two connections by meeting key |
@@ -167,6 +168,8 @@ And on every request:
   above what is shared lists only the names that lead to it;
 - a write comes from an edit grant, and does not remove or move what was
   shared itself;
+- of a `.table`, the file is one that draws it (see "What a link gives of a
+  table" below);
 - the folder adapter follows no symbolic links, because a link inside a
   shared folder could otherwise lead to files the share does not cover.
 
@@ -217,6 +220,34 @@ write is refused, as is moving another file over the document. A picture
 the guest adds goes in the pictures folder, which the link covers.
 
 An app can still name more paths for a link (`with` on `wsShare`).
+
+## What a link gives of a table
+
+A `.table` is a folder that also holds what is kept for the people who edit
+it: its edit history (`history.ndjson`) and the form answers held for review
+(`held.ndjson`). A link to files gives neither, however it covers the table:
+the table itself, a folder it is in, or a document that embeds it, to view or
+to edit.
+
+The sharing device gives a list of files and nothing else, so a file the
+format gains later is kept back until it is added here (`tables.ts`):
+
+- `meta.json`;
+- for each table under `tables/`: `schema.json`, `views.json`, `meta.json`,
+  `agreed.ndjson` (what its forms' consents said), its rows (`rows/` and the
+  earlier `rows.ndjson`), its cells' formulas (`cells/`), its pages (`bodies/`)
+  and its attachments.
+
+Any other file in a table reads as not there: it isn't listed, has no size or
+stamp, and the guest isn't told when it changes. A table kept as one file (a
+zip of all of it, a `.table.zip` too) is listed by its name, and its bytes are
+not given: they can't be parted from its history.
+
+An edit link changes only files it is given. A table, or a folder of one,
+isn't moved through a link, as what is given of it goes by where it is. A table can
+still be deleted. One file is written without being given: what a guest writes
+to `history.ndjson` is its own edits, and the sharing device adds the lines it
+hasn't already after the ones that are there.
 
 ## Several windows on one link
 
@@ -452,6 +483,11 @@ The visitor then checks that the key the Noise handshake proved is on the
 other end is the host key its link names, before sending anything typed. A
 member sends no chain of its own: holding the host key, from the log only
 members read, is the proof.
+
+A device that knows it was removed, or may no longer edit, answers no visitor:
+it stops waiting for them, and leaves the link on for the members who do. Its
+visitors are told nobody is there, not that an answer was added which no
+member would have.
 
 An editor who is removed may have kept the host key's seed. Turning the link
 off ends it for them too: the relay meets nobody there again, whoever asks, and

@@ -8,6 +8,7 @@
 //   - serve.ts  the sharing device's side of one connection
 //   - folder.ts a folder on this device as a share's files (`./share/folder`, not for browsers)
 //   - paths.ts  what a share covers
+//   - tables.ts what a share gives of a `.table`
 //   - form.ts   `openForm(link)`, a form link in a page, browser-safe (also `./share/form`)
 //   - form-serve.ts  the serving member's side of one connection to a form
 // The grant and each request under it are UCAN 1.0 (./grant.ts, ./form-grant.ts),

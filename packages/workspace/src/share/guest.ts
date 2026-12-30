@@ -25,6 +25,9 @@ import { guestRequest, readGuestGrant } from './grant.ts';
 import { decodeShareLink, EarlierLinkError, type ShareLink } from './link.ts';
 import { CHUNK, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
 
+// So a page that keeps a copy of what it read can keep none of what a link doesn't give (./tables.ts).
+export { isGiven } from './tables.ts';
+
 /** The files a share holds, in the shape of the .table library's TableFs. */
 export interface SharedFs {
   readText(path: string): Promise<string | null>;

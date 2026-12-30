@@ -286,7 +286,8 @@ export class WorkspaceChild {
         sharing: startSharing({
           seed: hexToBytes(seedHex),
           rootDid: ws.rootDid,
-          membership: () => ws.membership(),
+          // None once this device knows it was removed: it then serves no link, from the next connection on.
+          membership: () => (ws.status().accessRevokedAt === undefined ? ws.membership() : new Uint8Array(0)),
           isRevoked: (cid) => ws.isRevoked(cid),
           relay,
           folder,
@@ -399,8 +400,9 @@ export class WorkspaceChild {
     if (already) return already.look();
     const look = async () => {
       if (!this.formServing.has(handle)) return;
-      const links = await ws.linkShares().then(formsOf, () => null);
-      if (links === null || !this.formServing.has(handle)) return;
+      const all = await ws.linkShares().catch(() => null);
+      if (all === null || !this.formServing.has(handle)) return;
+      const links = formsOf(all);
       const key = heldKey(folder, seedHex, relay);
       await this.tellTurnedOff(ws, handle, folder, seedHex, relay, startSharing);
       // Nothing to serve, and nothing that was: no sharing is started for it.
@@ -426,7 +428,14 @@ export class WorkspaceChild {
         held.forms.set(link.id, { path: link.path, serving });
       }
       const on = new Set(links.map((l) => l.id));
-      for (const [id, { serving }] of held.forms) if (!on.has(id)) serving.revoked();
+      for (const [id, { serving }] of held.forms) {
+        if (on.has(id)) continue;
+        // Still on, and no longer this device's to answer: it stops here, and the link isn't turned off for the rest.
+        if (all.some((l) => l.id === id)) {
+          serving.stop();
+          held.forms.delete(id);
+        } else serving.revoked();
+      }
     };
     // One at a time, so a link is never served twice from here.
     let last = Promise.resolve();

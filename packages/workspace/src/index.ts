@@ -4362,8 +4362,10 @@ export class Workspace {
     for (const r of records) {
       if (r.t === 'share') {
         // Only for a device the record seals it to: another sees the link is there, and can't serve it.
-        const host = this.linkHost(r);
+        // Nor one that held it and may no longer serve it: removed, or given less (its own log may not say so yet).
         const former = this.formerHoldersOf(state, r);
+        const mayServe = this.accessRevoked(this.revoked.of(this.did)?.at).accessRevokedAt === undefined && !this.selves().some((self) => former.includes(self.did));
+        const host = mayServe ? this.linkHost(r) : undefined;
         on.set(r.id, { id: r.id, path: r.scope.path, kind: r.scope.kind, access: r.access, expiresAt: r.expiresAt, guest: r.guest, madeBy: r.madeBy, updatedAt: r.updatedAt, ...(r.scope.also ? { also: r.scope.also } : {}), ...(r.scope.view ? { view: r.scope.view } : {}), ...(r.meet ? { meet: r.meet } : {}), ...(r.grant ? { grant: r.grant } : {}), ...(host ? { host } : {}), ...(former.length ? { formerHolders: former } : {}) });
       } else if (r.t === 'unshare') {
         on.delete(r.id);
