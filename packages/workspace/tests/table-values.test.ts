@@ -157,3 +157,26 @@ test('an answer that came before the log did is waited for, never shown as empty
   await until('it to come', async () => (await ed.ws.formEntries(TABLE)).length === 1);
   await until('it to be told', () => heard.length > 0);
 });
+
+test('nobody brings what is in another device’s values log, by an entry or by an answer', async (t) => {
+  const { owner, join: joinAs } = await team(t);
+  const ed = await joinAs('ed', 'editor');
+  const vera = await joinAs('vera', 'viewer');
+  meet(owner, ed);
+  meet(owner, vera);
+  await owner.ws.publishForm(FORM);
+  await joined(vera);
+  await until('the editor to be able to write', () => ed.ws.writable);
+  // Put, and named by no entry yet. The two others know where it will be.
+  const [mine, too] = await owner.ws.putValues([text('the Owner’s'), text('the Owner’s too')], { path: 'Private.table' });
+  await ed.ws.write(text('{}'), { paths: ['Mine.table'], values: [mine!] });
+  (vera.ws as unknown as { putValues(): Promise<unknown> }).putValues = async () => [too];
+  await vera.ws.sendFormEntry({ path: TABLE, form: 'signup', entry: answer('veras-answer-0000006') });
+  await until('both to reach the Owner', async () => owner.ws.length === 1 && (await (owner.ws as unknown as { formRecords(): Promise<Array<{ t: string }>> }).formRecords()).some((r) => r.t === 'form-entry'));
+  await owner.ws.write(text('{}'), { paths: ['Private.table'], values: [mine!, too!] });
+  for (const d of [owner, ed]) {
+    const { values } = d.ws as unknown as { values: { follow(): Promise<void>; pathsOf(ref: unknown): readonly string[] | null } };
+    await until('it to be brought by the Owner', async () => (await values.follow(), values.pathsOf(mine) !== null));
+    assert.deepEqual([values.pathsOf(mine), values.pathsOf(too)], [['Private.table'], ['Private.table']]);
+  }
+});
