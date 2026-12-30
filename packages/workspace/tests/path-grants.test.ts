@@ -198,6 +198,31 @@ test('a shared folder that moves keeps its holders reading, and its grants follo
   assert.deepEqual((header.key as { scope: unknown }).scope, { kind: 'path', path: 'Archive/Projects/' });
 });
 
+test('someone given only where a folder has moved to reads what was written before it moved, under each of its keys', async () => {
+  const w = await workspace();
+  await w.scoped(BOB, 'Projects/', 'viewer');
+  await write(w.root, 'first key', ['Projects/a.md']);
+  await removeMember(w.admin, w.root.signer, ROOT_DID, bob);
+  await write(w.root, 'second key', ['Projects/a.md']);
+  assert.equal(await moveShared(w.root, { from: 'Projects/', to: 'Archive/Projects/', ...w.sharer }), false);
+  await write(w.root, 'moved', ['Archive/Projects/a.md']);
+  await w.scoped(DAVE, 'Archive/Projects/', 'viewer');
+  assert.deepEqual(await reads(w.admin, DAVE), ['first key', 'second key', 'moved']);
+  assert.deepEqual(await reads(w.admin, BOB), ['first key', null, null]);
+});
+
+test('a move says when it goes where someone reads who can’t open what was written before', async () => {
+  const w = await workspace();
+  const move = (from: string, to: string) => moveShared(w.root, { from, to, ...w.sharer });
+  assert.equal(await move('a.table', 'b.table'), false, 'read by everyone, before and after');
+  await w.scoped(BOB, 'Shared/', 'viewer');
+  assert.equal(await move('b.table', 'Shared/b.table'), true, 'into a folder shared with someone who doesn’t read the rest');
+  assert.equal(await move('Shared/b.table', 'Shared/In/b.table'), false, 'within it');
+  assert.equal(await move('Shared/In/b.table', 'b.table'), false, 'out of it, to those who read all of it');
+  await w.scoped(BOB, 'Other/', 'viewer');
+  assert.equal(await move('Shared/c.table', 'Other/c.table'), true, 'from one shared folder to another');
+});
+
 test('the log refuses a path grant that gives more than its maker holds, or more than it says', async () => {
   const w = await workspace();
   await w.scoped(BOB, 'Projects/', 'editor');

@@ -239,6 +239,7 @@ export type Method =
   | 'wsShareWithMember'
   | 'wsHoldersOf'
   | 'wsUnshareWithMember'
+  | 'wsMoveShared'
   | 'wsShareWithGroup'
   | 'wsUnshareWithGroup'
   | 'wsSetRelaysAllowed'
@@ -421,6 +422,8 @@ export type Params =
   | { method: 'wsSetMemberRole'; handle: string; memberDid: string; role: Role }
   | { method: 'wsShareWithMember'; handle: string; path: string; memberDid: string; role: Exclude<Role, 'admin'> }
   | { method: 'wsHoldersOf'; handle: string; path: string }
+  /** What was at `from` (a folder ends `/`) is at `to`: its keys and grants go with it. See `Workspace.moveShared`. */
+  | { method: 'wsMoveShared'; handle: string; from: string; to: string }
   | { method: 'wsUnshareWithMember'; handle: string; path: string; memberDid: string }
   /** Give a folder (ending `/`) or a file to a group, at a role: its members hold it, and its key is sealed under the group's. */
   | { method: 'wsShareWithGroup'; handle: string; path: string; group: string; role: Exclude<Role, 'admin'> }
@@ -762,7 +765,13 @@ export type FormLinkResult =
 export interface WsValuesResult {
   ok: true;
   refs?: ValueRef[];
-  values?: Array<{ state: 'here'; b64: string } | Exclude<ValueState, { state: 'here' }>>;
+  values?: Array<(Omit<Extract<ValueState, { state: 'here' }>, 'bytes'> & { b64: string }) | Exclude<ValueState, { state: 'here' }>>;
+}
+
+/** `again`: someone may read where it is now who can't open what was written before (see `Workspace.moveShared`). */
+export interface WsMoveSharedResult {
+  ok: true;
+  again: boolean;
 }
 
 export interface WsListGroupsResult {

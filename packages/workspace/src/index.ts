@@ -2652,10 +2652,15 @@ export class Workspace {
     return holdersOfIn(membership(await systemRecords(this.base)), path);
   }
 
-  /** A shared folder or file moved: its keys and grants follow it to `to` (see access.ts `moveShared`). */
-  async moveShared(from: string, to: string): Promise<void> {
-    await moveSharedIn(await this.actor(), { from, to, ...(await this.sharer()) });
+  /**
+   * A shared folder or file moved: its keys and grants follow it to `to` (see
+   * access.ts `moveShared`). `again`: someone may read it there who can't open
+   * what was written before, so it has to be written there again, whole.
+   */
+  async moveShared(from: string, to: string): Promise<{ again: boolean }> {
+    const again = await moveSharedIn(await this.actor(), { from, to, ...(await this.sharer()) });
     this.ring = null;
+    return { again };
   }
 
   /** Who this device opens boxes as: itself, and the root when it holds the root key. */

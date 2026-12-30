@@ -63,6 +63,7 @@ import type {
   WsGroupResult,
   WsListGroupsResult,
   WsFormResult,
+  WsMoveSharedResult,
   WsValuesResult,
   ValuesEvent,
   WsRevokedMembersResult,
@@ -867,6 +868,8 @@ export class WorkspaceChild {
         await ws.shareWithMember(params.path, params.memberDid as Did, params.role);
         return { ok: true } satisfies WsSetMemberRoleResult;
       }
+      case 'wsMoveShared':
+        return { ok: true, ...(await this.require(params.handle).moveShared(params.from, params.to)) } satisfies WsMoveSharedResult;
       case 'wsUnshareWithMember': {
         const ws = this.require(params.handle);
         await ws.unshareWithMember(params.path, params.memberDid as Did);

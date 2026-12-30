@@ -368,13 +368,18 @@ export function holdersOf(state: Membership, path: string): PathHolder[] {
  * key of it, and of what is keyed beneath it, is recorded at its new path,
  * sealed under the key of the folder now above it and to its direct holders,
  * and each grant on it is given again on the new path. Its content isn't
- * sealed again: what was written stays under the old path's key, which its
- * holders keep.
+ * sealed again: what was written stays under the old path's keys, all of which
+ * go to the new one, so someone given only that opens what was written before.
+ *
+ * True (`again`) when that isn't enough: the old place was covered by a key
+ * that not everyone who reads the new one holds (moved out of a folder of its
+ * own into one shared with others), so what is to be read there has to be
+ * written there again.
  */
 export async function moveShared(
   actor: Actor,
   opts: { from: string; to: string; k0: Uint8Array; resource: string; issuer: Principal; membership: Uint8Array | null },
-): Promise<void> {
+): Promise<boolean> {
   if (!isWorkspacePath(opts.from) || !isWorkspacePath(opts.to) || opts.from.endsWith('/') !== opts.to.endsWith('/')) {
     throw new Error('a folder moves to a folder, a file to a file');
   }
@@ -387,17 +392,19 @@ export async function moveShared(
   const fresh = new Map<string, { ref: KeyRef; key: Uint8Array }>();
   const except = new Set(movedScopes.map(scopeName));
   for (const scope of movedScopes) {
-    const current = ring.current(scope)!;
     const path = renamed(scope.path);
-    // The same key, at the next epoch of its new path's scope (a path that had keys before keeps counting up).
-    const ref: KeyRef = { scope: pathScope(path), epoch: epochOf(records, pathScope(path)) + 1, id: current.ref.id };
     let parent: { ref: KeyRef; key: Uint8Array } | null = null;
     for (const [p, k] of fresh) if (p !== path && p.endsWith('/') && pathUnder(path, p) && (parent === null || p.length > (parent.ref.scope as { path: string }).path.length)) parent = k;
     parent ??= parentKey(ring, path, except);
     if (parent === null) throw new Error('this device holds no key above the new place');
     const holders = new Set(directHolders(state, scope.path));
-    await appendKey(actor.base, actor.signer, actor.rootDid, ref, [boxUnder(current.key, parent.ref, parent.key), ...[...holders].map((d) => boxTo(current.key, d))], true);
-    fresh.set(path, { ref, key: current.key });
+    // The same keys, from the next epoch of its new path's scope on (a path that had keys before keeps counting up).
+    let epoch = epochOf(records, pathScope(path));
+    for (const { ref: old, key } of ring.all(scope)) {
+      const ref: KeyRef = { scope: pathScope(path), epoch: ++epoch, id: old.id };
+      await appendKey(actor.base, actor.signer, actor.rootDid, ref, [boxUnder(key, parent.ref, parent.key), ...[...holders].map((d) => boxTo(key, d))], true);
+      fresh.set(path, { ref, key });
+    }
   }
   for (const g of state.grants) {
     if (!moved(g.path) || !state.members.has(g.to) || state.removed.has(g.to)) continue;
@@ -421,6 +428,11 @@ export async function moveShared(
       await appendKey(actor.base, actor.signer, actor.rootDid, { scope: at, epoch: ++epoch, id: ref.id }, editorBoxes(actor, after.state, at.path, key), true);
     }
   }
+  const was = narrowestScope(ring.scopes(), [opts.from]);
+  const now = narrowestScope(after.ring.scopes(), [opts.to]);
+  if (now.kind !== 'path' || ring.current(was)?.ref.id === after.ring.current(now)?.ref.id) return false;
+  // Whoever holds the key of a folder above the old place holds the old place's.
+  return !(was.kind === 'path' && pathUnder(was.path, now.path));
 }
 
 

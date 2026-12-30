@@ -63,6 +63,7 @@ import type {
   WsGroupResult,
   WsListGroupsResult,
   WsFormResult,
+  WsMoveSharedResult,
   WsValuesResult,
   WireGroup,
   WsAuthoredEntriesResult,
@@ -513,6 +514,15 @@ export class RemoteWorkspace {
   /** Take a folder or file back from a member (#186). */
   async unshareWithMember(path: string, memberDid: string): Promise<void> {
     await this.rpc({ method: 'wsUnshareWithMember', handle: this.handle, path, memberDid });
+  }
+
+  /**
+   * A folder (ending `/`) or a file moved: its keys and grants go with it. `again`: someone may read where it is now
+   * who can't open what was written before, so it has to be given whole.
+   */
+  async moveShared(from: string, to: string): Promise<{ again: boolean }> {
+    const { again } = (await this.rpc({ method: 'wsMoveShared', handle: this.handle, from, to })) as WsMoveSharedResult;
+    return { again };
   }
 
   /** Take a folder or file back from a group. */
