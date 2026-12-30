@@ -173,6 +173,25 @@ fn check_ids(v: &Value, seen: &mut std::collections::HashSet<String>) -> R<()> {
     }
 }
 
+/// How many pictures `v` has.
+fn pictures(v: &Value) -> usize {
+    match el(v) {
+        Ok(Some(e)) => {
+            usize::from(e.tag == "img") + e.kids.iter().map(|k| pictures(k)).sum::<usize>()
+        }
+        _ => items(v).unwrap_or(&[]).iter().map(pictures).sum(),
+    }
+}
+
+/// What holds of a whole value before any of it is written.
+fn check(v: &Value) -> R<()> {
+    let most = crate::totals::PICTURES;
+    if pictures(v) > most {
+        return Err(format!("one value shows at most {most} pictures"));
+    }
+    check_ids(v, &mut Default::default())
+}
+
 /// Whether `v` has a clock, which only a value drawn live can count.
 pub fn counts(v: &Value) -> bool {
     match el(v) {
@@ -292,7 +311,7 @@ fn attributes(e: &El) -> R<String> {
 
 /// `v` within a line. A list there is its items joined by commas.
 pub fn inline(v: &Value, at: At) -> R<String> {
-    check_ids(v, &mut Default::default())?;
+    check(v)?;
     Ok(edges(&emphasised(&inline_parts(v, at)?)).1.to_string())
 }
 
@@ -300,7 +319,7 @@ pub fn inline(v: &Value, at: At) -> R<String> {
 /// words and formatting, as HTML. It never breaks the line, since a blank one
 /// would end the block.
 pub fn inline_html(v: &Value) -> R<String> {
-    check_ids(v, &mut Default::default())?;
+    check(v)?;
     html_line(v)
 }
 
@@ -616,7 +635,7 @@ fn address(to: &str) -> R<String> {
 
 /// `v` on lines of its own.
 pub fn block(v: &Value) -> R<String> {
-    check_ids(v, &mut Default::default())?;
+    check(v)?;
     Ok(emphasised(&block_parts(v)?))
 }
 

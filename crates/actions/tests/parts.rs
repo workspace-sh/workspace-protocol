@@ -61,7 +61,7 @@ fn written(look: &str, value: &str, marker: &str, live: bool) -> Result<String, 
         at: "2026-12-30T18:00:00Z".into(),
         keep: read(value).unwrap(),
     };
-    let (out, _, problems) = markdown::apply_as(&text, None, &[update], live);
+    let (out, _, problems, _) = markdown::apply_as(&text, None, &[update], live);
     if let Some(p) = problems.first() {
         return Err(p.message.clone());
     }
