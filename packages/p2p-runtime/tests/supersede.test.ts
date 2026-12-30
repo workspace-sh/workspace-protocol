@@ -1,6 +1,7 @@
+import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { supersedeRelayed } from '../src/runtime.node.ts';
+import { onceHeard, supersedeRelayed } from '../src/runtime.node.ts';
 
 const fake = (key: number, relayed: boolean) => {
   const c = { remotePublicKey: new Uint8Array(32).fill(key), relayed, destroyed: false, destroy() { c.destroyed = true; } };
@@ -23,4 +24,24 @@ test('a relayed connection ends nothing', () => {
   const relayedNew = fake(1, true);
   supersedeRelayed({ connections: new Set<unknown>([relayedOld, relayedNew]) }, relayedNew);
   assert.equal(relayedOld.destroyed, false);
+});
+
+test('a connection counts once something has arrived over it, not when it opens', async () => {
+  const rawStream = new EventEmitter();
+  const conn = { rawStream, rawBytesRead: 0 };
+  let heard = 0;
+  onceHeard(conn, () => void heard++);
+  // The stream listens after, as it does on the device that was connected to.
+  let arriving = 0;
+  rawStream.on('data', () => void (conn.rawBytesRead += arriving));
+  // The end of the handshake: bytes, but nothing from the other device yet.
+  rawStream.emit('data');
+  await Promise.resolve();
+  assert.equal(heard, 0);
+  arriving = 17;
+  rawStream.emit('data');
+  rawStream.emit('data');
+  await Promise.resolve();
+  assert.equal(heard, 1);
+  assert.equal(rawStream.listenerCount('data'), 1);
 });
