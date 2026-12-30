@@ -192,8 +192,67 @@ In the SDK (`Workspace`) and, by the same names, on the apps' remote
 | `onValues(cb)` | `arrived` and `gone`, as references. Whoever holds a value that has gone lets go of it |
 
 Whoever edits a path can end its values, since sealing one again is part of
-ordinary editing. Which people an app lets erase for good is a rule above this
-one.
+ordinary editing. Erasing something for good is more than that, and has a
+record of its own.
+
+## Erasing for good
+
+Ending a value says nothing of why, and takes only the values it names. What
+is **erased** from a table is over whoever wrote it and whenever it turns up: an
+edit made at the same moment by someone who hadn't heard, a second copy of the
+same answer, a device that was away. So the decision is a record in the system
+view, `erase`, and every device carries it out from there.
+
+| In the record | |
+|---|---|
+| `path` | The table |
+| `reason` | `chosen`, `expired` (an answer past its last day) or `asked` (by whoever sent it) |
+| `at` | The day, and no closer |
+| `sealed` | What: each thing's own id, its table, its row's id, and the field's id for one field. Sealed under the key the table is read with, so the rest of the workspace learns that something was erased there, and no more |
+| `whole` | Instead of that, the whole table |
+| `waits` | A request that has to be approved. It erases nothing |
+| `everywhere` | Set as the log takes it: whoever wrote it may erase in every table of the workspace, so it holds wherever the same row is, as in a copy kept after a conflict |
+
+It holds nothing of what was erased: not what it was, how long, or which fields
+were filled in.
+
+**Who may**, by the log, the same on every device:
+
+| Who | What |
+|---|---|
+| Whoever manages the path | Anything (`chosen`) |
+| Whoever edits the table | An answer past its last day, or one whose sender asks for it |
+| A member who sent an answer by name | That answer |
+| A viewer, a guest | Nothing else |
+
+`apply` checks the rank. It runs on devices that can't open what is sealed, so
+two things are checked by those that can, alike on each. A sender's request
+travels in the record, signed with the key the answer's id was made from
+([Forms](../permissions/roles-and-sharing.md#forms)), or by the device that sent
+it. And the last day is the answer's own, kept since it came: a device also
+looks at its own clock before it destroys anything for being past it.
+
+Every reading of the record asks whether what it names may be erased for now
+(`isKeptBack`). Nothing holds an answer yet, so the answer is always that it may.
+
+**Carrying it out.** The record goes into the log together with the entry that
+ends the values, in one append. Each device then takes what it names out of its
+own files, notes, indexes and previews, and says so in an `erase-done` record
+once nothing is left. `eraseDone` refuses while a value the log says is over is
+still in the store, or in a folder that can't be written to. Whoever edits the
+table also ends whatever turns up later. It is acted on as soon as it is here,
+as clearing is; one that drops out of the log afterwards, its writer having been
+removed meanwhile, may have been carried out by then.
+
+| Call | Does |
+|---|---|
+| `mayErase(path)` | Whether this device's member may erase anything there |
+| `erase({path, reason, what, whole, waits, request}, entry)` | Writes the record, with the entry that ends the values |
+| `erasures(stamp)` | Every erasure this device can read, whether it stands, and whether this device has carried it out |
+| `eraseDone(names)` | Says that it has |
+| `eraseSent(path, entry)` | Erases an answer this device's member sent |
+| `sentValues(entries)`, `sentBy(member)` | Where answers members sent are, and which a member sent by name |
+| `askToErase(seed, workspace, entry)` | A sender's signed request |
 
 ## What uses them
 

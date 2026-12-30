@@ -183,6 +183,9 @@ grant covers, signed by the device using it, carrying the chain as proofs:
 | `/workspace/files/share/form` | `{path, form, definition, senders, sealer, at}` to publish a form; `{path, form, unpublish, at}` to take it back | whoever manages the table's path, as the log says ([Forms](#forms)) |
 | `/workspace/files/submit` | `{path, form, entry, values, sealer, at}` | a form's senders, as its record names them |
 | `/workspace/files/edit/take` | `{path, form, entry}` | whoever edits the table's path |
+| `/workspace/files/erase` | `{path, reason, at, sealed}`, or `{path, reason, at, whole}` for a whole table; `waits` for a request to be approved | whoever manages the table's path; for `expired` and `asked`, whoever edits it ([Erasing for good](../format/values.md#erasing-for-good)) |
+| `/workspace/files/submit/erase` | `{path, entry, at}` | the member who sent that answer |
+| `/workspace/files/erase/done` | `{of}` | any device in the workspace, for itself |
 | `/workspace/files/share` | `{share, scope, access, guest, expiresAt, updatedAt, meet?, grant?}` to record a link; `{share, updatedAt, revoke}` to turn it off | Collaborator, Manager, Admin |
 | `/workspace/manage/members/add`, `/role`, `/invite` | `{did, role?}`; an admission on an invite names it too (`invite`), so every device counts its uses. An `invite` record carries the invite's chain, its own authority | Manager, Admin, up to its own role |
 | `/workspace/manage/members/remove` | `{did, at}`: the `remove` record every member's gate refuses the device on | Manager, Admin, up to its own role |

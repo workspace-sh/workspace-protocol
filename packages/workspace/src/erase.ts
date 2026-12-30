@@ -132,7 +132,8 @@ export function checkEraseDone(a: Invoked, member: boolean, log: LogKey, records
   return mine.length === 0 ? null : { t: 'erase-done', of: mine, by: a.issuer, log, cid: a.cid };
 }
 
-interface Said {
+/** What a record erases, opened. */
+export interface Said {
   what: ErasedThing[];
   /** The sender's own request (`askToErase`), for an answer they asked to have erased. */
   request?: string;
@@ -218,21 +219,26 @@ export interface Erasure {
   done: boolean;
 }
 
-/** Every erasure the log has that this device can read and that is what it says it is, in order. */
-export async function erasuresIn(records: readonly SystemRecord[], ring: Keyring, workspace: Did, log: LogKey): Promise<Erasure[]> {
+/**
+ * Every erasure the log has that this device can read and that is what it says
+ * it is, in order. `opened`: what was found of each before, by its name, so
+ * that nothing is opened or checked twice: a record never says anything else.
+ */
+export async function erasuresIn(records: readonly SystemRecord[], ring: Keyring, workspace: Did, log: LogKey, opened = new Map<string, Said>()): Promise<Erasure[]> {
   const all = records as readonly (SystemRecord | ErasureRecord)[];
   const done = new Set(all.flatMap((r) => (r.t === 'erase-done' && r.log === log ? r.of : [])));
   const out: Erasure[] = [];
   for (const r of all) {
     if (r.t !== 'erase') continue;
-    const said = openErased(r, ring);
+    const said = opened.get(r.cid) ?? openErased(r, ring);
     if (said === null) continue;
     // One request is for one answer, whole.
-    if (r.reason === 'asked' && r.entry === undefined) {
+    if (!opened.has(r.cid) && r.reason === 'asked' && r.entry === undefined) {
       const [only] = said.what;
       if (only === undefined || said.what.length !== 1 || only.field !== undefined || said.request === undefined) continue;
       if (!(await askedBySender(said.request, workspace, only.row, records))) continue;
     }
+    opened.set(r.cid, said);
     const kept = said.what.some((w) => isKeptBack(r.path, w.row));
     out.push({ cid: r.cid, path: r.path, reason: r.reason, at: r.at, by: r.by, everywhere: r.everywhere === true, whole: r.whole === true, what: said.what, state: r.waits ? 'waits' : kept ? 'kept' : 'stands', done: done.has(r.cid) });
   }

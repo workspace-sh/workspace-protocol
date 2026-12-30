@@ -64,7 +64,7 @@ import {
   type OpenedFormEntry,
   type PublishedForm,
 } from './forms.ts';
-import { ERASE, ERASE_DONE, ERASE_OWN, erasuresIn, MOST_DONE, sealErased, type ErasedThing, type EraseReason, type Erasure } from './erase.ts';
+import { ERASE, ERASE_DONE, ERASE_OWN, erasuresIn, MOST_DONE, sealErased, type ErasedThing, type EraseReason, type Erasure, type Said } from './erase.ts';
 export type { PathHolder } from './access.ts';
 import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
 import { scopeName } from './keys.ts';
@@ -4189,11 +4189,14 @@ export class Workspace {
     if (!(await this.formRecords()).some((r) => r.t === 'erase' && r.entry === entry && r.path === path)) throw new Error('that isn’t an answer you sent');
   }
 
+  /** Each erasure's record as it was opened and checked, by its name. */
+  private readonly erasuresOpened = new Map<string, Said>();
+
   /** What was erased for good, as far as this device can read it. Null where `stamp`, from last time, is still the one: nothing has changed. */
   async erasures(stamp?: string): Promise<{ stamp: string; erasures: Erasure[] } | null> {
     const records = await this.formRecords();
     const ring = await this.keyring();
-    const erasures = await erasuresIn(records, ring, this.rootDid, this.base.localWriterKey);
+    const erasures = await erasuresIn(records, ring, this.rootDid, this.base.localWriterKey, this.erasuresOpened);
     const now = b4a.toString(sha256(b4a.from(erasures.map((e) => `${e.cid}${e.done ? '+' : ''}`).join())), 'hex').slice(0, 32);
     return now === stamp ? null : { stamp: now, erasures };
   }
