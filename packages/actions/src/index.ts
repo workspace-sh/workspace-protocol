@@ -1,4 +1,4 @@
-export { describe, op, opWithin, type ActionsBinding, type Described, type Needs } from "./binding.ts";
+export { describe, op, opWithin, type ActionsBinding, type Described, type Needs, type Trigger } from "./binding.ts";
 export {
     runToEnd,
     type FailedReason,
@@ -15,4 +15,4 @@ export {
 } from "./run.ts";
 export { CHANGE_CHAIN, CHANGE_FLOOR_MS, CHANGE_LEAST_MS, ChangeLog } from "./changes.ts";
 export { hostPerformer, type HostOptions } from "./perform.ts";
-export { refresh, type Doc, type DocEvent, type Held, type Problem, type Refreshed, type RefreshOptions, type Ungranted } from "./refresh.ts";
+export { refresh, type Doc, type DocEvent, type Held, type Problem, type Refreshed, type RefreshOptions, type State, type Tap, type Ungranted } from "./refresh.ts";

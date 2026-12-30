@@ -152,20 +152,24 @@ pub fn apply_reporting(
     (apply_edits(rows, edits), skipped, problems)
 }
 
-/// What a run's record says it was made from: the cell its `[:edit …]`
-/// trigger watches, as it was.
+/// What a run's record says it was made from: the cells its `[:edit …]`
+/// triggers watch, as they were.
 fn watched(doc: &Doc, action: &str, inputs: &Value) -> Option<Value> {
     let a = parse_action(&doc.action(action)?.edn).ok()?;
-    let Trigger::Edit(field) = a.on else {
-        return None;
-    };
     let Value::Map(entries) = inputs else {
         return None;
     };
-    let found = entries
+    let watches = |name: &str| {
+        a.on.each()
+            .iter()
+            .any(|t| matches!(t, Trigger::Edit(f) if f == name))
+    };
+    let found: Vec<_> = entries
         .iter()
-        .find(|(k, _)| matches!(k, Value::Keyword(k) | Value::Str(k) if *k == field))?;
-    Some(Value::Map(vec![found.clone()]))
+        .filter(|(k, _)| matches!(k, Value::Keyword(k) | Value::Str(k) if watches(k)))
+        .cloned()
+        .collect();
+    (!found.is_empty()).then_some(Value::Map(found))
 }
 
 fn scan(schema_text: &str, rows: &str) -> (Doc, Vec<Cell>) {

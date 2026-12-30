@@ -136,7 +136,11 @@ fn a_plan_leaves_who_out_of_the_run_until_allowed() {
     let text = "<!--[kept t/a]-->x<!--[kept/end]-->\n\n<!--action\n{:id :t/a :on :tap :needs {:who true} :fn (fn [r env ctx] {:keep 1})}\n-->\n";
     let doc = workspace_actions::markdown::read_doc(text);
     let base = read("{:member {:id \"m1\"} :device \"d1\"}").unwrap();
-    let event = Event::Tap(doc.places[0].key.clone());
+    let event = Event::Tap {
+        key: doc.places[0].key.clone(),
+        part: None,
+        command: None,
+    };
     let now = "2026-12-27T10:00:00Z".parse().unwrap();
     let denied = plan(&doc, &event, now, None, &|_| Needs::default(), &base);
     assert!(denied.runs.is_empty());

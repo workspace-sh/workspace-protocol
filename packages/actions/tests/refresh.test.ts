@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import { describe, hostPerformer, op, opWithin, refresh, type HttpDescription, type Perform, type Performed } from "../src/index.ts";
+import { describe, hostPerformer, op, opWithin, refresh, type HttpDescription, type Perform, type Performed, type State, type Tap } from "../src/index.ts";
 import { findBinding } from "../src/node.ts";
 
 const found = findBinding();
@@ -45,7 +45,9 @@ const textOf = (r: { doc: { format: string; text?: string } }): string => r.doc.
 
 test("describe reads an action without running it", () => {
     const d = describe(b, `{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`);
-    assert.deepEqual(d, { id: "t/x", hash: createHash("sha256").update(`{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`).digest("hex"), on: "edit", of: "isbn", fresh: null, needs: { fetch: [], read: ["a.md"], locate: false, ask: false, who: false, add: [] } });
+    assert.deepEqual(d, { id: "t/x", hash: createHash("sha256").update(`{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`).digest("hex"), on: "edit", of: "isbn", triggers: [{ on: "edit", of: "isbn" }],
+        commands: [],
+        fresh: null, needs: { fetch: [], read: ["a.md"], locate: false, ask: false, who: false, add: [] } });
 });
 
 test("an action this device hasn't granted waits, and the rest run", async () => {
@@ -136,4 +138,22 @@ test("an action read from its own file rolls from the system's seed and asks for
     assert.equal(r.adds[0]!.to, "scores.table");
     assert.equal(r.adds[0]!.row.who, "Sam");
     assert.ok(Number(r.adds[0]!.row.roll) >= 1 && Number(r.adds[0]!.row.roll) <= 6);
+});
+
+test("a tap says which part and command, and what's put aside comes back", async () => {
+    const action = `{:id :t/poll :on :tap :commands [[:choose "Choose"] [:clear "Clear"]]
+      :fn (fn [r env ctx]
+            (if (= (:trigger ctx) [:command :clear]) {:state nil :show "none"}
+              {:state (conj (or (:state ctx) []) (:part ctx)) :show (str/join ", " (conj (or (:state ctx) []) (:part ctx)))}))}`;
+    const doc = { format: "markdown" as const, text: `<!--action ${action}-->\n\n<!--[kept t/poll]-->\n<!--[kept/end]-->\n` };
+    const go = (event: Tap, states: State[]) => refresh(b, doc, { event, states, now, zone: null, grants: {}, perform, timeoutMs: 5000 });
+    const first = await go({ tap: "m:0", part: "sushi" }, []);
+    assert.deepEqual(first.states, [{ action: "t/poll", inputs: first.results[0]!.run.inputs, stateEdn: '["sushi"]' }]);
+    const second = await go({ tap: "m:0", part: "tacos" }, first.states);
+    const { outcome } = second.results[0]!;
+    assert.equal(outcome.status === "done" && outcome.show, "sushi, tacos");
+    // Only this device has it: the document isn't written to.
+    assert.equal(second.doc, doc);
+    const cleared = await go({ tap: "m:0", command: "clear" }, second.states);
+    assert.equal(cleared.states[0]!.stateEdn, "nil");
 });

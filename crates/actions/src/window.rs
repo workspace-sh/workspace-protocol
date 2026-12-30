@@ -91,6 +91,20 @@ pub fn due(
                 }),
             }
         }
+        // The first that's due; when none is, what the first is waiting for.
+        Trigger::Any(all) => {
+            let mut waiting = None;
+            for one in all {
+                match due(one, fresh, last_run, now, local_zone)? {
+                    now @ Due::Now { .. } => return Ok(now),
+                    later => waiting = waiting.or(Some(later)),
+                }
+            }
+            Ok(waiting.unwrap_or(Due::Later {
+                until: None,
+                why: "it has no trigger",
+            }))
+        }
         Trigger::Unknown(_) => Ok(Due::Later {
             until: None,
             why: "this version doesn't know the trigger",

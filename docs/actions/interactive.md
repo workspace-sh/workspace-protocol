@@ -11,13 +11,13 @@ A document can respond to the person reading it: a game, a page showing your own
 |---|---|---|
 | The document opens | `:on :open` | Built |
 | Someone taps the value | `:on :tap` | Built |
-| Someone taps one part of it | `:on :tap`, and it's told `:part "c4"` | Not yet |
-| Someone presses and holds, and picks | `:commands [[:reveal "Reveal"] [:flag "Flag"]]` | Not yet |
+| Someone taps one part of it, such as one choice in a poll | `:on :tap`, and it's told `:part "sushi"` | Built |
+| Someone presses and holds, and picks | `:commands [[:reveal "Reveal"] [:flag "Flag"]]` | Built |
 | A field is edited | `:on [:edit "isbn"]` | Built |
 | Another file changes | `:on [:change "Scores.table"]` | Built |
 | A moment arrives | `:on [:at "2027-01-01T09:00:00Z"]` | Built |
 | A schedule comes round | `:on [:cron {:minute 0 :hour 9}]` | Built |
-| Any of several | `:on #{:open :tap}` | Not yet |
+| Any of several | `:on #{:open :tap}` | Built |
 
 - A right-click, the keyboard and a screen reader reach the same commands as a long press.
 - There's nothing for pressing down or letting go.
@@ -149,7 +149,7 @@ Open the document's Actions sheet. It lists anything broken, says what's wrong i
 
 ## What has to be built
 
-1. **Engine:** `:part`, `:state`, `:commands`, several triggers, `:clock`, and splitting text into letters.
+1. **Engine:** `:part`, `:state`, `:commands`, several triggers, `:clock`, and splitting text into letters. *Built, with Minesweeper and a daily word played through it as tests.*
 2. **Drawing:** cell sizes and alignment in layout tables on iPhone and Mac; layout tables at all on Linux, Android and the web; reading each element's `id`.
 3. **Apps:** telling an action which part was tapped, long press, keeping state on the device, saying who you are, and adding rows. On the Mac, showing a value without saving it.
 4. **Repair:** finding what's broken, and the fixes in the Actions sheet.
