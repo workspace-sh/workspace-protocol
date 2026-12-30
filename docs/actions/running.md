@@ -136,17 +136,21 @@ a starting point, set so that no real document meets one.
 | --- | --- | --- | --- |
 | One action in one document | Runs | 20,000 | 100,000 |
 | | Computing time | 5 minutes | 15 minutes |
-| | Fetched | 100 MB | 500 MB |
+| | Fetched | 25 MB | 100 MB |
+| | Written into the document | 1 MB | 5 MB |
 | | Rows added | 1,000 | 5,000 |
 | One document | Runs | 50,000 | 250,000 |
 | | Computing time | 10 minutes | 30 minutes |
-| | Fetched | 200 MB | 1,000 MB |
+| | Fetched | 50 MB | 200 MB |
+| | Written into it | 2 MB | 10 MB |
 | | Rows added | 2,000 | 10,000 |
 | One site, across every document | Requests | 2,000 | 10,000 |
 
 - **Past one, nothing more runs** until there's room, and the value says
   which it was and when that is. A tap is held too. A site past its own
   refuses the request (`:denied`), so a run that doesn't need it goes on.
+- **Writing is the tightest.** Each version of a document is kept on every
+  member's device, so what an action writes over and over stays.
 - **They're this device's own.** It keeps them between launches and never
   syncs them. Each device holds itself, whatever the others do.
 - **An action is counted by its name and its document,** so rewriting it

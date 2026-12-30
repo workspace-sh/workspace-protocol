@@ -141,3 +141,25 @@ test("requests to one site are counted across every document", async () => {
     }
     assert.deepEqual([sent, said], [2, ["done", "done", "failed"]]);
 });
+
+test("a page that never stops writing is stopped by what it has written", async () => {
+    let at = clock;
+    const log = new Totals(b, { now: () => new Date(at) });
+    // A short value whose template makes a long one of it: what's counted is what's written.
+    let text = `<!--action {:id :t/a :on :open :as [:p (for [n (range value)] "word ")] :fn (fn [r env ctx] {:keep 10000})}-->\n\n<!--[kept t/a]-->\n<!--[kept/end]-->\n`;
+    let written = 0;
+    let why = "";
+    for (let n = 0; n < 60; n++) {
+        const r = await refresh(b, { format: "markdown", text }, { event: "open", now: new Date(at), zone: null, grants: {}, perform, timeoutMs: 5000, totals: { log, doc: "/a.md" } });
+        if (r.results.length === 0) {
+            why = r.held[0]!.why;
+            break;
+        }
+        assert.equal(r.results[0]!.outcome.status, "done");
+        text = (r.doc as { text: string }).text;
+        written += text.length;
+        at += 1_000;
+    }
+    assert.match(why, /all the writing allowed this hour/);
+    assert.ok(written > 1024 * 1024 && written < 1.2 * 1024 * 1024, `${written}`);
+});

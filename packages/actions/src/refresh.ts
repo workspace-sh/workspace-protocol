@@ -5,7 +5,7 @@
 import { describe, op, type ActionsBinding, type Needs } from "./binding.ts";
 import type { ChangeLog } from "./changes.ts";
 import { runToEnd, type Outcome, type Perform, type PlannedRun, type RowToAdd, type RunLimits } from "./run.ts";
-import type { Totals } from "./totals.ts";
+import type { Spending, Totals } from "./totals.ts";
 
 /** A document, as the format keeps it. A `.table` is refreshed one rows file at a time. */
 export type Doc =
@@ -132,6 +132,7 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
     const results: Refreshed["results"] = [];
     const kept: { key: string; action: string; inputs: string; at: string; keepEdn: string }[] = [];
     const heldHere: Held[] = [];
+    const sizes = new Map<string, { totals: Spending | undefined; about: number }>();
     for (const run of planned.runs) {
         if (o.mayRun && !o.mayRun(run.action, run.hash)) continue;
         if (changed && o.changes) {
@@ -161,14 +162,22 @@ export async function refresh(b: ActionsBinding, doc: Doc, o: RefreshOptions): P
         });
         results.push({ run, outcome, record });
         if (outcome.status === "done" && outcome.keepEdn !== null) {
+            // About what it takes, so the next run is held once there's no more room; what it took is known below.
+            const about = outcome.keepEdn.length + run.inputs.length;
+            totals?.note({ writtenBytes: about });
+            sizes.set(run.key, { totals, about });
             kept.push({ key: run.key, action: run.action, inputs: run.inputs, at: now, keepEdn: outcome.keepEdn });
         }
     }
     let out = doc;
     let skipped: string[] = [];
     if (kept.length > 0) {
-        const applied = op<{ text?: string; rows?: string; skipped: string[]; problems?: { about: string; message: string }[] }>(b, "apply", { ...doc, results: kept });
+        const applied = op<{ text?: string; rows?: string; skipped: string[]; problems?: { about: string; message: string }[]; written?: Record<string, number> }>(b, "apply", { ...doc, results: kept });
         skipped = applied.skipped;
+        for (const [key, took] of Object.entries(applied.written ?? {})) {
+            const s = sizes.get(key);
+            if (s && took > s.about) s.totals?.note({ writtenBytes: took - s.about });
+        }
         // A value its template couldn't show: that run failed, and the place is as it was.
         for (const p of applied.problems ?? []) {
             const r = results.find((x) => x.run.key === p.about);

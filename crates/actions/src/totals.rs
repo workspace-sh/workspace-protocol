@@ -10,10 +10,11 @@ use jiff::Timestamp;
 use serde_json::{json, Map, Value as J};
 
 /// What's counted: its name, and how it's said.
-const COUNTED: [(&str, &str); 5] = [
+const COUNTED: [(&str, &str); 6] = [
     ("runs", "runs"),
     ("computeUs", "computing time"),
     ("fetchedBytes", "fetching"),
+    ("writtenBytes", "writing"),
     ("rows", "rows added"),
     ("requests", "requests"),
 ];
@@ -23,15 +24,18 @@ const SECOND: u64 = 1_000_000;
 
 /// The most of each, in an hour and in a day, by what it's counted against:
 /// one action in one document, one document, and one site across every
-/// document on the device. No real document should ever meet one.
-const LIMITS: [(&str, &str, u64, u64); 9] = [
+/// document on the device. No real document should ever meet one. Writing is
+/// the tightest: every version is kept on every member's device.
+const LIMITS: [(&str, &str, u64, u64); 11] = [
     ("action", "runs", 20_000, 100_000),
     ("action", "computeUs", 300 * SECOND, 900 * SECOND),
-    ("action", "fetchedBytes", 100 * MB, 500 * MB),
+    ("action", "fetchedBytes", 25 * MB, 100 * MB),
+    ("action", "writtenBytes", MB, 5 * MB),
     ("action", "rows", 1_000, 5_000),
     ("document", "runs", 50_000, 250_000),
     ("document", "computeUs", 600 * SECOND, 1_800 * SECOND),
-    ("document", "fetchedBytes", 200 * MB, 1_000 * MB),
+    ("document", "fetchedBytes", 50 * MB, 200 * MB),
+    ("document", "writtenBytes", 2 * MB, 10 * MB),
     ("document", "rows", 2_000, 10_000),
     ("site", "requests", 2_000, 10_000),
 ];

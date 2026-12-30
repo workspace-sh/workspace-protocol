@@ -221,17 +221,18 @@ pub fn apply_reporting_with(
     files: Option<&Files>,
     updates: &[Update],
 ) -> (String, Vec<String>, Vec<Problem>) {
-    apply_as(text, files, updates, false)
+    let (text, skipped, problems, _) = apply_as(text, files, updates, false);
+    (text, skipped, problems)
 }
+
+/// The text with every value written, the keys left alone, the problems, and
+/// how many bytes each value took, by its key.
+pub type Applied = (String, Vec<String>, Vec<Problem>, Vec<(String, usize)>);
 
 /// As `apply_reporting_with`. `live` says these are values to draw on this
 /// device (`{:show …}`) in text that's never saved, where a clock can count.
-pub fn apply_as(
-    text: &str,
-    files: Option<&Files>,
-    updates: &[Update],
-    live: bool,
-) -> (String, Vec<String>, Vec<Problem>) {
+pub fn apply_as(text: &str, files: Option<&Files>, updates: &[Update], live: bool) -> Applied {
+    let mut sizes = Vec::new();
     let (mut doc, marked) = scan(text);
     if let Some(files) = files {
         crate::assets::define_files(&mut doc, files);
@@ -288,7 +289,10 @@ pub fn apply_as(
             .and_then(|v| written(text, m, &v, &u.at))
             .and_then(sized)
         {
-            Ok(e) => edits.extend(e),
+            Ok(e) => {
+                sizes.push((u.key.clone(), e.iter().map(|e| e.2.len()).sum()));
+                edits.extend(e)
+            }
             Err(message) => problems.push(Problem::new(u.key.clone(), message)),
         }
     }
@@ -297,7 +301,7 @@ pub fn apply_as(
     for (start, end, with) in edits {
         out.replace_range(start..end, &with);
     }
-    (out, skipped, problems)
+    (out, skipped, problems, sizes)
 }
 
 /// What a place shows: the marker's `:as`, or its action's, given the value;

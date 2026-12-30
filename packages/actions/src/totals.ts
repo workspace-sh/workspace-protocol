@@ -1,5 +1,5 @@
 // What actions have used on this device over the last day: runs, computing
-// time, bytes fetched and rows added for each action and each document, and
+// time, bytes fetched and written, and rows added, for each action and each document, and
 // requests to each site across all of them (docs/actions/running.md, Totals).
 // The engine holds the numbers and does the counting; this keeps what's been
 // used, for the app to save between launches.
@@ -19,6 +19,7 @@ export interface Used {
     runs?: number;
     computeUs?: number;
     fetchedBytes?: number;
+    writtenBytes?: number;
     rows?: number;
 }
 

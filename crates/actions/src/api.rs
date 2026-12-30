@@ -372,9 +372,13 @@ fn apply_op(input: &J) -> Result<J, String> {
     let live = input.get("shown").and_then(J::as_bool).unwrap_or(false);
     match text(input, "format")? {
         "markdown" => {
-            let (text, skipped, problems) =
+            let (text, skipped, problems, sizes) =
                 markdown::apply_as(text(input, "text")?, files(input), &updates, live);
-            Ok(json!({ "text": text, "skipped": skipped, "problems": problems_json(&problems) }))
+            // What each value took, for the totals.
+            let written: Map<String, J> = sizes.into_iter().map(|(k, n)| (k, json!(n))).collect();
+            Ok(
+                json!({ "text": text, "skipped": skipped, "problems": problems_json(&problems), "written": written }),
+            )
         }
         "canvas" => {
             let (text, skipped, problems) = canvas::apply_reporting(text(input, "text")?, &updates);
