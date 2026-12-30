@@ -514,7 +514,7 @@ given a role at any level, as a person can.
 ### Example: an employee directory
 
 ```
-Novoda.workspace/
+Example.workspace/
   Operations/
     Employees.table      rows: the employee named in the row + Admins
                          givenName, familyName, dateOfBirth: read by the row, edited by Admins
