@@ -13,6 +13,7 @@ export {
     type RunOptions,
     type TableFiles,
 } from "./run.ts";
-export { CHANGE_CHAIN, CHANGE_FLOOR_MS, CHANGE_LEAST_MS, ChangeLog } from "./changes.ts";
+export { CHANGE_FLOOR_MS, CHANGE_LEAST_MS, ChangeLog } from "./changes.ts";
+export { Totals, type Spending, type Spent, type TotalLimits, type Used } from "./totals.ts";
 export { hostPerformer, type HostOptions } from "./perform.ts";
 export { refresh, type Doc, type DocEvent, type Held, type Problem, type Refreshed, type RefreshOptions, type State, type Tap, type Ungranted } from "./refresh.ts";

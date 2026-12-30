@@ -17,9 +17,10 @@ use serde_json::{json, Map, Value as J};
 use workspace_edn::{print, read, Value};
 
 use crate::action::{answer_of, parse_action, read_input, run, Limits, Needs, Outcome};
+use crate::chain::Chain;
 use crate::json::{from_json, read_json, to_json};
 use crate::place::{content_hash, Doc, Problem, Update};
-use crate::plan::{plan_with, Event};
+use crate::plan::{plan_with, Event, Led};
 use crate::size::READ_BYTES;
 use crate::trigger::Trigger;
 use crate::{canvas, markdown, table};
@@ -52,6 +53,9 @@ pub const OPS: &[&str] = &[
     "check",
     "block",
     "store",
+    "limits",
+    "spent",
+    "spend",
     "jsonToEdn",
     "ednToJson",
 ];
@@ -74,6 +78,9 @@ fn dispatch(op: &str, input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<
             let (text, files) = crate::assets::store(text(input, "text")?);
             Ok(json!({ "text": text, "files": files }))
         }
+        "limits" => Ok(crate::totals::limits()),
+        "spent" => spent_op(input),
+        "spend" => spend_op(input),
         "jsonToEdn" => {
             Ok(json!({ "edn": print(&from_json(input.get("json").unwrap_or(&J::Null))) }))
         }
@@ -255,6 +262,29 @@ fn states(input: &J) -> Result<Vec<(String, Value, Value)>, String> {
         .collect()
 }
 
+/// Whether an action, its document or a site has used all it may: the first
+/// of `of` that has, as `{"why", "until"}`, or null.
+fn spent_op(input: &J) -> Result<J, String> {
+    let now = time(input, "now")?;
+    let lower = input.get("lower");
+    for one in input.get("of").and_then(J::as_array).into_iter().flatten() {
+        let of = text(one, "of")?;
+        if let Some(s) = crate::totals::spent(of, one.get("used"), now, lower) {
+            return Ok(json!({ "spent": { "why": s.why, "until": s.until.to_string() } }));
+        }
+    }
+    Ok(json!({ "spent": null }))
+}
+
+/// What's been used, with `more` added to each: `{"used": […]}`, as given.
+fn spend_op(input: &J) -> Result<J, String> {
+    let now = time(input, "now")?;
+    let more = input.get("more").unwrap_or(&J::Null);
+    let used = input.get("used").and_then(J::as_array);
+    Ok(json!({ "used": used.into_iter().flatten()
+        .map(|u| crate::totals::add(Some(u), now, more)).collect::<Vec<_>>() }))
+}
+
 fn plan_op(input: &J) -> Result<J, String> {
     let doc = load(input)?;
     let event = event_of(input.get("event"))?;
@@ -263,6 +293,13 @@ fn plan_op(input: &J) -> Result<J, String> {
     let grants = input.get("grants");
     let base = input.get("ctx").map_or(Value::Nil, from_json);
     let states = states(input)?;
+    let chain = Chain::read(input.get("chain"));
+    let path = input.get("path").and_then(J::as_str).unwrap_or("");
+    // What a person does, and a clock, start a chain of their own.
+    let from = match event {
+        Event::Change(_) | Event::Edit { .. } => &chain,
+        _ => &Chain::Person,
+    };
     let p = plan_with(
         &doc,
         &event,
@@ -276,6 +313,10 @@ fn plan_op(input: &J) -> Result<J, String> {
                 .find(|(action, inputs, _)| *action == place.action && *inputs == place.inputs)
                 .map(|(_, _, state)| state.clone())
         },
+        Led {
+            chain: &chain,
+            path,
+        },
     );
     Ok(json!({
         "runs": p.runs.iter().map(|r| json!({
@@ -287,6 +328,7 @@ fn plan_op(input: &J) -> Result<J, String> {
                 (Value::Keyword("granted".into()), r.granted.to_value()),
             ])),
             "slot": r.slot.map(|s| s.to_string()),
+            "chain": from.then(path, &r.action),
         })).collect::<Vec<_>>(),
         "held": p.held.iter().map(|h| json!({
             "key": h.key, "action": h.action, "why": h.why, "until": h.until.map(|u| u.to_string()),
@@ -299,6 +341,9 @@ fn plan_op(input: &J) -> Result<J, String> {
             j
         }).collect::<Vec<_>>(),
         "problems": problems_json(&p.problems),
+        "stopped": p.stopped,
+        // For a write that several of its actions made at once.
+        "chain": from.then(path, ""),
     }))
 }
 
@@ -419,6 +464,13 @@ fn outcome_of(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<(Outcome
 }
 
 fn run_op(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String> {
+    let from = std::time::Instant::now();
+    let mut out = ran(input, interrupt)?;
+    out["computeUs"] = json!(from.elapsed().as_micros() as u64);
+    Ok(out)
+}
+
+fn ran(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String> {
     let (outcome, granted) = outcome_of(input, interrupt)?;
     let fetch_timeout = input
         .get("fetchTimeoutMs")
@@ -453,6 +505,8 @@ fn run_op(input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<J, String> {
             if let Some(href) = href(request) {
                 j["http"] = http(request, &href, &granted, fetch_timeout);
                 j["href"] = json!(href);
+                // What its requests are counted by, across every document.
+                j["site"] = json!(crate::action::https_host(&href).map(str::to_ascii_lowercase));
             }
             if matches!(get(request, "op"), Some(Value::Keyword(k)) if k == "read") {
                 j["maxBytes"] = json!(READ_BYTES);
@@ -680,7 +734,9 @@ fn answer_op(input: &J) -> Result<J, String> {
     } else {
         return Err("an answer has failed, status and body, text, table, or value".into());
     };
-    Ok(json!({ "answerEdn": print(&answer) }))
+    // What came back, for the totals: a fetch's answer, before it's read.
+    let bytes = input.get("body").and_then(J::as_str).map_or(0, str::len);
+    Ok(json!({ "answerEdn": print(&answer), "bytes": bytes }))
 }
 
 fn read_too_large() -> String {

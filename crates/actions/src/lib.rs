@@ -5,6 +5,8 @@
 //! - [`trigger`]: read `:on`, and work out a schedule's runs.
 //! - [`window`]: one run per window, so a workspace's devices don't each run
 //!   the same action for the same moment.
+//! - [`chain`] and [`totals`]: how far one may go. What led to a change, and
+//!   what an action uses over an hour and a day.
 //!
 //! The EDN reader and printer are `workspace-edn`, shared with `.table`
 //! formulas. This crate depends on it, never the other way round.
@@ -13,6 +15,7 @@ pub mod action;
 pub mod api;
 pub mod assets;
 pub mod canvas;
+pub mod chain;
 pub mod json;
 pub mod jsonspan;
 pub mod markdown;
@@ -21,6 +24,7 @@ pub mod plan;
 pub mod size;
 pub mod table;
 pub mod template;
+pub mod totals;
 pub mod trigger;
 pub mod window;
 

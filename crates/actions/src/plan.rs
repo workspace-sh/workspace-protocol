@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use workspace_edn::Value;
 
 use crate::action::{anonymous, parse_action, Needs};
+use crate::chain::Chain;
 use crate::place::{content_hash, Doc, Place, Problem};
 use crate::trigger::Trigger;
 use crate::window::{due, Due};
@@ -69,6 +70,8 @@ pub struct Ungranted {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
     pub runs: Vec<Run>,
+    /// Nothing ran, for the chain that led here is as long as one may be.
+    pub stopped: bool,
     pub held: Vec<Held>,
     pub ungranted: Vec<Ungranted>,
     pub problems: Vec<Problem>,
@@ -192,10 +195,38 @@ pub fn plan(
     grants: &dyn Fn(&str) -> Needs,
     base_ctx: &Value,
 ) -> Plan {
-    plan_with(doc, event, now, local_zone, grants, base_ctx, &|_| None)
+    let led = Led {
+        chain: &Chain::Person,
+        path: "",
+    };
+    plan_with(
+        doc,
+        event,
+        now,
+        local_zone,
+        grants,
+        base_ctx,
+        &|_| None,
+        led,
+    )
 }
 
-/// `plan`, with what this device put aside for each place's next run.
+/// What led to an event, and where the document it happened to is.
+#[derive(Debug, Clone, Copy)]
+pub struct Led<'a> {
+    pub chain: &'a Chain,
+    /// The document's path in its workspace: the same on every device.
+    pub path: &'a str,
+}
+
+/// Said of a run that would go round again, and of a chain that's too long.
+const AROUND: &str =
+    "it's one of the actions that led to this change, so running it again might never end";
+const TOO_LONG: &str = "too many actions led to this change, one after another, so they've stopped until someone changes the file";
+
+/// `plan`, with what this device put aside for each place's next run, and
+/// what led to the event.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_with(
     doc: &Doc,
     event: &Event,
@@ -204,6 +235,7 @@ pub fn plan_with(
     grants: &dyn Fn(&str) -> Needs,
     base_ctx: &Value,
     state: &dyn Fn(&Place) -> Option<Value>,
+    led: Led,
 ) -> Plan {
     let mut out = Plan {
         problems: doc.problems.clone(),
@@ -234,6 +266,20 @@ pub fn plan_with(
             .collect();
         if fired.is_empty() {
             continue;
+        }
+        // Only a change can be another run's doing: what a person does, and a clock, start afresh.
+        if matches!(event, Event::Change(_) | Event::Edit { .. }) {
+            let full = *led.chain == Chain::Full;
+            if full || led.chain.has(led.path, &action.id) {
+                out.stopped |= full;
+                out.held.push(Held {
+                    key: place.key.clone(),
+                    action: action.id.clone(),
+                    why: if full { TOO_LONG } else { AROUND }.into(),
+                    until: None,
+                });
+                continue;
+            }
         }
         let last = match place.at.as_deref().map(str::parse::<Timestamp>) {
             Some(Ok(t)) => Some(t),

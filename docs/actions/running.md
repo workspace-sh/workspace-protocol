@@ -99,12 +99,62 @@ before any app runs them for anyone else:
   minute ahead is no record of a run.
 - **A change that comes meanwhile isn't lost.** The runner runs the action
   once the wait is over.
-- **A chain stops.** A runner knows which files its own runs wrote. A
-  change its runs caused may lead to at most three, one after another,
-  then nothing runs on it, and the values it would have made are marked
-  as out of date, until a person
-  changes the file or ten minutes pass. Several devices can each carry a
-  chain on; the wait bounds that to one run a minute for each place.
+- **A chain ends.** A run's write carries the runs that led to it, and so
+  does a row it adds. An action already among them doesn't run on that
+  change, whichever devices the chain crossed. Decided 30 Dec 2026.
+
+### What a change carries
+
+A list of steps, oldest first: `["9f2c61d07be4a853", …]`.
+
+- **No list means a person did it.** A change with any of a person's own
+  edits in it carries none. A tap, opening the document and a clock each
+  start a new chain.
+- **A step is a hash** of the document's path in its workspace and the
+  action's name, 16 hex digits. It names neither, and nothing should show
+  it as if it did.
+- **When several of a document's actions write at once,** the step is the
+  document's, and stands for them all.
+- **At most eight steps.** A list that long is full, and so is one that
+  can't be read: nothing runs on that change, and the values say they're
+  out of date until a person changes the file.
+- **Held values say why:** that the action is one of those that led to the
+  change, or that too many did.
+
+The device that makes a change writes its list, so an altered app could
+leave it out. The chain is for actions that set each other off by mistake
+or by design in an app that keeps the rules. What holds the rest is on the
+device that would run them: the wait above, and its totals.
+
+## Totals
+
+One run has limits. Many small ones add up, so each device also counts what
+actions use over an hour and over a day. Decided 30 Dec 2026; the numbers are
+a starting point, set so that no real document meets one.
+
+| Counted for | What | In an hour | In a day |
+| --- | --- | --- | --- |
+| One action in one document | Runs | 20,000 | 100,000 |
+| | Computing time | 5 minutes | 15 minutes |
+| | Fetched | 100 MB | 500 MB |
+| | Rows added | 1,000 | 5,000 |
+| One document | Runs | 50,000 | 250,000 |
+| | Computing time | 10 minutes | 30 minutes |
+| | Fetched | 200 MB | 1,000 MB |
+| | Rows added | 2,000 | 10,000 |
+| One site, across every document | Requests | 2,000 | 10,000 |
+
+- **Past one, nothing more runs** until there's room, and the value says
+  which it was and when that is. A tap is held too. A site past its own
+  refuses the request (`:denied`), so a run that doesn't need it goes on.
+- **They're this device's own.** It keeps them between launches and never
+  syncs them. Each device holds itself, whatever the others do.
+- **An action is counted by its name and its document,** so rewriting it
+  doesn't start it again, and renaming it leaves the document's total.
+- **A device may lower a number, never raise it.** They're all in one table
+  in the engine (`totals.rs`).
+- **One value shows at most 100 pictures.** Past it, the run fails. They may
+  come to 20 MB together, which whatever loads them holds them to.
 
 ## How much may be kept
 

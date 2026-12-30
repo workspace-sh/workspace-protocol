@@ -11,14 +11,12 @@
 export const CHANGE_FLOOR_MS = 60_000;
 /** The shortest `:fresh` may make that. */
 export const CHANGE_LEAST_MS = 10_000;
-/** How many runs a change may lead to, one document's run writing the file another's watches. */
-export const CHANGE_CHAIN = 3;
 /** How long a file a run wrote is taken to be that run's doing. */
 const CHAIN_MS = 10 * 60_000;
 
 export class ChangeLog {
     private ran = new Map<string, number>();
-    private wrote = new Map<string, { depth: number; at: number }>();
+    private wrote = new Map<string, { chain: string[]; at: number }>();
 
     /** When an action in `doc`, at the place `key`, may next run on a change; null when it may now. */
     heldUntil(doc: string, key: string, fresh: boolean, now: number): number | null {
@@ -33,15 +31,15 @@ export class ChangeLog {
         this.ran.set(`${doc}\n${key}`, now);
     }
 
-    /** How many runs led to the change `file` has had: 0 for a person's, or another device's. */
-    depthOf(file: string, now: number): number {
+    /** The runs that led to the change `file` has had, as the engine writes them: null for a person's. */
+    chainOf(file: string, now: number): string[] | null {
         const w = this.wrote.get(file);
-        return w === undefined || now - w.at > CHAIN_MS ? 0 : w.depth;
+        return w === undefined || now - w.at > CHAIN_MS ? null : w.chain;
     }
 
-    /** A run wrote `doc`, `depth` runs after the change that began it. */
-    noteWrite(doc: string, depth: number, now: number): void {
-        this.wrote.set(doc, { depth, at: now });
+    /** A run wrote `doc`, or another device's did and its change says so: `chain` led to it. */
+    noteWrite(doc: string, chain: string[], now: number): void {
+        this.wrote.set(doc, { chain, at: now });
     }
 
     /** A person changed `doc`: what it leads to is theirs. */
