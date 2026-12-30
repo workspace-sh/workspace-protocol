@@ -220,6 +220,51 @@ fn one_of(e: &El, name: &str, words: &[&str]) -> R<Option<String>> {
     Ok(Some(w))
 }
 
+/// The most rows or columns one cell may cover, and the most places a table
+/// that's laid out may have, counting every one its cells cover: a few bytes
+/// can't ask for a grid no screen could draw. For raising if a board needs it.
+const SPAN: usize = 50;
+const PLACES: usize = 2_500;
+
+/// How many rows or columns a cell covers, when it says.
+fn span(e: &El, name: &str) -> R<Option<usize>> {
+    let Some(v) = e.attr(name).filter(|v| **v != Value::Nil) else {
+        return Ok(None);
+    };
+    match plain_text(v).parse::<usize>() {
+        Ok(n) if (1..=SPAN).contains(&n) => Ok(Some(n)),
+        _ => Err(format!("{name} is a whole number from 1 to {SPAN}")),
+    }
+}
+
+/// Fails when a table has more places than `PLACES`: its widest row, cells
+/// reaching down into it included, by its rows.
+fn check_places(e: &El) -> R<()> {
+    let mut across: Vec<usize> = Vec::new();
+    for (n, r) in e.kids.iter().enumerate() {
+        let Some(r) = el(r)? else { continue };
+        across.resize(across.len().max(n + 1), 0);
+        for c in &r.kids {
+            let (wide, tall) = match el(c)? {
+                Some(c) => (span(&c, "colspan")?, span(&c, "rowspan")?),
+                None => (None, None),
+            };
+            let end = n + tall.unwrap_or(1);
+            across.resize(across.len().max(end), 0);
+            for row in &mut across[n..end] {
+                *row += wide.unwrap_or(1);
+            }
+        }
+        let widest = across.iter().max().copied().unwrap_or(0);
+        if widest.saturating_mul(across.len()) > PLACES {
+            return Err(format!(
+                "a table with sized or named cells has at most {PLACES} places"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// An element's own attributes, as HTML writes them. Nothing else it's given
 /// is written: no style, class or script.
 fn attributes(e: &El) -> R<String> {
@@ -239,11 +284,7 @@ fn attributes(e: &El) -> R<String> {
         put("height", size(e, "height")?);
         put("valign", one_of(e, "valign", &["top", "middle", "bottom"])?);
         for name in ["colspan", "rowspan"] {
-            let n = size(e, name)?;
-            if n.as_deref().is_some_and(|n| n.ends_with('%')) {
-                return Err(format!("{name} is a whole number"));
-            }
-            put(name, n);
+            put(name, span(e, name)?.map(|n| n.to_string()));
         }
     }
     Ok(out)
@@ -810,6 +851,7 @@ fn needs_html(e: &El) -> R<bool> {
 
 /// A table as HTML, one row to a line: a blank one would end it.
 fn html_table(e: &El) -> R<String> {
+    check_places(e)?;
     let mut out = vec![format!("<table{}>", attributes(e)?)];
     for k in &e.kids {
         let Some(r) = el(k)?.filter(|r| r.tag == "tr") else {

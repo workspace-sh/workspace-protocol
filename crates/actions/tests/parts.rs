@@ -222,6 +222,25 @@ fn a_cell_can_span_others() {
 }
 
 #[test]
+fn a_table_has_only_so_many_places() {
+    let board = |across: usize, down: usize| {
+        let look = format!("[:table (for [r (range {down})] [:tr (for [c (range {across})] [:td {{:width 9}} 1])])]");
+        shown_as(&look, "1")
+    };
+    assert!(board(50, 50).is_ok());
+    let too_many = "at most 2500 places";
+    assert!(board(51, 50).unwrap_err().contains(too_many));
+    for look in [
+        // A few cells that cover a great many.
+        "[:table (for [r (range 2)] [:tr (for [c (range 2)] [:td {:colspan 50 :rowspan 50} 1])])]",
+        // One wide row and many short ones.
+        "[:table [:tr (for [c (range 300)] [:td {:width 9} 1])] (for [r (range 300)] [:tr [:td 1]])]",
+    ] {
+        assert!(shown_as(look, "1").unwrap_err().contains(too_many), "{look}");
+    }
+}
+
+#[test]
 fn a_block_keeps_markdown_inside() {
     let out = shown_as(
         "[:div {:id \"north\" :align :center :width \"50%\"} [:p \"Go \" [:strong value]]]",
@@ -256,6 +275,8 @@ fn what_cannot_be_an_id_fails_the_run() {
             "align is left, center, right",
         ),
         ("[:table [:tr [:td {:colspan \"50%\"} 1]]]", "whole number"),
+        ("[:table [:tr [:td {:colspan 51} 1]]]", "from 1 to 50"),
+        ("[:table [:tr [:td {:rowspan 0} 1]]]", "from 1 to 50"),
     ] {
         let e = shown_as(look, "1").unwrap_err();
         assert!(e.contains(says), "{look}: {e}");

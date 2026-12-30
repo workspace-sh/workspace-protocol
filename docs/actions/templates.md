@@ -90,6 +90,8 @@ Any element may have an `:id`. A tap on it runs the action with that id as `:par
   `:table` whose cells have an `:id`, `:width`, `:height`, `:valign`,
   `:colspan` or `:rowspan` is written as an HTML table, since a Markdown one
   can't hold them.
+- **A table like that has at most 2,500 places,** counting every one its cells
+  cover, and a cell covers at most 50 rows or columns. Past it, the run fails.
 - `:div` may have `:align` and `:width`.
 - `style`, `class` and anything that runs a script are never written or read.
 
