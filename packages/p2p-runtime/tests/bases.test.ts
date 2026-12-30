@@ -197,6 +197,68 @@ test('a base replicates over the swarm, writers announced', async t => {
   assert.equal((await view(a))[0]!.path, 'from-b.md');
 });
 
+test('a block read while the base has it off its view for a moment is read once it is back', async t => {
+  const runtime = new NodeRuntime({ swarm: false });
+  await runtime.ready();
+  t.after(() => runtime.close());
+  const base = await runtime.createBase(options());
+  await base.append(enc({ t: 'put', path: 'a.md' }));
+  await base.update();
+  const { view } = (base as unknown as { base: { view: { data: { get(i: number, o?: object): Promise<Uint8Array | null> } } } }).base;
+  // Asked for between the two, nobody has it to give: that request is never answered.
+  const { get } = view.data;
+  let gone = true;
+  view.data.get = async (i, o) => (!gone ? get.call(view.data, i, o) : (o as { wait?: boolean } | undefined)?.wait === false ? null : new Promise(() => {}));
+  const read = base.get(0);
+  await new Promise((r) => setTimeout(r, 20));
+  gone = false;
+  await base.append(enc({ t: 'put', path: 'b.md' }));
+  assert.match(new TextDecoder().decode(await read), /a\.md/);
+});
+
+test('a device that comes back with a new store writes, and what it wrote with the old one stays', async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'base-back-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ra = await fresh();
+  t.after(() => ra.close());
+  const a = await ra.createBase(options());
+  // The same device each time: its identity outlives its store.
+  const as = async (store: string) => {
+    const r = new NodeRuntime({ storage: join(dir, store), swarm: false, identitySeed: new Uint8Array(32).fill(6) });
+    await r.ready();
+    const b = await r.openBase(a.key, options());
+    return { r, b, key: b.localWriterKey };
+  };
+  const before = await as('old');
+  await a.append(enc({ t: 'add', key: before.key }));
+  const off = ra.__pipeReplicate(before.r);
+  await until(() => before.b.writable, [a, before.b], 8000, 'it to be a writer');
+  await before.b.append(enc({ t: 'put', path: 'before.md' }));
+  await until(() => a.length === 1, [a, before.b], 8000, 'its first block to arrive');
+  await off();
+  await before.r.close();
+
+  // Opened again as it was, it goes on with the log it has.
+  const same = await as('old');
+  assert.equal(same.key, before.key);
+  await same.r.close();
+
+  const back = await as('new');
+  t.after(() => back.r.close());
+  assert.notEqual(back.key, before.key, 'a log of its own, not a second start of the old one');
+  await a.append(enc({ t: 'add', key: back.key }));
+  t.after(ra.__pipeReplicate(back.r));
+  await until(() => back.b.writable, [a, back.b], 8000, 'it to be a writer again');
+  await back.b.append(enc({ t: 'put', path: 'after.md' }));
+  for (const b of [a, back.b]) {
+    await until(() => b.length === 2, [a, back.b], 8000, 'both to have both');
+    assert.deepEqual((await view(b)).map(r => r.path), ['before.md', 'after.md']);
+  }
+});
+
 test('the creator is still a writer after its runtime restarts', async t => {
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');

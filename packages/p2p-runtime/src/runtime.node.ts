@@ -20,7 +20,7 @@
 // hyperswarm call. The whole point of this package is that the consuming app
 // shouldn't care about Hypercore at all, only about logs and topics.
 
-import { existsSync, mkdirSync, mkdtempSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -1039,8 +1039,38 @@ class NodeBase implements MultiLog {
     return typeof signed === 'number' ? Math.min(signed, this.length) : undefined;
   }
 
-  async get(index: number): Promise<Uint8Array> {
-    return new Uint8Array(await this.base.view.data.get(index));
+  get(index: number): Promise<Uint8Array> {
+    return this.block('data', index);
+  }
+
+  /**
+   * A block of a view, waiting for a peer to bring one this device lacks. The
+   * base takes blocks off a view and puts them back as it merges writers'
+   * blocks: one read in between is asked of the peers, whom nothing obliges to
+   * answer, and isn't told that it is here again. So it is looked for again
+   * each time the base has changed.
+   */
+  private async block(view: 'data' | 'system', index: number): Promise<Uint8Array> {
+    let asked: { core: unknown; block: Promise<Uint8Array> } | null = null;
+    for (;;) {
+      let changed: () => void = () => {};
+      const again = new Promise<null>((resolve) => (changed = () => resolve(null)));
+      this.updateListeners.add(changed);
+      try {
+        const core = this.base.view[view];
+        const here = (await core.get(index, { wait: false })) as Uint8Array | null;
+        if (here !== null) return new Uint8Array(here);
+        // Asked for once, however often the base changes meanwhile.
+        if (asked?.core !== core) {
+          asked = { core, block: core.get(index) };
+          asked.block.catch(() => {});
+        }
+        const found = await Promise.race([asked!.block, again]);
+        if (found !== null) return new Uint8Array(found);
+      } finally {
+        this.updateListeners.delete(changed);
+      }
+    }
   }
 
   get systemLength(): number {
@@ -1052,8 +1082,8 @@ class NodeBase implements MultiLog {
     return Math.min(system.length as number, (system.contiguousLength ?? system.length) as number);
   }
 
-  async getSystem(index: number): Promise<Uint8Array> {
-    return new Uint8Array(await this.base.view.system.get(index));
+  getSystem(index: number): Promise<Uint8Array> {
+    return this.block('system', index);
   }
 
   async append(block: Uint8Array, opts: { optimistic?: boolean } = {}): Promise<void> {
@@ -1213,6 +1243,9 @@ export class NodeRuntime implements P2PRuntime {
     this.identitySeed = opts.identitySeed;
   }
 
+  /** What is added to the names this device's logs are made from: see `storeNameOf`. */
+  private storeName = '';
+
   async ready(): Promise<void> {
     if (this.opened) return;
     // A fixed identitySeed pins the corestore primaryKey (and thus the DID +
@@ -1229,6 +1262,7 @@ export class NodeRuntime implements P2PRuntime {
       : new Corestore(this.storagePath);
     await this.store.ready();
     openStores.add(this.store);
+    this.storeName = await storeNameOf(this.store, this.storagePath);
 
     // Derive the swarm keypair from the corestore primaryKey so the peer's
     // Noise static identity IS its did:key identity — the same ed25519 key.
@@ -1770,7 +1804,7 @@ export class NodeRuntime implements P2PRuntime {
 
   async createLog(named?: string): Promise<Log> {
     if (!this.opened) throw new Error('Runtime not ready');
-    const name = `log/${named ?? randomName()}`;
+    const name = named === undefined ? `log/${randomName()}` : `log/${named}${this.storeName}`;
     const core = this.store.get({ name, valueEncoding: 'binary' });
     await core.ready();
     const existing = this.logs.get(b4a.toString(core.key, 'hex'));
@@ -1815,7 +1849,7 @@ export class NodeRuntime implements P2PRuntime {
     if (existing) return existing;
     // Named by its key, so this device's input core for it is the same one
     // each time the base is opened.
-    const base = new NodeBase(this.store.namespace(`base/${key}`), b4a.from(key, 'hex'), opts, this.wakeup);
+    const base = new NodeBase(this.store.namespace(`base/${key}${this.storeName}`), b4a.from(key, 'hex'), opts, this.wakeup);
     await base.ready();
     this.bases.set(key, base);
     return base;
@@ -2004,6 +2038,29 @@ export class NodeRuntime implements P2PRuntime {
       b.destroy();
     };
   }
+}
+
+/**
+ * What a store's own logs are named with, made once and kept beside it. Their
+ * keys come from the device's identity, which outlives the store: a device
+ * whose store is gone, joining a workspace again, is the same device with
+ * nothing it wrote before. Were its log there the same log, its first block
+ * would be a second first block, and that device could write nothing from then
+ * on. A store with logs in it already has them under names with nothing added,
+ * and keeps them. (Corestore clears out what it doesn't know as it makes a
+ * store, so this is written after.)
+ */
+async function storeNameOf(store: { list(): AsyncIterable<unknown> }, storage: string): Promise<string> {
+  const at = join(storage, 'store-name');
+  if (!existsSync(at)) {
+    let name = `/${randomName()}`;
+    for await (const _ of store.list()) {
+      name = '';
+      break;
+    }
+    writeFileSync(at, name);
+  }
+  return String(readFileSync(at, 'utf8'));
 }
 
 function randomName(): string {
