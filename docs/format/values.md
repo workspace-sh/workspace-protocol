@@ -10,7 +10,8 @@ device. The entry stays, pointing at nothing.
 
 **Status (30 Dec 2026):** the store, the editors' key and the calls below are
 built, in `packages/p2p-runtime` (`values-store.ts`) and `packages/workspace`
-(`values.ts`, `editors.ts`). No kind of file uses them yet.
+(`values.ts`, `editors.ts`). Tables use them, with the answers to their forms
+and their attachments ([What uses them](#what-uses-them)). Documents don't.
 
 ## Values and references
 
@@ -18,6 +19,12 @@ Each writer has a **values log**, a Hypercore of its own, named in its `writer`
 record beside its blob log (the creator's is in the manifest's `logs`). The
 logs are in a second Corestore, in a `values` folder inside the working
 store's.
+
+A writer's logs belong to one working store. A device that joins a workspace
+again in a new folder has nothing it wrote before, so it starts new ones: a
+second first block in a log others already have part of is a conflict, after
+which nobody can take either. (`store-name`, beside the store, is what its new
+logs are named from.)
 
 A **reference** is `{log, first, count}`: the values log, the value's first
 block and how many it has. It says nothing of the value and carries no digest
@@ -73,15 +80,19 @@ member reads whatever it can open:
 | `values` | The values this entry brings |
 | `clears` | Values that are erased, with whatever they were sealed again as |
 | `replaces` | Values sealed again under another key: `{from, to}`, one for one |
+| `moved` | Tables and folders this entry moves, `[{from, to}]`: their values are on the new path from then on, so whoever edits there can end them |
 
-Each is a list of runs, `{log, first, counts}`, for values one after another in
+The first three are lists of runs, `{log, first, counts}`, for values one after another in
 a log, so five hundred take under 3 KB. A header is at most 16 KiB, and an entry
 that would need more is refused as it is written. From these alone every device knows which values are wanted, which are
 gone, and whether everything wanted is here.
 
-- **Only a values log's own writer brings anything from it.** An entry from
+- **Only a values log's own device brings anything from it.** An entry from
   anyone else that names it counts for nothing, or a member could bring
   another's value on a path of their own and end it there.
+- **A member's answer to a form** is brought by its `form-entry` record in the
+  system view instead ([Forms](../permissions/roles-and-sharing.md#forms)),
+  on the form's path: its sender may be a viewer, who writes no entry.
 - **An entry ends a value only if it names every path the value was brought
   on.** `apply` has already refused an entry whose writer can't edit every path
   it names.
@@ -114,7 +125,9 @@ to be final: only the creator's device settles that, and it may be away.
 A value **sealed again** is different in one way: a device clears the old one
 once it has the new one. Otherwise the only copy could be lost with the one
 device that sealed it. From the moment the entry is read, the old one is no
-longer asked for, and its reference reads as the new one.
+longer asked for, and its reference reads as the new one. A device that has
+only the old one goes on reading that until the new one comes: what it held
+doesn't vanish from a table for as long as it is on its way.
 
 A value that was put and never named by an entry (the process stopped between
 the two) is known to no one else, so nobody could ever erase it. A writer's
@@ -172,8 +185,8 @@ In the SDK (`Workspace`) and, by the same names, on the apps' remote
 | Call | Does |
 |---|---|
 | `putValues(contents, {path, for})` | Seals and keeps each, and returns its reference. `for`: `readers` of the path (the default), its `editors`, `{group}`, or `{to: [did]}` |
-| `write(entry, {paths, values, editors})` | Appends the entry that brings them. `editors` seals the entry itself to the path's editors |
-| `readValues(refs)` | How each stands: `here` with its bytes, `waiting`, `locked` (no key for it), `erased`, or `damaged` |
+| `write(entry, {paths, values, clears, replaces, moved, editors})` | Appends the entry that brings them, and says the rest in one go. `editors` seals the entry itself to the path's editors |
+| `readValues(refs)` | How each stands: `here` with its bytes and whom it is `for`, `waiting`, `locked` (no key for it), `erased`, or `damaged` |
 | `clearValues(refs)` | Erases them everywhere |
 | `sealValuesAgain(refs, {for, path, entry})` | Seals them again for others and ends the old ones, in one entry. The old references read as the new |
 | `onValues(cb)` | `arrived` and `gone`, as references. Whoever holds a value that has gone lets go of it |
@@ -181,6 +194,36 @@ In the SDK (`Workspace`) and, by the same names, on the apps' remote
 Whoever edits a path can end its values, since sealing one again is part of
 ordinary editing. Which people an app lets erase for good is a rule above this
 one.
+
+## What uses them
+
+A `.table` writes nothing it holds into the log. Its entries are the
+application's (Workspace's `packages/core`, `tableValues.ts` and
+`tableFiles.ts`); in outline:
+
+| In the log | In values |
+|---|---|
+| That a cell, a page, a row or a held answer changed, by the row's id, with the name of the change and those it had seen | What it changed to, and which field: one value each, so an answer is one for each question |
+| How many changes are packed | An import, a paste, and every change to fields and views, many to a value |
+| That there is an attachment | What it is called, in one value, and its content in the next |
+| Of an answer: its id, its form, the day it came, its last day, and which version of the form's information its sender saw | What was answered |
+
+- **A held answer** is sealed to the editors, in an entry sealed to them too.
+  Added as a row, its values are sealed again for everyone who reads the table.
+- **A deleted row** is sealed to the editors again, and an attachment only it
+  pointed at. One row of a pack moves to a piece of its own. It is everyone's
+  again when it is put back. Which it should be follows from what the table is
+  now, so whatever a device left half done is put right by the next one to look.
+- **What can't be read is left out whole**, and said: a row is never shown with
+  an empty cell for a value that hasn't come. A device that has something in its
+  own files that the log's copy still waits for leaves its files as they are.
+- **A table moved to where someone reads who couldn't read it before** is given
+  to them again, whole, in entries that say how many they stand for. Whoever has
+  those passes the new ones over.
+
+Still in the log: the table's path and the names of its tables, its title and
+description (its manifest, by which a device lists it before it has its files),
+the ids of rows, and who changed what when.
 
 ## What erasing doesn't reach
 
