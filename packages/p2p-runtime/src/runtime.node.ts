@@ -1039,8 +1039,38 @@ class NodeBase implements MultiLog {
     return typeof signed === 'number' ? Math.min(signed, this.length) : undefined;
   }
 
-  async get(index: number): Promise<Uint8Array> {
-    return new Uint8Array(await this.base.view.data.get(index));
+  get(index: number): Promise<Uint8Array> {
+    return this.block('data', index);
+  }
+
+  /**
+   * A block of a view, waiting for a peer to bring one this device lacks. The
+   * base takes blocks off a view and puts them back as it merges writers'
+   * blocks: one read in between is asked of the peers, whom nothing obliges to
+   * answer, and isn't told that it is here again. So it is looked for again
+   * each time the base has changed.
+   */
+  private async block(view: 'data' | 'system', index: number): Promise<Uint8Array> {
+    let asked: { core: unknown; block: Promise<Uint8Array> } | null = null;
+    for (;;) {
+      let changed: () => void = () => {};
+      const again = new Promise<null>((resolve) => (changed = () => resolve(null)));
+      this.updateListeners.add(changed);
+      try {
+        const core = this.base.view[view];
+        const here = (await core.get(index, { wait: false })) as Uint8Array | null;
+        if (here !== null) return new Uint8Array(here);
+        // Asked for once, however often the base changes meanwhile.
+        if (asked?.core !== core) {
+          asked = { core, block: core.get(index) };
+          asked.block.catch(() => {});
+        }
+        const found = await Promise.race([asked!.block, again]);
+        if (found !== null) return new Uint8Array(found);
+      } finally {
+        this.updateListeners.delete(changed);
+      }
+    }
   }
 
   get systemLength(): number {
@@ -1052,8 +1082,8 @@ class NodeBase implements MultiLog {
     return Math.min(system.length as number, (system.contiguousLength ?? system.length) as number);
   }
 
-  async getSystem(index: number): Promise<Uint8Array> {
-    return new Uint8Array(await this.base.view.system.get(index));
+  getSystem(index: number): Promise<Uint8Array> {
+    return this.block('system', index);
   }
 
   async append(block: Uint8Array, opts: { optimistic?: boolean } = {}): Promise<void> {
