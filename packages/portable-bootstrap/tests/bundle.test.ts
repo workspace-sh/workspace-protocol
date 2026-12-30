@@ -155,6 +155,7 @@ test('the attestation signs the topic and the log keys', async () => {
 for (const [field, value] of [
   ['topicId', '00'.repeat(32)],
   ['logs', { data: 'dd'.repeat(32), keyDelivery: 'bb'.repeat(32), blobs: 'cc'.repeat(32) }],
+  ['logs', { data: 'aa'.repeat(32), keyDelivery: 'bb'.repeat(32), blobs: 'cc'.repeat(32), values: 'dd'.repeat(32) }],
   ['workspaceId', 'z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc'],
 ] as const) {
   test(`a manifest whose ${field} differs from what the root signed is rejected`, async () => {

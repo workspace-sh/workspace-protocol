@@ -91,6 +91,7 @@ export interface AttestedLogs {
   data: string;
   keyDelivery: string;
   blobs?: string;
+  values?: string;
 }
 
 /** A signed attestation, suitable for persistence and offline verification. */
@@ -118,7 +119,7 @@ export function buildAttestationPayload(p: AttestationPayload): Uint8Array {
       ? ''
       : `"logs":{${p.logs.blobs === undefined ? '' : `"blobs":${JSON.stringify(p.logs.blobs)},`}"data":${JSON.stringify(
           p.logs.data,
-        )},"keyDelivery":${JSON.stringify(p.logs.keyDelivery)}},`;
+        )},"keyDelivery":${JSON.stringify(p.logs.keyDelivery)}${p.logs.values === undefined ? '' : `,"values":${JSON.stringify(p.logs.values)}`}},`;
   const canonical = `{"createdAt":${Math.floor(p.createdAt)},"formatVersion":${p.formatVersion},${logs}"topicId":${JSON.stringify(
     p.topicId,
   )},"workspaceId":${JSON.stringify(p.workspaceId)}}`;
@@ -166,6 +167,7 @@ function attestedLogs(logs: AttestedLogs): AttestedLogs {
     data: logs.data,
     keyDelivery: logs.keyDelivery,
     ...(logs.blobs === undefined ? {} : { blobs: logs.blobs }),
+    ...(logs.values === undefined ? {} : { values: logs.values }),
   };
 }
 

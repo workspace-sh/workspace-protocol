@@ -74,6 +74,8 @@ export interface Manifest {
     keyDelivery: string;
     /** Binary content (#234). */
     blobs?: string;
+    /** The creator's values log: what its entries point to, kept where it can be erased (docs/format/values.md). */
+    values?: string;
   };
 }
 
@@ -165,7 +167,7 @@ export interface CreateBundleInput {
   /** One envelope produced per recipient. */
   recipients: readonly RecipientInput[];
   /** Optional well-known log keys recorded in the manifest. */
-  logs?: { data: string; keyDelivery: string; blobs?: string };
+  logs?: { data: string; keyDelivery: string; blobs?: string; values?: string };
 }
 
 const ONE_YEAR_SECONDS = 60 * 60 * 24 * 365;
@@ -506,7 +508,7 @@ export async function consumeBundle(
 
 function sameLogs(a: Manifest['logs'], b: Manifest['logs']): boolean {
   if (a === undefined || b === undefined) return a === b;
-  return a.data === b.data && a.keyDelivery === b.keyDelivery && a.blobs === b.blobs;
+  return a.data === b.data && a.keyDelivery === b.keyDelivery && a.blobs === b.blobs && a.values === b.values;
 }
 
 // ---------------------------------------------------------------------------

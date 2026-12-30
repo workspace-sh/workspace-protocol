@@ -123,11 +123,11 @@ test('canonical payload: logs are signed with their keys in alphabetical order',
     createdAt: 100,
     formatVersion: 1,
     topicId: TOPIC,
-    logs: { keyDelivery: 'k', data: 'd', blobs: 'b' },
+    logs: { values: 'v', keyDelivery: 'k', data: 'd', blobs: 'b' },
   });
   assert.equal(
     new TextDecoder().decode(bytes),
-    `{"createdAt":100,"formatVersion":1,"logs":{"blobs":"b","data":"d","keyDelivery":"k"},"topicId":"${TOPIC}","workspaceId":"wid"}`,
+    `{"createdAt":100,"formatVersion":1,"logs":{"blobs":"b","data":"d","keyDelivery":"k","values":"v"},"topicId":"${TOPIC}","workspaceId":"wid"}`,
   );
 });
 
@@ -143,12 +143,13 @@ test('workspace attestation: tampered topicId rejects', () => {
 test('workspace attestation: a tampered log key rejects', () => {
   const root = keypair();
   const att = signWorkspaceAttestation(
-    { workspaceId: 'wid-1', createdAt: 1717200000, formatVersion: 1, topicId: TOPIC, logs: { data: 'd', keyDelivery: 'k' } },
+    { workspaceId: 'wid-1', createdAt: 1717200000, formatVersion: 1, topicId: TOPIC, logs: { data: 'd', keyDelivery: 'k', values: 'v' } },
     root.secretKey,
   );
   assert.equal(verifyWorkspaceAttestation(att), true);
-  const tampered = { ...att, payload: { ...att.payload, logs: { data: 'other', keyDelivery: 'k' } } };
-  assert.equal(verifyWorkspaceAttestation(tampered), false);
+  for (const logs of [{ data: 'other', keyDelivery: 'k', values: 'v' }, { data: 'd', keyDelivery: 'k', values: 'other' }, { data: 'd', keyDelivery: 'k' }]) {
+    assert.equal(verifyWorkspaceAttestation({ ...att, payload: { ...att.payload, logs } }), false);
+  }
 });
 
 test('canonical payload: createdAt is floored to whole seconds', () => {
