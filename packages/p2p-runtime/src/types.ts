@@ -670,8 +670,9 @@ export interface MultiLog {
   /**
    * Append a block to this device's input core. `optimistic` appends one
    * before this device is a writer; `apply` decides whether it counts.
+   * Several are written together, or not at all.
    */
-  append(block: Uint8Array, opts?: { optimistic?: boolean }): Promise<void>;
+  append(block: Uint8Array | readonly Uint8Array[], opts?: { optimistic?: boolean }): Promise<void>;
   /** Bring the view up to date with what has been received. */
   update(): Promise<void>;
   /**

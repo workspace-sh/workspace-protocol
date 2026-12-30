@@ -11,6 +11,7 @@
 // identified by an opaque `handle` returned from wsCreate/wsOpen.
 
 import type { NameParts, Role } from '../base.ts';
+import type { ErasedThing, EraseReason, Erasure } from '../erase.ts';
 import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 
 export type Hex = string;
@@ -248,6 +249,7 @@ export type Method =
   | 'wsGroup'
   | 'wsListGroups'
   | 'wsForm'
+  | 'wsErase'
   | 'wsWrite'
   | 'wsEntries'
   | 'wsEntriesSince'
@@ -459,6 +461,28 @@ export type Params =
       senders?: FormSenders;
       entry?: Record<string, unknown>;
       entryId?: string;
+    }
+  /**
+   * Erasing from tables for good (../erase.ts): whether this device's member may on a path (`may`), erase (`erase`, with
+   * the entry that ends the values it was in, as `wsWrite` takes one), erase an answer they sent (`own`), what has been
+   * erased (`list`, with the `stamp` it was last answered with, which answers with no list where nothing changed), say
+   * that this device has carried some out (`done`), and where the answers members sent are (`sent`).
+   */
+  | {
+      method: 'wsErase';
+      handle: string;
+      op: 'may' | 'erase' | 'own' | 'list' | 'done' | 'sent';
+      path?: string;
+      reason?: EraseReason;
+      at?: number;
+      what?: ErasedThing[];
+      whole?: true;
+      waits?: true;
+      request?: string;
+      then?: { entryHex: Hex; paths?: string[]; editors?: true; values?: ValueRef[]; clears?: ValueRef[]; replaces?: Array<{ from: ValueRef; to: ValueRef }> };
+      entry?: string;
+      stamp?: string;
+      ids?: string[];
     }
   /**
    * A form link answered from this device the way a web page answers it: as a visitor with a key of its own,
@@ -750,6 +774,17 @@ export interface WsFormResult {
   forms?: FormToSend[];
   entries?: OpenedFormEntry[];
   entry?: string;
+}
+
+/** What `wsErase` answers, by its op. */
+export interface WsEraseResult {
+  ok: true;
+  may?: boolean;
+  cid?: string;
+  stamp?: string;
+  /** Absent where the stamp asked with is still the one. */
+  erasures?: Erasure[];
+  sent?: Array<{ path: string; entry: string; refs: ValueRef[] }>;
 }
 
 type OmitEach<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;

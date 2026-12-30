@@ -1,0 +1,122 @@
+// Erasing from a table for good: who may, what each device makes of the
+// record, and that what it says went goes with it in one.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { keyPairFromSeed } from '@workspace.sh/p2p-runtime';
+
+import { appendManaging, signedOrSelf } from '../src/base.ts';
+import { askToErase, ERASE, type EraseReason } from '../src/erase.ts';
+import { answerIdOf } from '../src/share/answer.ts';
+import { filesHolding, how, meet, team, text, until, type Device } from './helpers-values.ts';
+
+const TABLE = 'People.table';
+const ROW = 'yhdiq49pj16qtqm6tf344rtkxd';
+const NAME = 'Grace Brewster Murray Hopper';
+const SIGNUP = { path: TABLE, form: 'signup', definition: { id: 'signup', title: 'Sign up', fields: [{ name: 'name', type: 'string' }] }, senders: { all: true } } as const;
+const erasures = async (d: Device) => (await d.ws.erasures())!.erasures;
+const thing = (row = ROW) => ({ id: `erasure-of-${row}`, table: 'people', row });
+
+test('whoever manages a table erases from it, and the values go with the record, everywhere', async (t) => {
+  const { owner, join, reopen } = await team(t);
+  const mel = await join('mel', 'manager');
+  const vera = await join('vera', 'viewer');
+  meet(owner, mel);
+  meet(owner, vera);
+  const [ref] = await owner.ws.putValues([text(NAME)], { path: TABLE });
+  await owner.ws.write(text('{}'), { paths: [TABLE], values: [ref!] });
+  for (const d of [mel, vera]) await until('the value', async () => (await how(d, ref!)) === NAME);
+
+  assert.deepEqual([await owner.ws.mayErase(TABLE), await mel.ws.mayErase(TABLE), await vera.ws.mayErase(TABLE)], [true, true, false]);
+  const cid = await mel.ws.erase({ path: TABLE, reason: 'chosen', what: [thing()] }, { entry: text('{"erased":1}'), paths: [TABLE], clears: [ref!] });
+  for (const d of [owner, mel, vera]) {
+    await until('the value to go', async () => (await how(d, ref!)) === '(erased)');
+    const [e] = await erasures(d);
+    assert.deepEqual([e!.cid, e!.path, e!.reason, e!.what, e!.state, e!.everywhere, e!.done], [cid, TABLE, 'chosen', [thing()], 'stands', true, false]);
+    assert.equal(e!.at % 86_400_000, 0, 'the day, and no closer');
+    assert.deepEqual(await filesHolding(d, text(NAME)), []);
+  }
+
+  // Each says for itself that it has carried it out: a viewer too, who writes nothing else.
+  const { stamp } = (await vera.ws.erasures())!;
+  assert.equal(await vera.ws.erasures(stamp), null);
+  await vera.ws.eraseDone([cid, cid, 'not one']);
+  assert.equal((await erasures(vera))[0]!.done, true);
+  assert.notEqual(await vera.ws.erasures(stamp), null);
+  assert.equal((await erasures(owner))[0]!.done, false);
+  await until('the owner to hear', async () => ((await (owner.ws as unknown as { formRecords(): Promise<Array<{ t: string; of?: string[] }>> }).formRecords()).filter((r) => r.t === 'erase-done').flatMap((r) => r.of!)).join() === cid);
+  assert.equal((await erasures(await reopen(vera)))[0]!.done, true);
+});
+
+test('nobody else erases by choice, whatever they put in the log', async (t) => {
+  const { owner, join } = await team(t);
+  const ed = await join('ed', 'editor');
+  const vera = await join('vera', 'viewer');
+  const mo = await join('mo', 'manager', 'Folder/');
+  for (const d of [ed, vera, mo]) meet(owner, d);
+  await owner.ws.write(text('{}'), { paths: [TABLE] });
+  await owner.ws.write(text('{}'), { paths: ['Folder/People.table'] });
+  await until('the editor to write', () => ed.ws.writable);
+  await until('the folder’s manager to write', () => mo.ws.writable);
+  for (const d of [ed, vera, mo]) await assert.rejects(d.ws.erase({ path: TABLE, reason: 'chosen', what: [thing()] }), /only someone who manages/);
+  await assert.rejects(vera.ws.erase({ path: TABLE, reason: 'expired', what: [thing()] }), /only someone who manages/);
+
+  // Past the SDK's own look: the log refuses the record.
+  const force = async (d: Device, args: Record<string, unknown>) => {
+    const inside = d.ws as unknown as { actor(): Promise<{ base: Parameters<typeof appendManaging>[0]; signer: Parameters<typeof signedOrSelf>[0]; rootDid: Parameters<typeof signedOrSelf>[1] }> };
+    const { base, signer, rootDid } = await inside.actor();
+    const { ucan, self } = await signedOrSelf(signer, rootDid, ERASE, args);
+    await appendManaging(base, { t: 'erase', ucan, ...(self ? { self } : {}) });
+  };
+  const at = Date.parse('2026-12-20T00:00:00Z');
+  for (const d of [ed, vera, mo]) await force(d, { path: TABLE, reason: 'chosen', at, whole: true });
+  await force(ed, { path: TABLE, reason: 'expired', at, whole: true });
+  await force(mo, { path: 'Folder/People.table', reason: 'chosen', at, whole: true });
+  await until('the one that counts', async () => (await erasures(owner)).length > 0);
+  assert.deepEqual((await erasures(owner)).map((e) => [e.path, e.whole, e.everywhere]), [['Folder/People.table', true, false]], 'who manages one folder erases there, and nowhere else');
+});
+
+test('whoever edits a table erases an answer that is past its day, or whose sender asks', async (t) => {
+  const { owner, join } = await team(t);
+  const ed = await join('ed', 'editor');
+  meet(owner, ed);
+  await owner.ws.write(text('{}'), { paths: [TABLE] });
+  await until('the editor to write', () => ed.ws.writable);
+  const seed = new Uint8Array(32).fill(7);
+  const entry = answerIdOf(keyPairFromSeed(seed).publicKey);
+  const root = (ed.ws as unknown as { rootDid: Parameters<typeof askToErase>[1] }).rootDid;
+  const erase = (reason: EraseReason, row: string, more: { request?: string; waits?: true } = {}) => ed.ws.erase({ path: TABLE, reason, what: [thing(row)], ...more });
+
+  await erase('expired', ROW);
+  await erase('asked', entry);
+  await erase('asked', entry, { request: await askToErase(new Uint8Array(32).fill(8), root, entry) });
+  await erase('asked', ROW, { request: await askToErase(seed, root, entry) });
+  await erase('asked', entry, { request: await askToErase(seed, ed.did, entry) });
+  assert.deepEqual((await erasures(ed)).map((e) => e.reason), ['expired'], 'none of the rest is its sender’s, for this answer, in this workspace');
+
+  await erase('asked', entry, { request: await askToErase(seed, root, entry), waits: true });
+  await erase('asked', entry, { request: await askToErase(seed, root, entry) });
+  await until('the owner to hear', async () => (await erasures(owner)).length === 3);
+  assert.deepEqual((await erasures(owner)).map((e) => [e.reason, e.state, e.what[0]!.row]), [['expired', 'stands', ROW], ['asked', 'waits', entry], ['asked', 'stands', entry]]);
+});
+
+test('a member erases an answer of their own, and nobody else’s', async (t) => {
+  const { owner, join } = await team(t);
+  const vera = await join('vera', 'viewer');
+  const vic = await join('vic', 'viewer');
+  meet(owner, vera);
+  meet(owner, vic);
+  await owner.ws.publishForm(SIGNUP);
+  for (const d of [vera, vic]) await until('the form', async () => (await d.ws.formsFor()).length === 1);
+  const entry = 'veras-answer-0000001';
+  await vera.ws.sendFormEntry({ path: TABLE, form: 'signup', entry: { id: entry, form: 'signup', at: '2026-12-20T10:04:05Z', values: { name: NAME } } });
+  await until('everyone to have it', async () => (await vic.ws.sentValues([entry])).length === 1);
+  await assert.rejects(vic.ws.eraseSent(TABLE, entry), /isn’t an answer you sent/);
+  await vera.ws.eraseSent(TABLE, entry);
+  await until('the owner to hear', async () => (await erasures(owner)).length === 1);
+  const [e] = await erasures(owner);
+  assert.deepEqual([e!.reason, e!.state, e!.what[0]!.row], ['asked', 'stands', entry]);
+  const [sent] = await owner.ws.sentValues([entry, 'another']);
+  assert.deepEqual([sent!.path, sent!.entry, sent!.refs.length], [TABLE, entry, 2]);
+});

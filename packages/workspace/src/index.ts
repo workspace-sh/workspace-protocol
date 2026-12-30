@@ -39,7 +39,7 @@ import { readRuns, runsOf } from './value-runs.ts';
 import type { ValueReaders, ValueRef, ValuesChange, ValueState } from './values-types.ts';
 import { editorKeysToGive, editorLeft, editorsEpoch, editorsKey } from './editors.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
-import { appendKey, appendManaging, asFolder, boxedTo, keyRecords, signedOrSelf } from './base.ts';
+import { appendKey, appendManaging, appendWithEntry, asFolder, boxedTo, keyRecords, signedOrSelf } from './base.ts';
 import { idOfLinkId, linkIdOf } from './link-id.ts';
 import {
   closesOf,
@@ -64,6 +64,7 @@ import {
   type OpenedFormEntry,
   type PublishedForm,
 } from './forms.ts';
+import { ERASE, ERASE_DONE, ERASE_OWN, erasuresIn, MOST_DONE, sealErased, type ErasedThing, type EraseReason, type Erasure } from './erase.ts';
 export type { PathHolder } from './access.ts';
 import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
 import { scopeName } from './keys.ts';
@@ -189,6 +190,7 @@ import type { WsSyncResult } from './ipc/protocol.ts';
 // reach into `./requests.ts` directly to name their types.
 export { REQUEST_EXPIRY_MS, MAX_PENDING } from './requests.ts';
 export { ENTRY_ID as FORM_ENTRY_ID, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormSenders, type FormToSend, type OpenedFormEntry, type PublishedForm } from './forms.ts';
+export { askToErase, ERASE, ERASE_DONE, ERASE_OWN, isKeptBack, MOST_ERASED, type ErasedThing, type EraseReason, type Erasure } from './erase.ts';
 export type { AskStage, PendingRequest, RequestEnded } from './requests.ts';
 
 /** A factory that builds a platform runtime — inject from the platform package. */
@@ -469,6 +471,8 @@ export {
 } from './relays.ts';
 
 /** `grantDevice` from a member that cannot write yet: try again once it can. */
+/** Erasing anything by choice takes managing the path it is on. */
+export const NOT_YOURS_TO_ERASE = 'only someone who manages that table can erase from it';
 export const NOT_YET_A_WRITER = 'this device cannot write to the workspace yet';
 /** Said when this device writes before the workspace's content key has reached it (#186). */
 export const NO_CONTENT_KEY_YET = 'this device has no key for this workspace’s documents yet';
@@ -4130,6 +4134,87 @@ export class Workspace {
     await this.base.update();
   }
 
+  // -------------------------------------------------------------------------
+  // Erasing for good (erase.ts)
+  // -------------------------------------------------------------------------
+
+  /** Whether this device's member may erase anything on `path` by choice: whoever manages it. */
+  async mayErase(path: string): Promise<boolean> {
+    if (this.root) return true;
+    return pathRank(membership(await this.formRecords()), this.rootDid, this.did, path) >= RANK.manager;
+  }
+
+  /**
+   * Erase from the table at `path`: `what`, or all of it (`whole`). For good, on
+   * every device, whoever wrote it. `then` is an entry, as `write` takes one,
+   * that ends the values it was in: it goes into the log with the record, or
+   * neither does. Returns the record's name.
+   */
+  async erase(
+    input: { path: string; reason: EraseReason; at?: number; what?: readonly ErasedThing[]; whole?: true; waits?: true; request?: string },
+    then?: { entry: Uint8Array } & WriteOptions,
+  ): Promise<string> {
+    const actor = await this.actor();
+    await this.base.update();
+    const path = input.path;
+    if (!this.root && pathRank(membership(await this.formRecords()), this.rootDid, this.did, path) < (input.reason === 'chosen' ? RANK.manager : RANK.editor)) throw new Error(NOT_YOURS_TO_ERASE);
+    const args: Record<string, unknown> = { path, reason: input.reason, at: dayOf(input.at ?? Date.now()), ...(input.whole ? { whole: true } : {}), ...(input.waits ? { waits: true } : {}) };
+    if (!input.whole) {
+      const under = await keyForWrite(actor, [path]);
+      this.ring = null;
+      if (under === null) throw new Error(NO_CONTENT_KEY_YET);
+      args.sealed = sealErased({ what: [...(input.what ?? [])], ...(input.request === undefined ? {} : { request: input.request }) }, under);
+    }
+    // Made before the record that says so: whatever has to be asked of the log first is asked, and the two go in as one.
+    const block = then === undefined ? null : await this.endingEntry(then.entry, then);
+    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, ERASE, args);
+    const record = { t: 'erase', ucan, ...(self ? { self } : {}) };
+    if (block === null) await appendManaging(this.base, record);
+    else await appendWithEntry(this.base, record, block);
+    this.scheduleFlush();
+    await this.base.update();
+    const box = (args.sealed as { box?: string } | undefined)?.box;
+    const kept = [...(await this.formRecords())].reverse().find((r) => r.t === 'erase' && r.path === path && r.sealed?.box === box && r.whole === input.whole);
+    if (kept?.t !== 'erase') throw new Error('the workspace didn’t take that: nothing was erased');
+    return kept.cid;
+  }
+
+  /** Erase an answer this device's member sent to a form published to members. Whoever they are now, it is theirs to erase. */
+  async eraseSent(path: string, entry: string): Promise<void> {
+    const actor = await this.actor();
+    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, ERASE_OWN, { path, entry, at: dayOf(Date.now()) });
+    await appendManaging(this.base, { t: 'erase', own: true, ucan, ...(self ? { self } : {}) });
+    this.scheduleFlush();
+    await this.base.update();
+    if (!(await this.formRecords()).some((r) => r.t === 'erase' && r.entry === entry && r.path === path)) throw new Error('that isn’t an answer you sent');
+  }
+
+  /** What was erased for good, as far as this device can read it. Null where `stamp`, from last time, is still the one: nothing has changed. */
+  async erasures(stamp?: string): Promise<{ stamp: string; erasures: Erasure[] } | null> {
+    const records = await this.formRecords();
+    const ring = await this.keyring();
+    const erasures = await erasuresIn(records, ring, this.rootDid, this.base.localWriterKey);
+    const now = b4a.toString(sha256(b4a.from(erasures.map((e) => `${e.cid}${e.done ? '+' : ''}`).join())), 'hex').slice(0, 32);
+    return now === stamp ? null : { stamp: now, erasures };
+  }
+
+  /** Say that this device has carried these out. */
+  async eraseDone(cids: readonly string[]): Promise<void> {
+    for (let i = 0; i < cids.length; i += MOST_DONE) {
+      const actor = await this.actor();
+      const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, ERASE_DONE, { of: cids.slice(i, i + MOST_DONE) });
+      await appendManaging(this.base, { t: 'erase-done', ucan, ...(self ? { self } : {}) });
+    }
+    this.scheduleFlush();
+    await this.base.update();
+  }
+
+  /** Where the answers members sent under these ids are, as they sent them: what is over with an answer that is erased. */
+  async sentValues(entries: readonly string[]): Promise<Array<{ path: string; entry: string; refs: ValueRef[] }>> {
+    const wanted = new Set(entries);
+    return (await this.formRecords()).flatMap((r) => (r.t === 'form-entry' && wanted.has(r.entry) ? [{ path: r.path, entry: r.entry, refs: readRuns(r.values) ?? [] }] : []));
+  }
+
   private async formRecords(): Promise<SystemRecord[]> {
     return systemRecords(this.base);
   }
@@ -4155,11 +4240,16 @@ export class Workspace {
    * moves, so that their values go with them.
    */
   async write(entry: Uint8Array, opts: WriteOptions = {}): Promise<void> {
+    await this.dataLog.append(await this.endingEntry(entry, opts));
+    this.scheduleFlush();
+  }
+
+  private async endingEntry(entry: Uint8Array, opts: WriteOptions): Promise<Uint8Array> {
     const { values = [], clears = [], replaces = [], moved = [] } = opts;
     if (values.length > 0 && !opts.paths?.length) throw new Error('an entry that brings values names the path they are on');
-    if (clears.length + replaces.length === 0) return this.append(entry, opts, valuesHeader({ values, moved }));
+    if (clears.length + replaces.length === 0) return this.sealedEntry(entry, opts, valuesHeader({ values, moved }));
     const { paths, latest } = await this.ending([...clears, ...replaces.map((r) => r.from)], opts.paths);
-    await this.append(entry, { ...opts, paths }, valuesHeader({ values, clears, replaces: replaces.map((r) => ({ from: latest(r.from), to: r.to })), moved }));
+    return this.sealedEntry(entry, { ...opts, paths }, valuesHeader({ values, clears, replaces: replaces.map((r) => ({ from: latest(r.from), to: r.to })), moved }));
   }
 
   /** What an entry that ends these values has to name: every path they are on. And each as it was last sealed. */
@@ -4176,7 +4266,13 @@ export class Workspace {
     return { paths: [...paths], latest: (ref) => values.latest(ref) ?? ref };
   }
 
-  private async append(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string; editors?: boolean }, more: Record<string, unknown>): Promise<void> {
+  private async append(entry: Uint8Array, opts: Parameters<Workspace['sealedEntry']>[1], more: Record<string, unknown>): Promise<void> {
+    await this.dataLog.append(await this.sealedEntry(entry, opts, more));
+    this.scheduleFlush();
+  }
+
+  /** An entry as its block in the log, sealed for whom it is for. */
+  private async sealedEntry(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string; editors?: boolean }, more: Record<string, unknown>): Promise<Uint8Array> {
     // What this device writes is in the next read, even the first.
     this.hasRead = true;
     const paths = opts.paths ?? [];
@@ -4184,23 +4280,22 @@ export class Workspace {
     if (opts.group !== undefined) {
       // Sealed under the group's key (groups.ts): only its members read it.
       const { ref, key } = await this.groupKey(opts.group);
-      await this.dataLog.append(sealBlock(entry, ref, key, paths, more));
+      return sealBlock(entry, ref, key, paths, more);
     } else if (opts.editors) {
       if (paths.length !== 1) throw new Error('an entry sealed to a path’s editors names that one path');
       const { ref, key } = await editorsKey(await this.actor(), paths[0]!);
       this.ring = null;
-      await this.dataLog.append(sealBlock(entry, ref, key, paths, more));
+      return sealBlock(entry, ref, key, paths, more);
     } else if (opts.readers) {
-      await this.dataLog.append(sealBlockTo(entry, opts.readers, paths, randomBytesOf, more));
+      return sealBlockTo(entry, opts.readers, paths, randomBytesOf, more);
     } else {
       // The narrowest key this device holds that covers every path (a file's, a folder's, else the root's),
       // at a new epoch first when a removal calls for one: K0 alone opens none.
       const current = await keyForWrite(await this.actor(), paths);
       this.ring = null;
       if (current === null) throw new Error(NO_CONTENT_KEY_YET);
-      await this.dataLog.append(sealBlock(entry, current.ref, current.key, paths, more));
+      return sealBlock(entry, current.ref, current.key, paths, more);
     }
-    this.scheduleFlush();
   }
 
   /**

@@ -1110,8 +1110,8 @@ class NodeBase implements MultiLog {
     return true;
   }
 
-  async append(block: Uint8Array, opts: { optimistic?: boolean } = {}): Promise<void> {
-    await this.base.append(b4a.from(block), opts.optimistic ? { optimistic: true } : undefined);
+  async append(block: Uint8Array | readonly Uint8Array[], opts: { optimistic?: boolean } = {}): Promise<void> {
+    await this.base.append(block instanceof Uint8Array ? b4a.from(block) : block.map((b) => b4a.from(b)), opts.optimistic ? { optimistic: true } : undefined);
   }
 
   async update(): Promise<void> {

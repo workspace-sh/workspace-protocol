@@ -62,6 +62,7 @@ import type {
   WsSetRelaysAllowedResult,
   WsGroupResult,
   WsListGroupsResult,
+  WsEraseResult,
   WsFormResult,
   WsMoveSharedResult,
   WsValuesResult,
@@ -943,6 +944,27 @@ export class WorkspaceChild {
         else if (params.op === 'send') return { ok: true, entry: (await ws.sendFormEntry({ path, form, entry: need(params.entry, 'an entry') })).entry } satisfies WsFormResult;
         else await ws.entryTaken(path, form, need(params.entryId, 'an entry id'));
         return { ok: true } satisfies WsFormResult;
+      }
+      case 'wsErase': {
+        const ws = this.require(params.handle);
+        const need = <T>(v: T | undefined, what: string): T => {
+          if (v === undefined) throw new Error(`erasing (${params.op}) needs ${what}`);
+          return v;
+        };
+        if (params.op === 'may') return { ok: true, may: await ws.mayErase(need(params.path, 'a path')) } satisfies WsEraseResult;
+        if (params.op === 'list') {
+          return { ok: true, ...(await ws.erasures(params.stamp)) } satisfies WsEraseResult;
+        }
+        if (params.op === 'sent') return { ok: true, sent: await ws.sentValues(need(params.ids, 'ids')) } satisfies WsEraseResult;
+        if (params.op === 'done') await ws.eraseDone(need(params.ids, 'ids'));
+        else if (params.op === 'own') await ws.eraseSent(need(params.path, 'a path'), need(params.entry, 'an entry id'));
+        else {
+          const { path, reason, at, what, whole, waits, request, then } = params;
+          const { entryHex, ...opts } = then ?? { entryHex: '' };
+          const cid = await ws.erase({ path: need(path, 'a path'), reason: need(reason, 'a reason'), ...(at === undefined ? {} : { at }), ...(what ? { what } : {}), ...(whole ? { whole } : {}), ...(waits ? { waits } : {}), ...(request === undefined ? {} : { request }) }, then && { ...opts, entry: hexToBytes(entryHex) });
+          return { ok: true, cid } satisfies WsEraseResult;
+        }
+        return { ok: true } satisfies WsEraseResult;
       }
       case 'wsListGroups': {
         const ws = this.require(params.handle);

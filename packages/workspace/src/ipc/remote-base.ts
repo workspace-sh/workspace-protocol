@@ -21,6 +21,7 @@
 // The `Transport` type below is erased at compile time and never reaches the
 // bundler, so it can keep coming from the barrel.
 import type { NameParts, Role } from '../base.ts';
+import type { ErasedThing, EraseReason, Erasure } from '../erase.ts';
 import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import type { ValueReaders, ValueRef, ValuesChange, ValueState } from '../values-types.ts';
@@ -62,6 +63,7 @@ import type {
   WsListMembersResult,
   WsGroupResult,
   WsListGroupsResult,
+  WsEraseResult,
   WsFormResult,
   WsMoveSharedResult,
   WsValuesResult,
@@ -643,6 +645,59 @@ export class RemoteWorkspace {
   /** Say an entry became a row of its table. From a device that edits the table. */
   async entryTaken(path: string, form: string, entry: string): Promise<void> {
     await this.rpc({ method: 'wsForm', handle: this.handle, op: 'taken', path, form, entryId: entry });
+  }
+
+  /** Whether this device's member may erase anything on `path` by choice. */
+  async mayErase(path: string): Promise<boolean> {
+    return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'may', path })) as WsEraseResult).may ?? false;
+  }
+
+  /** Erase from the table at `path`, for good and everywhere (Workspace.erase). `then`: the entry that ends the values it was in. */
+  async erase(
+    input: { path: string; reason: EraseReason; at?: number; what?: readonly ErasedThing[]; whole?: true; waits?: true; request?: string },
+    then?: { entry: Uint8Array; paths?: readonly string[]; editors?: boolean; values?: readonly ValueRef[]; clears?: readonly ValueRef[]; replaces?: ReadonlyArray<{ from: ValueRef; to: ValueRef }> },
+  ): Promise<string> {
+    const { what, ...rest } = input;
+    return ((await this.rpc({
+      method: 'wsErase',
+      handle: this.handle,
+      op: 'erase',
+      ...rest,
+      ...(what ? { what: [...what] } : {}),
+      ...(then
+        ? {
+            then: {
+              entryHex: bytesToHex(then.entry),
+              ...(then.paths ? { paths: [...then.paths] } : {}),
+              ...(then.editors ? { editors: true as const } : {}),
+              ...(then.values ? { values: [...then.values] } : {}),
+              ...(then.clears ? { clears: [...then.clears] } : {}),
+              ...(then.replaces ? { replaces: [...then.replaces] } : {}),
+            },
+          }
+        : {}),
+    })) as WsEraseResult).cid!;
+  }
+
+  /** Erase an answer this device's member sent to a form published to members. */
+  async eraseSent(path: string, entry: string): Promise<void> {
+    await this.rpc({ method: 'wsErase', handle: this.handle, op: 'own', path, entry });
+  }
+
+  /** What was erased for good, as far as this device can read it, with a stamp; null where `stamp`, from last time, is still the one. */
+  async erasures(stamp?: string): Promise<{ stamp: string; erasures: Erasure[] } | null> {
+    const now = (await this.rpc({ method: 'wsErase', handle: this.handle, op: 'list', ...(stamp === undefined ? {} : { stamp }) })) as WsEraseResult;
+    return now.erasures === undefined ? null : { stamp: now.stamp!, erasures: now.erasures };
+  }
+
+  /** Say that this device has carried these out. */
+  async eraseDone(cids: readonly string[]): Promise<void> {
+    await this.rpc({ method: 'wsErase', handle: this.handle, op: 'done', ids: [...cids] });
+  }
+
+  /** Where the answers members sent under these ids are, as they sent them. */
+  async sentValues(entries: readonly string[]): Promise<Array<{ path: string; entry: string; refs: ValueRef[] }>> {
+    return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'sent', ids: [...entries] })) as WsEraseResult).sent ?? [];
   }
 
   /** Hear a request arrive: both nonces are in, so it has a code to show. */

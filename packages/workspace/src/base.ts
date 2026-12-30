@@ -56,6 +56,7 @@ import {
   type Groups,
 } from './groups.ts';
 import { checkEntry as checkFormEntry, checkPublish as checkFormPublish, checkTaken as checkFormTaken, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormsRecord } from './forms.ts';
+import { checkErase, checkEraseDone, checkEraseOwn, ERASE, ERASE_DONE, ERASE_OWN, type ErasureRecord } from './erase.ts';
 import { formMeetOf } from './share/link.ts';
 import { isDid, isWorkspacePath, MAX_BOXES, pathPolicy, pathUnder, readBlock, readBoxes, readKeyRef, scopeCovers, type BlockHeader, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
 
@@ -236,7 +237,9 @@ export type SystemRecord =
    */
   | { t: 'uninvite'; invite: string; by: Did; cid: string; path?: string }
   /** Forms inside the workspace (forms.ts): published and taken back, entries sent, and entries that became rows. */
-  | FormsRecord;
+  | FormsRecord
+  /** What was erased from a table for good, and which devices have carried it out (erase.ts). */
+  | ErasureRecord;
 
 /** A record carrying the invocation that authorises it: a UCAN container, base64. */
 interface Authorised {
@@ -1093,6 +1096,28 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
           if (r === null) continue;
           if (node.optimistic) await host.ackWriter(node.from);
           await record(r);
+        } else if (v.t === 'erase' || v.t === 'erase-done') {
+          // Erasing (erase.ts): as with forms, the log says who may, so a device's own invocation will do.
+          const invoked = async (cmd: string) => {
+            const self = v.self === undefined ? null : await selfInvoked(v, cmd, rootDid);
+            return (await authorisedOnce(v, cmd)) ?? (self !== null && !applied.has(self.cid) ? self : null);
+          };
+          const owner = node.from === baseKey();
+          let r: ErasureRecord | null = null;
+          if (v.t === 'erase-done') {
+            const a = await invoked(ERASE_DONE);
+            if (a !== null) r = checkEraseDone(a, owner || (state.members.has(a.issuer) && !state.removed.has(a.issuer) && !state.removed.has(state.via.get(a.issuer) ?? a.issuer)), node.from, records);
+          } else if (v.own === true) {
+            const a = await invoked(ERASE_OWN);
+            if (a !== null) r = checkEraseOwn(a, state, records);
+          } else {
+            const a = await invoked(ERASE);
+            const path = a?.args.path;
+            if (a !== null) r = checkErase(a, owner ? OWNER_RANK : typeof path === 'string' ? pathRank(state, rootDid, a.issuer, path) : -1, owner ? OWNER_RANK : wholeRank(state, rootDid, a.issuer), records, RANK);
+          }
+          if (r === null) continue;
+          if (node.optimistic) await host.ackWriter(node.from);
+          await record(r);
         } else if (v.t === 'name' && !node.optimistic) {
           // Never optimistic, so only a writer's block: a device names the log
           // it writes to, and no other. A name it has already given records
@@ -1699,6 +1724,11 @@ export async function nameDevice(base: MultiLog, name: string): Promise<void> {
  */
 export async function appendManaging(base: MultiLog, record: { t: string } & Record<string, unknown>): Promise<void> {
   await base.append(tagged(SYSTEM, enc(record)), base.writable ? {} : { optimistic: true });
+}
+
+/** Append a record and an entry's block together: a device that stops has written both or neither. */
+export async function appendWithEntry(base: MultiLog, record: { t: string } & Record<string, unknown>, block: Uint8Array): Promise<void> {
+  await base.append([tagged(SYSTEM, enc(record)), tagged(DATA, block)]);
 }
 
 /** Admit `did`: the record that it is a member, and what it may write. An editor when no role is given. */
