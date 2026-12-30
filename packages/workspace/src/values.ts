@@ -609,6 +609,15 @@ export class Values {
     return now === 'erased' ? null : now;
   }
 
+  /** Whether each of these, as it was last sealed, is on this device. */
+  async haveAll(refs: readonly ValueRef[]): Promise<boolean> {
+    for (const ref of refs) {
+      const now = this.latest(ref);
+      if (now === null || !(await this.has(now))) return false;
+    }
+    return true;
+  }
+
   private async has(ref: ValueRef): Promise<boolean> {
     return this.here.has(nameOf(ref)) || (await (await this.logOf(ref.log)).has(ref));
   }

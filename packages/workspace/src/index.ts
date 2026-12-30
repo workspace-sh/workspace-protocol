@@ -33,9 +33,11 @@ import sodiumModule from 'sodium-universal';
 const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
+import { readFileValues, tableOfAttachment, writeFileValues } from './file-values.ts';
 import { sealValue, valuesHeader, Values } from './values.ts';
+import { readRuns, runsOf } from './value-runs.ts';
 import type { ValueReaders, ValueRef, ValuesChange, ValueState } from './values-types.ts';
-import { editorKeysToGive, editorsKey } from './editors.ts';
+import { editorKeysToGive, editorLeft, editorsEpoch, editorsKey } from './editors.ts';
 import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
 import { appendKey, appendManaging, asFolder, boxedTo, keyRecords, signedOrSelf } from './base.ts';
 import { idOfLinkId, linkIdOf } from './link-id.ts';
@@ -77,6 +79,7 @@ import {
 } from './watcher.ts';
 
 import {
+  sha256Hex,
   encryptedLog,
   didFromSeed,
   didFromPublicKey,
@@ -4512,6 +4515,8 @@ export class Workspace {
     content: Uint8Array,
     options: { contentType?: string; paths?: readonly string[] } = {},
   ): Promise<BlobRef> {
+    const table = options.paths?.length === 1 ? tableOfAttachment(options.paths[0]!) : null;
+    if (table !== null) return { ...(await this.putFile([content], { id: sha256Hex(content), size: content.byteLength }, table)), ...(options.contentType ? { contentType: options.contentType } : {}) };
     if (options.paths !== undefined && options.paths.length > 0 && this.blobStore !== null) {
       // Sealed under the key of the document that uses it, so a member given that path can add one, and nobody outside it reads it.
       const { log, seen } = await this.blobLogUnder(options.paths);
@@ -4648,7 +4653,31 @@ export class Workspace {
 
   /** Fetch the content a reference points at, verifying it against its hash. */
   async readBlob(ref: BlobRef): Promise<Uint8Array> {
-    return readBlob(await this.blobLogFor(ref), ref);
+    if (ref.values === undefined) return readBlob(await this.blobLogFor(ref), ref);
+    const parts: Uint8Array[] = [];
+    for await (const part of this.fileParts(ref)) parts.push(part);
+    return b4a.concat(parts) as Uint8Array;
+  }
+
+  /** Keep a table's attachment as values, for whoever reads the table (file-values.ts). */
+  private putFile(source: Iterable<Uint8Array> | AsyncIterable<Uint8Array>, expected: { id: string; size: number }, table: string): Promise<BlobRef> {
+    const each = async function* () {
+      yield* source;
+    };
+    return writeFileValues(each(), expected, async (part) => (await this.putValues([part], { path: table }))[0]!, (refs) => this.requireValues().forget(refs));
+  }
+
+  private fileParts(ref: BlobRef): AsyncGenerator<Uint8Array> {
+    return readFileValues(ref, async (value) => (await this.readValues([value]))[0]!);
+  }
+
+  /** What a table's attachment is sealed under, named as `sealsAs` names one: its table, and whom for. */
+  private async fileSealedAs(ref: BlobRef): Promise<string | null> {
+    const [first] = ref.values!;
+    if (first === undefined) return null;
+    const [now] = await this.readValues([first]);
+    const on = this.requireValues().pathsOf(first)?.[0];
+    return now!.state !== 'here' || on === undefined ? null : `values:${on}:${now!.for}`;
   }
 
   /** The log a reference's chunks are in. */
@@ -4680,6 +4709,7 @@ export class Workspace {
 
   /** The key a stored blob's chunks are sealed under, named as `sealsAs` names one; null when it can't be read. */
   private async sealedAs(ref: BlobRef): Promise<string | null> {
+    if (ref.values !== undefined) return this.fileSealedAs(ref);
     const key = ref.log ?? this.manifestBlobKey;
     if (key === null || ref.chunks.length === 0) return null;
     try {
@@ -4695,6 +4725,8 @@ export class Workspace {
   /** The key a write to `path` would seal under now; null when a new epoch is due first, or this device holds none. */
   private async sealsAs(path: string): Promise<string | null> {
     if (!isWorkspacePath(path)) return null;
+    const table = tableOfAttachment(path);
+    if (table !== null) return `values:${table}:readers`;
     const ring = await this.keyring();
     const scope = narrowestScope(ring.scopes(), [path]);
     if (needsNewEpoch(await systemRecords(this.base), scope)) return null;
@@ -4716,7 +4748,8 @@ export class Workspace {
     const wanted = new Map<LogKey, Set<number>>();
     for (const ref of refs) {
       const key = ref.log ?? this.manifestBlobKey;
-      if (key === null) continue;
+      // A table's attachments are values, which the log itself asks for.
+      if (key === null || ref.values !== undefined) continue;
       const chunks = wanted.get(key) ?? new Set<number>();
       wanted.set(key, chunks);
       for (const c of ref.chunks) chunks.add(c);
@@ -4751,7 +4784,8 @@ export class Workspace {
    */
   private async storeAgain(ref: BlobRef, path: string, turn: () => Promise<number>): Promise<boolean | number> {
     const key = ref.log ?? this.manifestBlobKey;
-    if (key === null || ref.chunks.length === 0 || this.blobLog?.key === key) return false;
+    // Of a table's attachment, every device keeps the values: there is no other copy to make.
+    if (key === null || ref.values !== undefined || ref.chunks.length === 0 || this.blobLog?.key === key) return false;
     const copy = `${key}:${ref.chunks.join()}`;
     if (this.storedAgain.has(`${path}\n${copy}`)) return false;
     const log = await this.rawBlobLog(key);
@@ -4787,6 +4821,7 @@ export class Workspace {
   /** Bring the folder's images and other files level with the log. See ./files.ts. */
   async syncFiles(input: SyncFilesInput): Promise<SyncFilesResult> {
     const logFor = (ref: BlobRef) => this.blobLogFor(ref);
+    const fileParts = (ref: BlobRef) => this.fileParts(ref);
     await this.keepFiles(input.live.map((f) => f.ref));
     let place: Promise<number> | null = null;
     const turn = () => (place ??= this.placeAmongWriters());
@@ -4795,6 +4830,8 @@ export class Workspace {
         folder: this.folder,
         canWrite: this.writable && this.blobLog !== null,
         writeChunks: async (source, expected, path) => {
+          const table = path === undefined ? null : tableOfAttachment(path);
+          if (table !== null) return this.putFile(source, expected, table);
           if (this.blobLog === null) throw new Error('this workspace has no blob log');
           // A file in the folder is sealed under its own path's key (#186).
           const { log, seen } = path !== undefined ? await this.blobLogUnder([path]) : { log: this.blobLog, seen: this.blobsSeen };
@@ -4802,11 +4839,13 @@ export class Workspace {
           return log.key === this.manifestBlobKey ? ref : { ...ref, log: log.key };
         },
         readChunks: async function* (ref: BlobRef, stallMs: number) {
-          yield* readBlobChunks(await logFor(ref), ref, { stallMs });
+          if (ref.values !== undefined) yield* fileParts(ref);
+          else yield* readBlobChunks(await logFor(ref), ref, { stallMs });
         },
         // Content stored under one path's key is reused for another only under the same key.
         sealedAs: (ref) => this.sealedAs(ref),
         holds: async (ref) => {
+          if (ref.values !== undefined) return this.requireValues().haveAll(ref.values);
           const key = ref.log ?? this.manifestBlobKey;
           return key !== null && ((await (await this.rawBlobLog(key)).hasBlocks?.(ref.chunks)) ?? true);
         },

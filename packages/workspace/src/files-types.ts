@@ -1,9 +1,11 @@
 // The shapes of a file pass, apart from `files.ts` so the IPC protocol can name
 // them without bringing the runtime and `fs` into an app's bundle or typecheck.
 
+import type { ValueRef } from './values-types.ts';
+
 export interface TrackedFile {
   path: string;
-  ref: { v: 1; id: string; size: number; chunks: number[]; contentType?: string; log?: string };
+  ref: { v: 1; id: string; size: number; chunks: number[]; contentType?: string; log?: string; values?: ValueRef[] };
 }
 
 export interface SyncFilesInput {

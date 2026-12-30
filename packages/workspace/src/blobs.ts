@@ -35,6 +35,7 @@
 // scan, no index block, no lookup table. The reference is what the document
 // log stores: about 5 bytes per chunk, so 19 KiB for a 256 MiB file.
 
+import type { ValueRef } from './values-types.ts';
 import { sha256Hex, sha256Stream } from '@workspace.sh/p2p-runtime';
 import type { Log } from '@workspace.sh/p2p-runtime';
 
@@ -84,6 +85,8 @@ export interface BlobRef {
    * of a multi-writer workspace writes to its own.
    */
   log?: string;
+  /** Where its content is when it isn't in a blob log at all: a table's attachment, whose parts can be erased (file-values.ts). */
+  values?: ValueRef[];
 }
 
 export class BlobSizeError extends Error {

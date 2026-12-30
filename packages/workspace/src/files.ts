@@ -40,10 +40,11 @@
 // wanting it, where the same content on a device that hasn't yet applied the
 // deletion is a leftover. The record of what was let go tells them apart.
 
+import { tableOfAttachment } from './file-values.ts';
 import { mkdir, open, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from 'fs/promises';
 
 import b4a from 'b4a';
-import { sha256Stream } from '@workspace.sh/p2p-runtime';
+import { sha256Hex, sha256Stream } from '@workspace.sh/p2p-runtime';
 
 import { CHUNK_BYTES, MAX_BLOB_BYTES, type BlobRef } from './blobs.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from './files-types.ts';
@@ -59,6 +60,48 @@ interface FileState {
   released: Record<string, string[]>;
   /** Which folder all this is about (`folderMark`): another made in its place starts with nothing held. */
   folder?: string;
+  /** What was kept of tables' attachments, by `quietKey`, until this session has met each file. */
+  quiet?: Record<string, { held?: string; hash?: FileHash }>;
+}
+
+/**
+ * What a table's attachment is known by between sessions: never what it is
+ * called, which can say something of whoever a row is about, and would be
+ * left here after the file is erased. Null for any other file.
+ */
+function quietKey(path: string): string | null {
+  const table = tableOfAttachment(path);
+  return table === null ? null : `${table}/${sha256Hex(b4a.from(path))}`;
+}
+
+/** Take up what was kept of these files between sessions. */
+function meet(state: FileState, hashes: FilesHost['hashes'], paths: Iterable<string>): void {
+  if (state.quiet === undefined) return;
+  for (const path of paths) {
+    const key = quietKey(path);
+    const kept = key === null ? undefined : state.quiet[key];
+    if (kept === undefined) continue;
+    delete state.quiet[key!];
+    if (kept.held !== undefined) state.held[path] = kept.held;
+    if (kept.hash !== undefined && !hashes.has(path)) hashes.set(path, kept.hash);
+  }
+}
+
+/** The state as it is kept: nothing in it names an attachment, or is of one that is gone. */
+function asKept(state: FileState, hashes: Record<string, FileHash>): object {
+  const quiet = { ...state.quiet };
+  const named = <T,>(all: Record<string, T>, take: (kept: { held?: string; hash?: FileHash }, value: T) => void) =>
+    Object.fromEntries(
+      Object.entries(all).filter(([path, value]) => {
+        const key = quietKey(path);
+        if (key === null) return true;
+        take((quiet[key] ??= {}), value);
+        return false;
+      }),
+    );
+  const held = named(state.held, (kept, id) => (kept.held = id));
+  const files = named(hashes, (kept, hash) => (kept.hash = hash));
+  return { ...state, held, released: Object.fromEntries(Object.entries(state.released).filter(([path]) => quietKey(path) === null)), quiet, hashes: files };
 }
 
 /**
@@ -132,11 +175,7 @@ export function isSharedFilePath(path: string, textExtensions: readonly string[]
   if (!isWatchablePath(path)) return false;
   const segments = path.split('/');
   if (segments.some(s => s === '..' || s === '.' || s === '' || s.startsWith('.'))) return false;
-  const table = segments.findIndex(s => s.toLowerCase().endsWith('.table'));
-  if (table !== -1 && !(segments[table + 1] === 'tables' && segments[table + 3] === 'attachments' && segments.length > table + 4)) {
-    return false;
-  }
-  if (table !== -1) return true;
+  if (segments.some(s => s.toLowerCase().endsWith('.table'))) return tableOfAttachment(path) !== null;
   const lower = path.toLowerCase();
   return !textExtensions.some(extension => lower.endsWith(extension));
 }
@@ -316,7 +355,7 @@ async function loadState(memory: FileMemory, hashes: FilesHost['hashes'], folder
       // one yet. Taken as held, every file still to arrive would be recorded deleted, for every member.
       const elsewhere = saved.folder !== undefined && mark !== null && saved.folder !== mark;
       if (saved.v === 1 && !elsewhere && typeof saved.held === 'object' && saved.held !== null) {
-        state = { held: saved.held, released: saved.released ?? {} };
+        state = { held: saved.held, released: saved.released ?? {}, ...(typeof saved.quiet === 'object' && saved.quiet !== null ? { quiet: saved.quiet } : {}) };
       }
       // What each file was the last time it was read, so a launch reads only the files that changed while closed.
       if (saved.v === 1 && typeof saved.hashes === 'object' && saved.hashes !== null) {
@@ -356,7 +395,7 @@ async function saveState(memory: FileMemory, state: FileState, hashes: Record<st
   const dir = memory.path.slice(0, memory.path.lastIndexOf('/'));
   await mkdir(dir, { recursive: true });
   const temporary = `${memory.path}.tmp`;
-  await writeFile(temporary, JSON.stringify({ v: 1, ...state, hashes }));
+  await writeFile(temporary, JSON.stringify({ v: 1, ...asKept(state, hashes) }));
   await rename(temporary, memory.path);
 }
 
@@ -407,6 +446,9 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
   const now = (host.now ?? Date.now)();
   const memory = host.memory;
   const state = await loadState(memory, host.hashes, host.folder);
+  meet(state, host.hashes, [...live.keys(), ...scan.files]);
+  // Of a file in neither, it was let go of. One in a table that can't be looked into just now may be there yet.
+  for (const key of Object.keys(state.quiet ?? {})) if (!isUnsure(key, scan.unsure)) delete state.quiet![key];
   const before = JSON.stringify(state);
   // Saved only when they change: a launch then stats each file and reads none it has read before.
   const hashesBefore = memory.savedHashes ?? '';

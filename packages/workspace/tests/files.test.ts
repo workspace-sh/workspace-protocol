@@ -159,6 +159,28 @@ test('what a device has held survives a restart', async () => {
   h.clock.at += CONFIRM_MS;
   assert.deepEqual((await syncWorkingFiles(after, input)).deleted, ['p.jpg']);
 });
+test('what is kept between sessions of a table’s attachment never says what it is called, and does as well', async () => {
+  const blobs = new Map([[refOf('img').id, bytes('img')]]);
+  const statePath = join(mkdtempSync(join(tmpdir(), 'files-state-')), 'held.json');
+  const h = host(blobs, true, statePath);
+  const path = 'T.table/tables/tasks/attachments/passport-of-ada.jpg';
+  const other = 'T.table/tables/tasks/attachments/another.jpg';
+  const live = [{path, ref: refOf('img')}, {path: other, ref: refOf('img')}];
+  const seen = {[path]: [refOf('img').id], [other]: [refOf('img').id]};
+  assert.equal((await syncWorkingFiles(h, {live, seen, textExtensions: TEXT})).fetched, 2);
+  const kept = readFileSync(statePath, 'utf8');
+  assert.doesNotMatch(kept, /passport|another/);
+  assert.match(kept, new RegExp(refOf('img').id));
+
+  // Opened again: read from what was kept, and gone from here is a deletion, not one to fetch.
+  const again = {...h, hashes: new Map(), memory: newFileMemory(statePath)};
+  rmSync(join(h.folder, path));
+  const r = await settle(again, {live, seen, textExtensions: TEXT});
+  assert.deepEqual([r.deleted, r.fetched], [[path], 0]);
+  // Once the log has dropped them, nothing is kept of either.
+  await settle(again, {live: [], seen, textExtensions: TEXT});
+  assert.equal(readFileSync(statePath, 'utf8').includes(refOf('img').id), false);
+});
 test('after a restart, only the files that changed while closed are read', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'files-state-'));
   const path = join(dir, 'files/w.json');
