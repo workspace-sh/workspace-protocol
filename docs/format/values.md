@@ -1,0 +1,195 @@
+# Values that can be erased
+
+A workspace's log is append-only, and every device keeps all of it. That is
+what lets members work apart and agree afterwards, and it means that whatever
+is written into the log stays there. So something a person may ask to have
+erased isn't written there. **The log keeps the fact, and a separate store
+keeps the value**: an entry says that a row got a new value, on whose device,
+and where the value is. Erasing the value clears it from the store on every
+device. The entry stays, pointing at nothing.
+
+**Status (30 Dec 2026):** the store, the editors' key and the calls below are
+built, in `packages/p2p-runtime` (`values-store.ts`) and `packages/workspace`
+(`values.ts`, `editors.ts`). No kind of file uses them yet.
+
+## Values and references
+
+Each writer has a **values log**, a Hypercore of its own, named in its `writer`
+record beside its blob log (the creator's is in the manifest's `logs`). The
+logs are in a second Corestore, in a `values` folder inside the working
+store's.
+
+A **reference** is `{log, first, count}`: the values log, the value's first
+block and how many it has. It says nothing of the value and carries no digest
+of it, because it stays in the log for good and a short answer can be guessed
+from its hash.
+
+A value is at most 1 MiB. As blocks it is:
+
+```
+[0xb2][header length][header JSON][sealed: content length, content, padding]
+```
+
+cut into pieces, each sealed again under the workspace's `K0`. The header names
+the content key by its id, or, for a value sealed to people rather than under a
+key, holds a key made for it boxed to each of them. Sealing is `seal`, as
+everywhere (XSalsa20-Poly1305, a random nonce each time).
+
+- **No block is 4,096 bytes or more.** RocksDB keeps a larger value in a file
+  of its own, which compaction doesn't clean: a cleared block of 4,096 was still
+  on the disk after the whole database had been compacted.
+- **Sizes are padded** to 512, 1,024, 2,048 or 4,095 bytes, and past that to
+  whole blocks, in steps of an eighth of a power of two. Hypercore keeps each
+  block's size and hash after it is cleared. The size then says little, and the
+  hash is of bytes sealed with a nonce that goes with them, so nobody can test
+  a guess against it.
+- **One value for each thing that may be erased by itself.** Many small things
+  written at once, as an import's rows are, go in packs of about 60 KB
+  (`PACK_BYTES`). Erasing one of a pack then means writing the pack again
+  without it.
+
+Why packs: a table of 100,000 rows (31 MB), on one Mac with Node 26, two runs
+or more of each. The device was not a phone, and the peers were in one process.
+
+| | In a blob, as one piece | Packs of about 60 KB | One value a row |
+|---|---|---|---|
+| Open and parse every row | 0.30 to 0.34 s | 0.28 to 0.31 s | about 1.1 s |
+| The store on disk | 32 MB | 36 MB | 115 MB |
+| Files in the folder | about 480 | about 530 | 100,000 |
+| Write the folder's files | not measured | 0.6 to 0.7 s | about 30 s |
+| Erase one value | | 64 to 77 ms | about 170 ms |
+
+(The last column is from the store alone, before the calls below were built on
+it.)
+
+## What an entry says of values
+
+Three keys in a block's open header
+([Content keys](../permissions/roles-and-sharing.md#content-keys)), which every
+member reads whatever it can open:
+
+| Key | Says |
+|---|---|
+| `values` | The values this entry brings |
+| `clears` | Values that are erased, with whatever they were sealed again as |
+| `replaces` | Values sealed again under another key: `{from, to}`, one for one |
+
+Each is a list of runs, `{log, first, counts}`, for values one after another in
+a log, so five hundred take under 3 KB. A header is at most 16 KiB, and an entry
+that would need more is refused as it is written. From these alone every device knows which values are wanted, which are
+gone, and whether everything wanted is here.
+
+- **Only a values log's own writer brings anything from it.** An entry from
+  anyone else that names it counts for nothing, or a member could bring
+  another's value on a path of their own and end it there.
+- **An entry ends a value only if it names every path the value was brought
+  on.** `apply` has already refused an entry whose writer can't edit every path
+  it names.
+- **A replacement must be brought by the entry that names it.** Where two
+  devices seal one value again at once, the first in the log's order counts,
+  and the other's reference reads as that one.
+- **Erasing takes the whole family**: the value, what it was sealed again as,
+  and anything sealed again later by a device that hadn't heard.
+
+## Erasing on a device
+
+When the log says a value is over, a device, in this order:
+
+1. stops asking for it, so an open request can't bring it back;
+2. notes in the store what it is about to clear;
+3. clears the blocks;
+4. compacts that log's own range of the store. Until then the bytes are still
+   in RocksDB's files. Hypercore's `compact()` gives RocksDB the same key as
+   the start and the end of the range, so it compacts nothing;
+5. deletes the value's files in the folder;
+6. takes the note away.
+
+Stopped anywhere in that, it carries on when it next opens. A block that was
+already on its way when it was cleared is cleared again as it arrives. A folder
+that can't be written to keeps the note, and is tried again at the next open.
+
+It acts on the entry as soon as it has it, and doesn't wait for the log's order
+to be final: only the creator's device settles that, and it may be away.
+
+A value **sealed again** is different in one way: a device clears the old one
+once it has the new one. Otherwise the only copy could be lost with the one
+device that sealed it. From the moment the entry is read, the old one is no
+longer asked for, and its reference reads as the new one.
+
+A value that was put and never named by an entry (the process stopped between
+the two) is known to no one else, so nobody could ever erase it. A writer's
+device clears its own such values the next time it opens.
+
+## On a connection
+
+The logs first, then what they say to clear, then the values.
+
+Over an admitted connection each side opens a channel, `workspace/values@1`,
+and says how far its base has got (the heads it has taken in). The other lends
+its values, by attaching its values logs to the connection, once its own base
+includes those heads and it has cleared everything the log then says to.
+Neither waits for the other to be ready.
+
+So a device that was away while something was erased erases it before it shares
+anything, and a newcomer who has the log is never given an erased value, even
+if it asks. Blocks are only ever asked for by reference: asking a peer for a
+cleared block never finishes, so nothing asks for "the whole log", and no read
+waits for a value.
+
+**Caught up** (`syncOnce`) means the logs are here and every value they want is
+too. `status().missingValues` says how many aren't.
+
+## In the folder: `.workspace/values/`
+
+```
+values/
+└── v1/
+    └── <log-key-hex>/
+        ├── head-00000139      ← one each time the log is seen to have grown
+        ├── head-00000204
+        ├── 00000000-16        ← one for each value: its first block, and how many
+        └── 00000016-1
+```
+
+Each file is messages of Hypercore's replication protocol (`wire.data`), each
+with its length ahead of it. The files in [`store/`](./workspace-format.md#store)
+prove each other in order, so none can be taken out. These don't: a `head-` file
+is the signed growth of the log from the one before it, and a value's file
+proves its blocks up to a length some `head-` file has. So the heads are kept,
+and read first, in order; a value's file can be read in any order, or deleted,
+and the rest still verify.
+
+Files are written whole and renamed into place. A value's is written only once
+an entry has named it, and deleted when it is erased. A sync service may bring
+an older copy back: a file for a value the log says is over is deleted, not
+read.
+
+## The calls
+
+In the SDK (`Workspace`) and, by the same names, on the apps' remote
+(`wsValues` and the `values` event over IPC):
+
+| Call | Does |
+|---|---|
+| `putValues(contents, {path, for})` | Seals and keeps each, and returns its reference. `for`: `readers` of the path (the default), its `editors`, `{group}`, or `{to: [did]}` |
+| `write(entry, {paths, values, editors})` | Appends the entry that brings them. `editors` seals the entry itself to the path's editors |
+| `readValues(refs)` | How each stands: `here` with its bytes, `waiting`, `locked` (no key for it), `erased`, or `damaged` |
+| `clearValues(refs)` | Erases them everywhere |
+| `sealValuesAgain(refs, {for, path, entry})` | Seals them again for others and ends the old ones, in one entry. The old references read as the new |
+| `onValues(cb)` | `arrived` and `gone`, as references. Whoever holds a value that has gone lets go of it |
+
+Whoever edits a path can end its values, since sealing one again is part of
+ordinary editing. Which people an app lets erase for good is a rule above this
+one.
+
+## What erasing doesn't reach
+
+- A device that never opens the workspace again keeps its copy, and so does
+  someone who was removed.
+- Copies made outside the workspace: exports, backups, screenshots.
+- What the log keeps: that there was a value, on which paths, from which
+  device, about when, and its padded size.
+- The storage chip. The bytes are gone from the files; what the flash memory
+  underneath holds isn't ours to scrub.
+
+Up: [Format](./README.md)

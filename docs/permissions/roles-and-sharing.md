@@ -177,7 +177,7 @@ grant covers, signed by the device using it, carrying the chain as proofs:
 | `/workspace/files/read/connect` | none | every role |
 | `/workspace/files/read` | `{path}` | Viewer, Collaborator, Manager, Admin |
 | `/workspace/files/edit` | `{path}` | Collaborator, Manager, Admin |
-| `/workspace/files/edit/join` | `{base, writerKey, blobs?}` | Collaborator, Manager, Admin |
+| `/workspace/files/edit/join` | `{base, writerKey, blobs?, values?}` | Collaborator, Manager, Admin |
 | `/workspace/files/read/form` | `{share}` | a form link |
 | `/workspace/files/edit/add` | `{share, entry, digest}` | a form link, through the visitor's own key |
 | `/workspace/files/share/form` | `{path, form, definition, senders, sealer, at}` to publish a form; `{path, form, unpublish, at}` to take it back | whoever manages the table's path, as the log says ([Forms](#forms)) |
@@ -224,8 +224,8 @@ member holds it; each document entry is sealed under a content key: the
 workspace root's, which only holders of a whole-workspace grant get, a
 path's, or a group's.
 
-- **The record.** A `key` record names a key (`scope`: `root`, a `path` or a
-  `group`; `epoch`; `id`, a hash of the key) and carries boxes, each the key
+- **The record.** A `key` record names a key (`scope`: `root`, a `path`, a
+  `group`, or the `editors` of a path; `epoch`; `id`, a hash of the key) and carries boxes, each the key
   sealed `to` one device's public key or `under` another key. The first record
   naming an id mints the key, an invocation of `/workspace/files/share/key`, so
   a Viewer never mints one. A later record naming the same id gives it to more
@@ -262,6 +262,22 @@ path's, or a group's.
   `{sealedTo: [{to, box}]}`: a key made for that block and boxed to each
   reader, for an entry whose writer may only add (a form's answer). Its writer
   needs only `/workspace/files/edit/add` on its paths, and can't read it back.
+- **A path's editors** have a key of their own (`scope`: `editors`, for exactly
+  one path), for what is on a path but not for its viewers: an answer waiting
+  to be looked at, or a row someone deleted. It is boxed `to` each device that
+  edits there and to the root, never `under` another key, since a folder's key
+  is held by those who only read. The log takes its record only from someone who
+  edits there, and only boxes for those who do. The next write under it after an
+  editor was removed, or became a viewer, mints a new epoch for who edits there
+  now: it is due whenever the newest key is boxed to a device that no longer
+  does. Someone made an editor is given every epoch, by any editor's device
+  that holds them, and so opens what was waiting. A former editor keeps the
+  epochs it had, and opens nothing sealed after.
+- **Values** ([`values.md`](../format/values.md)) are sealed under any of these
+  keys, and can be sealed again under another in one step: an answer accepted
+  goes from the editors' to the readers', a deleted row the other way. A viewer
+  may have opened a value before it was deleted; sealing it again stops the
+  next viewer, not that one.
 - **Blobs** (images and other files) are sealed under the content key too,
   chunk by chunk, inside `K0`: the key of the path that uses them (a file in
   the folder, its own path; a picture a document adds, the document's), so a

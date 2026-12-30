@@ -149,7 +149,8 @@ my-org.workspace/                      ← the workspace itself
     ├── policy.json                    ← workspace's cleanup/rotation policy
     ├── envelopes/                     ← bootstrap envelopes for invited peers
     ├── keys/                          ← this peer's local key state
-    └── store/                         ← logs in transport form (see `store/`)
+    ├── store/                         ← logs in transport form (see `store/`)
+    └── values/                        ← what the log points to and can be erased (see `values/`)
 ```
 
 Everything *above* `.workspace/` is the user-facing working tree:
@@ -506,7 +507,8 @@ specific role.
   "logs": {
     "data": "hex-encoded-hypercore-key",
     "keyDelivery": "hex-encoded-hypercore-key",
-    "blobs": "hex-encoded-hypercore-key"
+    "blobs": "hex-encoded-hypercore-key",
+    "values": "hex-encoded-hypercore-key"
   }
 }
 ```
@@ -524,7 +526,8 @@ the topic the manifest names; since the attestation signs it, only
 the root can name a different one.
 
 `logs` holds the Hypercore keys of the data log, the key delivery
-log, and the blob log.
+log, the creator's blob log, and the creator's values log
+([`values.md`](./values.md)).
 
 `formatVersion` is 1. There is one format, the newest: before alpha,
 every app follows what is on `develop`, and no copy is refused for the
@@ -719,7 +722,8 @@ store/
   key, offline, with no other party present. The transport form is
   the replication protocol, persisted — not a second format with its
   own verification story.
-- Committed files are never rewritten, renamed, or deleted. There are
+- Committed files are never rewritten, renamed, or deleted, so nothing
+  that may have to be erased is kept here: see `values/`. There are
   no locks, no manifests, no counters: a flush only ever appends
   files with higher sequence numbers. This is the property invariant
   4 requires, satisfied by construction rather than by discipline.
@@ -731,6 +735,15 @@ store/
 - Sequence numbers order the *replay*, not the blocks: the protocol
   may deliver blocks out of index order, and the proofs are built for
   a reader that has applied precisely the preceding messages.
+
+### `values/`
+
+What the log points to rather than holds, one file for each value, so
+that one can be deleted when it is erased and the rest still verify.
+[`values.md`](./values.md) has the layout and why it differs from
+`store/`. Deleting a file is the only change ever made to one, which
+invariant 4 allows for: an engine that brings an older copy back brings
+one the log says is over, and it is deleted again.
 
 ### The store has two forms — only one lives in the folder
 

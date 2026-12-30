@@ -224,8 +224,8 @@ An app can still name more paths for a link (`with` on `wsShare`).
 ## What a link gives of a table
 
 A `.table` is a folder that also holds what is kept for the people who edit
-it: its edit history (`history.ndjson`) and the form answers held for review
-(`held.ndjson`). A link to files gives neither, however it covers the table:
+it: its edit history (`history/`), the form answers held for review
+(`held.ndjson`) and when each answer came (`answers.ndjson`). A link to files gives none of them, however it covers the table:
 the table itself, a folder it is in, or a document that embeds it, to view or
 to edit.
 
@@ -236,7 +236,12 @@ format gains later is kept back until it is added here (`tables.ts`):
 - for each table under `tables/`: `schema.json`, `views.json`, `meta.json`,
   `agreed.ndjson` (what its forms' consents said), its rows (`rows/` and the
   earlier `rows.ndjson`), its cells' formulas (`cells/`), its pages (`bodies/`)
-  and its attachments.
+  and its attachments;
+- to a guest who may edit the table, `erased.ndjson`: which rows and fields were
+  erased, by their ids, on what day and why, and nothing of what they said. A
+  page needs it so as not to write back what it read before the erasure, and a
+  new value in an erased field has to name the erasure it comes after. A guest
+  who only views isn't given it, and no guest changes it.
 
 Any other file in a table reads as not there: it isn't listed, has no size or
 stamp, and the guest isn't told when it changes. A table kept as one file (a
@@ -245,9 +250,11 @@ not given: they can't be parted from its history.
 
 An edit link changes only files it is given. A table, or a folder of one,
 isn't moved through a link, as what is given of it goes by where it is. A table can
-still be deleted. One file is written without being given: what a guest writes
-to `history.ndjson` is its own edits, and the sharing device adds the lines it
-hasn't already after the ones that are there.
+still be deleted. One thing is written without being given: what a guest writes
+to a file in `history/` is its own edits, whichever file it names. The sharing
+device adds the lines it hasn't already to the last of the table's history
+files, or to a new one once that has passed 25 MB, without anything the table
+has erased since.
 
 ## Several windows on one link
 
