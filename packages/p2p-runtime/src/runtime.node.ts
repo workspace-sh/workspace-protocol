@@ -1269,6 +1269,9 @@ export class NodeRuntime implements P2PRuntime {
     this.identitySeed = opts.identitySeed;
   }
 
+  /** What is added to the names this device's logs are made from: see `storeNameOf`. */
+  private storeName = '';
+
   async ready(): Promise<void> {
     if (this.opened) return;
     // A fixed identitySeed pins the corestore primaryKey (and thus the DID +
@@ -1285,6 +1288,7 @@ export class NodeRuntime implements P2PRuntime {
       : new Corestore(this.storagePath);
     await this.store.ready();
     openStores.add(this.store);
+    this.storeName = await storeNameOf(this.store, this.storagePath);
 
     // Derive the swarm keypair from the corestore primaryKey so the peer's
     // Noise static identity IS its did:key identity — the same ed25519 key.
@@ -1826,7 +1830,7 @@ export class NodeRuntime implements P2PRuntime {
 
   async createLog(named?: string): Promise<Log> {
     if (!this.opened) throw new Error('Runtime not ready');
-    const name = `log/${named ?? randomName()}`;
+    const name = named === undefined ? `log/${randomName()}` : `log/${named}${this.storeName}`;
     const core = this.store.get({ name, valueEncoding: 'binary' });
     await core.ready();
     const existing = this.logs.get(b4a.toString(core.key, 'hex'));
@@ -1848,20 +1852,6 @@ export class NodeRuntime implements P2PRuntime {
     const log = new NodeLog(core);
     this.logs.set(key, log);
     return log;
-  }
-
-  /**
-   * A name this store alone has, made once and kept beside it. The keys of its
-   * logs are made from the device's identity, which outlives the store: a
-   * device that joins a workspace again in a new folder is the same device with
-   * nothing it wrote before. Were its log there the same log, its first block
-   * would be a second first block, and no other device could take either from
-   * then on.
-   */
-  private storeName(): string {
-    const at = join(this.storagePath, 'store-name');
-    if (!existsSync(at)) writeFileSync(at, randomName());
-    return String(readFileSync(at, 'utf8'));
   }
 
   /** Replicate over an admitted connection: the store, and the bases' writer announcements. */
@@ -1905,7 +1895,7 @@ export class NodeRuntime implements P2PRuntime {
     if (existing) return existing;
     // Named by its key, so this device's input core for it is the same one
     // each time the base is opened.
-    const base = new NodeBase(this.store.namespace(`base/${key}/${this.storeName()}`), b4a.from(key, 'hex'), opts, this.wakeup);
+    const base = new NodeBase(this.store.namespace(`base/${key}${this.storeName}`), b4a.from(key, 'hex'), opts, this.wakeup);
     await base.ready();
     this.bases.set(key, base);
     return base;
@@ -2105,6 +2095,29 @@ export class NodeRuntime implements P2PRuntime {
       other.replicating.delete(b);
     };
   }
+}
+
+/**
+ * What a store's own logs are named with, made once and kept beside it. Their
+ * keys come from the device's identity, which outlives the store: a device
+ * whose store is gone, joining a workspace again, is the same device with
+ * nothing it wrote before. Were its log there the same log, its first block
+ * would be a second first block, and that device could write nothing from then
+ * on. A store with logs in it already has them under names with nothing added,
+ * and keeps them. (Corestore clears out what it doesn't know as it makes a
+ * store, so this is written after.)
+ */
+async function storeNameOf(store: { list(): AsyncIterable<unknown> }, storage: string): Promise<string> {
+  const at = join(storage, 'store-name');
+  if (!existsSync(at)) {
+    let name = `/${randomName()}`;
+    for await (const _ of store.list()) {
+      name = '';
+      break;
+    }
+    writeFileSync(at, name);
+  }
+  return String(readFileSync(at, 'utf8'));
 }
 
 function randomName(): string {

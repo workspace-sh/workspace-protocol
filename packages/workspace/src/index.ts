@@ -894,7 +894,7 @@ async function openWorkspaceLogs(
   let blobLog: Log | null = null;
   if (logs.blobs) {
     const manifestBlobs = await runtime.openLog(logs.blobs);
-    blobLog = manifestBlobs.writable ? manifestBlobs : await runtime.createLog(`blobs/${base.localWriterKey}`);
+    blobLog = manifestBlobs.writable ? manifestBlobs : await runtime.createLog(`blobs/${logs.data}`);
   }
   return {
     base,
