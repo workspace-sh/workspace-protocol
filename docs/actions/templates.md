@@ -71,6 +71,32 @@ A link or image may point at `http`, `https`, `mailto` or a relative path.
 Emphasis is written with Markdown's marks where Markdown reads them, and as
 HTML's tags where it doesn't (`a<strong>(b)</strong>c`).
 
+## Parts that can be tapped
+
+Not built yet. Any element may have an `:id`. A tap on it runs the action
+with that id as `:part` in `ctx` ([Interactive documents](./interactive.md)).
+
+```clojure
+[:table (for [row rows]
+          [:tr (for [square row]
+                 [:td {:id (:id square) :width 32 :align :center} (:face square)])])]
+```
+
+- An id is 1 to 64 letters, digits, `-`, `_`, `.` or `:`, and is used once in
+  a value. Another use of it fails the run.
+- **The innermost wins:** a tap on an element inside another is told the inner
+  one's id.
+- **A link inside a value is still a link,** and isn't a part.
+- **Written as HTML's own `id`,** on the element where HTML has it. A
+  `:table` whose cells have an `:id`, `:width`, `:height`, `:valign`,
+  `:colspan` or `:rowspan` is written as an HTML table, since a Markdown one
+  can't hold them.
+- `:div` may have `:align` and `:width`.
+- `style`, `class` and anything that runs a script are never written or read.
+
+`[:clock {:from "2026-12-30T18:00:00Z"}]` shows the time since then, counting.
+It's for a value that's shown, not kept: in a kept one it fails the run.
+
 ## Where it goes
 
 What follows the value in its paragraph decides.
