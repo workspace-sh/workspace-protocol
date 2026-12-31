@@ -48,7 +48,8 @@ export async function team(t: TestContext) {
   const open = new Set<Device>();
   t.after(async () => {
     for (const d of open) await d.ws.close().catch(() => {});
-    await rm(root, { recursive: true, force: true });
+    // An app's last writes there may still be landing.
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   const keep = (d: Device) => {
     open.add(d);
