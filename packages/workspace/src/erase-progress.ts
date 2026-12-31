@@ -6,7 +6,9 @@
 // access meanwhile keeps what had reached it, and hears of nothing: it isn't
 // waited for, and it is said that there are such.
 
-import { mkdir, readFile, rename, writeFile } from 'fs/promises';
+import { readFile } from 'fs/promises';
+
+import { writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
 
 import type { Did } from '@workspace.sh/p2p-runtime';
 
@@ -23,6 +25,8 @@ export interface ErasureDevice {
   self?: true;
   /** The Owner's: it acts as the root, so its DID is the workspace's, and no name goes with that. */
   owner?: true;
+  /** Which device of the Owner's it is, by its own DID, where the log says: what it is named by. */
+  device?: Did;
   /** Connected to this one now; or when it last was, epoch ms. Absent where this device has never met it. */
   seen?: 'now' | number;
 }
@@ -75,7 +79,7 @@ export function erasureProgress(records: readonly SystemRecord[], given: { root:
         continue;
       }
       const met = did === self ? undefined : given.seen(did === root ? (given.ownerDevice ?? did) : did);
-      devices.push({ did, done: said.has(did), ...(did === self ? { self: true as const } : {}), ...(did === root ? { owner: true as const } : {}), ...(met === undefined ? {} : { seen: met }) });
+      devices.push({ did, done: said.has(did), ...(did === self ? { self: true as const } : {}), ...(did === root ? { owner: true as const, ...(given.ownerDevice === undefined ? {} : { device: given.ownerDevice }) } : {}), ...(met === undefined ? {} : { seen: met }) });
     }
     // Removed before, and so never told: they kept what they had then.
     for (const did of then.removed) if (state.removed.has(did)) lost++;
@@ -131,9 +135,7 @@ export class LastMet {
     this.saving = this.saving.then(async () => {
       await this.loaded;
       try {
-        await mkdir(path.slice(0, path.lastIndexOf('/')), { recursive: true });
-        await writeFile(`${path}.tmp`, JSON.stringify(Object.fromEntries(this.times)));
-        await rename(`${path}.tmp`, path);
+        await writeWhole(path, JSON.stringify(Object.fromEntries(this.times)), { folder: true });
       } catch {
         // Known until the app quits, then.
       }
