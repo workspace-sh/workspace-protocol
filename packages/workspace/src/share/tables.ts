@@ -81,6 +81,13 @@ export function historyOf(path: string, kind: Kind): string | null {
   return isGiven(`${table}/schema.json`, 'file') ? table : null;
 }
 
+/** The folder of the table whose `saving.ndjson` `path` is: what somebody is saving to it, said while they do. Null for anything else. */
+export function savingOf(path: string): string | null {
+  const slash = path.lastIndexOf('/');
+  const table = path.slice(0, Math.max(0, slash));
+  return path.slice(slash + 1) === 'saving.ndjson' && TABLE.test(table.split('/').at(-3) ?? '') && isGiven(`${table}/schema.json`, 'file') ? table : null;
+}
+
 /** The history file new events go in, of a table with these: the last, or the one after it once that is full. */
 export function historyFileFor(names: readonly string[], lastBytes: number): string {
   const last = names.at(-1);
@@ -159,4 +166,24 @@ export function historyWith(kept: string, sent: string, table: { erased: string 
   }
   if (added.length === 0) return null;
   return `${kept}${kept === '' || kept.endsWith('\n') ? '' : '\n'}${added.join('\n')}\n`;
+}
+
+/**
+ * What is being saved to a table (`kept`, others' with the guest's own from
+ * before, `mine`) once the guest says `sent` of its own: theirs in place of
+ * what it said last, others' as they are, and nothing the table has erased.
+ */
+export function savingWith(kept: string, mine: string, sent: string, table: { erased: string | null; schema: string | null }): { whole: string; mine: string } {
+  const strip = withoutErased(table.erased, table.schema);
+  const lines = (text: string) => text.split('\n').filter((line) => line.trim() !== '');
+  const now = lines(sent).flatMap((line) => {
+    const event = objectIn(line);
+    if (event === null || typeof event.id !== 'string') throw new Error('not what is being saved to a table');
+    const left = strip(event);
+    return left === null ? [] : [{ id: event.id, text: left === event ? line : JSON.stringify(left) }];
+  });
+  const ids = new Set<unknown>([...lines(mine).map((line) => objectIn(line)?.id), ...now.map((e) => e.id)]);
+  const others = lines(kept).filter((line) => !ids.has(objectIn(line)?.id));
+  const text = (all: string[]) => all.map((line) => `${line}\n`).join('');
+  return { whole: text([...others, ...now.map((e) => e.text)]), mine: text(now.map((e) => e.text)) };
 }

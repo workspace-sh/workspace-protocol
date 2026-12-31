@@ -250,11 +250,15 @@ not given: they can't be parted from its history.
 
 An edit link changes only files it is given. A table, or a folder of one,
 isn't moved through a link, as what is given of it goes by where it is. A table can
-still be deleted. One thing is written without being given: what a guest writes
+still be deleted. Two things are written without being given: what a guest writes
 to a file in `history/` is its own edits, whichever file it names. The sharing
 device adds the lines it hasn't already to the last of the table's history
 files, or to a new one once that has passed 25 MB, without anything the table
-has erased since.
+has erased since. And `saving.ndjson`, in which whoever writes to a table says
+what they are saving while they do: the sharing device puts the guest's lines
+in it beside anyone else's, and takes out only those. The guest is given its
+own back and no others. A page closed in the middle of a save leaves them
+there, and whoever opens the table next ends the save.
 
 ## Several windows on one link
 

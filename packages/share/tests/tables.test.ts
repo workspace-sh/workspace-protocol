@@ -278,6 +278,39 @@ test('what a guest hadn’t heard was erased isn’t brought back by the history
   });
 });
 
+test('a guest says what it is saving beside whoever else is, is given back only its own, and takes out only that', async () => {
+  const path = `${PEOPLE}/saving.ndjson`;
+  const line = (id: string, row: string, to: string) => JSON.stringify({ id, op: 'set', row, field: 'name', to });
+  await shared([TABLE], 'edit', async (files, folder) => {
+    const there = () => readFile(join(folder, path), 'utf8').then((text) => text.trim().split('\n'), () => null);
+    const say = async (...lines: string[]) => {
+      await files.fs.writeText(`${path}.tmp`, lines.map((l) => `${l}\n`).join(''));
+      await files.fs.rename(`${path}.tmp`, path);
+    };
+    await writeFile(join(folder, path), `${line('theirs', 'r1', 'KEPT')}\n`);
+    assert.equal(await files.fs.readText(path), null, 'another’s isn’t the guest’s to read');
+    await say(line('m1', 'r1', 'Ada'), line('m2', 'gone', 'KEPT, and erased since'));
+    assert.deepEqual(await there(), [line('theirs', 'r1', 'KEPT'), line('m1', 'r1', 'Ada')]);
+    assert.equal(await files.fs.readText(path), `${line('m1', 'r1', 'Ada')}\n`);
+    // What it says next is in place of what it said before.
+    await say(line('m3', 'r1', 'Bo'));
+    assert.deepEqual(await there(), [line('theirs', 'r1', 'KEPT'), line('m3', 'r1', 'Bo')]);
+    await files.fs.remove(path);
+    assert.deepEqual(await there(), [line('theirs', 'r1', 'KEPT')]);
+    assert.equal(await files.fs.readText(path), null);
+    assert.ok(!(await listed(files, PEOPLE)).includes(path));
+    await assert.rejects(say('not an event'), /not what is being saved/);
+    // With nobody else's in it, the file goes with the guest's.
+    await rm(join(folder, path));
+    await say(line('m4', 'r1', 'Cy'));
+    await files.fs.remove(path);
+    assert.equal(await there(), null);
+  });
+  await shared([TABLE], 'view', async (files) => {
+    await assert.rejects(files.fs.writeText(path, `${line('m1', 'r1', 'Ada')}\n`), /can only view/);
+  });
+});
+
 test('a guest isn’t told when a file it isn’t given changes', async () => {
   await shared(['notes'], 'view', async (files, _folder, sharing) => {
     const heard: string[] = [];

@@ -31,7 +31,7 @@ import { didFromPublicKey } from '@workspace.sh/p2p-runtime/did';
 import { checkGuestRequest } from './grant.ts';
 
 import { ShareScope, SharePathError, cleanPath, isPrivateName } from './paths.ts';
-import { historyFileFor, historyFiles, historyOf, historyWith, isGiven, isListed, isTableFolder } from './tables.ts';
+import { historyFileFor, historyFiles, historyOf, historyWith, isGiven, isListed, isTableFolder, savingOf, savingWith } from './tables.ts';
 import { MAX_DOCUMENT_BYTES, assetsFolderOf, isMarkdownFile, isTextBundle, referencedPaths } from './resources.ts';
 import { CHUNK, MAX_WRITE_BYTES, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
 
@@ -397,6 +397,35 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
     historyTurns.set(opts.fs, done);
     return done;
   }
+  /** What this guest says it is saving to each table, by the table's folder: all it is given back of `saving.ndjson`. */
+  const saying = new Map<string, string>();
+  /**
+   * A guest saying what it is about to save, or (`null`) that it has: beside the table, as anyone who writes to it
+   * says, so that a save it is gone in the middle of is ended by whoever opens the table next.
+   */
+  function say(table: string, bytes: Uint8Array | null): Promise<void> {
+    const write = async () => {
+      const path = `${table}/saving.ndjson`;
+      const kept = (await tableText(path)) ?? '';
+      let next: { whole: string; mine: string };
+      try {
+        next = savingWith(kept, saying.get(table) ?? '', bytes === null ? '' : b4a.toString(bytes, 'utf8'), {
+          erased: await tableText(`${table}/erased.ndjson`),
+          schema: await tableText(`${table}/schema.json`),
+        });
+      } catch (error) {
+        throw new Refusal((error as Error).message);
+      }
+      if (next.whole === '') {
+        if (kept !== '') await opts.fs.remove(path);
+      } else if (next.whole !== kept) await opts.fs.writeBytes(path, b4a.from(next.whole, 'utf8') as Uint8Array);
+      if (next.mine === '') saying.delete(table);
+      else saying.set(table, next.mine);
+    };
+    const done = (historyTurns.get(opts.fs) ?? Promise.resolve()).then(write, write);
+    historyTurns.set(opts.fs, done);
+    return done;
+  }
   /** Whether `path` is what the share was made with, or a pictures folder it covers: neither is moved or removed by a guest. */
   const kept = (path: string) => scope.isShared(path) || assetsFolders().includes(path);
 
@@ -441,7 +470,13 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       }
       case 'read': {
         const path = await givenFile(req.path);
-        if (path === null) return { result: null };
+        if (path === null) {
+          const said = saying.get(savingOf(pathArg(req.path)) ?? '');
+          if (said === undefined) return { result: null };
+          const own = b4a.from(said, 'utf8') as Uint8Array;
+          const from = Math.max(0, Number(req.start) || 0);
+          return { result: { size: own.length }, data: own.subarray(from, from + CHUNK) };
+        }
         const start = Number(req.start);
         const want = Math.min(Number(req.bytes), CHUNK);
         if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(want) || want < 0) throw new Refusal('a bad range');
@@ -452,7 +487,8 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       }
       case 'write': {
         const history = historyOf(writable(req.path), 'file');
-        const path = history !== null ? writable(req.path) : writableOf(req.path, 'file');
+        const saving = savingOf(writable(req.path));
+        const path = history !== null || saving !== null ? writable(req.path) : writableOf(req.path, 'file');
         // `base`: a piece of what the edit was made to, sent before the edit's own pieces.
         const base = req.part === 'base';
         const pieces = base ? stagedBase : staged;
@@ -475,6 +511,10 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
         const bytes = b4a.concat(parts) as Uint8Array;
         if (history !== null) {
           await addHistory(history, bytes);
+          return {};
+        }
+        if (saving !== null) {
+          await say(saving, bytes);
           return {};
         }
         await checkNames(path, bytes);
@@ -502,6 +542,11 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       }
       case 'remove': {
         const path = writable(req.path);
+        const saving = savingOf(path);
+        if (saving !== null) {
+          await say(saving, null);
+          return {};
+        }
         if (kept(path)) throw new Refusal('what was shared cannot be removed');
         // A table, or one of its tables, can be deleted whole; a file kept back can't.
         if (!isGiven(path, 'folder') && !isGiven(path, 'file')) throw new Refusal(`not part of this share: ${path}`);
