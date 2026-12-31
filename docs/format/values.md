@@ -329,6 +329,7 @@ erased.
 - A device that never opens the workspace again keeps its copy, and so does
   someone who was removed.
 - Copies made outside the workspace: exports, backups, screenshots.
+- A copy somebody had already moved to a device's Trash. It is theirs to empty: an app doesn't search the Trash, or empty it. An erasure itself never puts anything there.
 - What the log keeps: that there was a value, on which paths, from which
   device, about when, and its padded size.
 - The storage chip. The bytes are gone from the files; what the flash memory

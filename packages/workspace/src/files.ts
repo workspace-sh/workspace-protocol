@@ -424,7 +424,7 @@ function release(state: FileState, path: string, id: string): void {
 }
 
 export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): Promise<SyncFilesResult> {
-  const result: SyncFilesResult = { added: [], storedAgain: [], moved: [], deleted: [], fetched: 0, removed: 0, pending: 0, tooLarge: [], packedTables: [], changedTables: [] };
+  const result: SyncFilesResult = { added: [], storedAgain: [], moved: [], deleted: [], fetched: 0, removed: 0, pending: 0, tooLarge: [], packedTables: [], changedTables: [], ...(input.discards ? { toDiscard: [] } : {}) };
   const live = new Map(input.live.map(file => [file.path, file.ref]));
   const scan = await scanFolder(host.folder, input.unpacked ?? {});
   result.packedTables = scan.packed;
@@ -505,6 +505,8 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
     if (live.has(path) || present.has(path) || isUnsure(path, unsure)) continue;
     delete state.held[path];
     release(state, path, id);
+    // Taken away by the app (`toDiscard`), say.
+    if (input.discards) await removeEmptied(path, placeOf);
   }
 
   // Held, still in the log, and not here: gone from this device on purpose.
@@ -690,6 +692,14 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
 
   // What the log has dropped, now that nothing wants its content.
   for (const [path, id] of leftovers) {
+    // Deleted, and not moved: this may be the last copy anyone has. It's the app's to take away, and until it has, each
+    // pass says so. One that was erased goes for good. What a single-file table is unpacked to is no file of the person's.
+    const erased = input.erasedIn?.some((table) => path.startsWith(`${table}/`));
+    if (input.discards && !erased && !liveIds.has(id) && placeOf(path) === `${host.folder}/${path}`) {
+      state.held[path] = id;
+      result.toDiscard!.push(path);
+      continue;
+    }
     await unlink(placeOf(path)).catch(() => {});
     await removeEmptied(path, placeOf);
     host.hashes.delete(path);
