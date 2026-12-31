@@ -26,6 +26,8 @@
 import { readdir, readFile, stat } from 'fs/promises';
 import { join, relative, sep } from 'path';
 
+import { UNFINISHED_PREFIX } from '@workspace.sh/p2p-runtime/whole-file';
+
 /** A single invariant violation. */
 export interface Violation {
   /** Which numbered invariant from workspace-format.md was broken. */
@@ -134,7 +136,8 @@ async function checkMetaDir(
   }
 
   for (const entry of entries) {
-    if (KNOWN_META_ENTRIES.has(entry)) continue;
+    // One still being written, or left by an app that ended as it wrote it: cleared at the next write.
+    if (KNOWN_META_ENTRIES.has(entry) || entry.startsWith(UNFINISHED_PREFIX)) continue;
     violations.push({
       invariant: 1,
       path: join(META_DIR, entry),

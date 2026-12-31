@@ -18,8 +18,10 @@
 //
 // See docs/format/workspace-format.md for the full on-disk layout.
 
-import { mkdir, readFile, readdir, writeFile } from 'fs/promises';
+import { mkdir, readFile, readdir, unlink } from 'fs/promises';
 import { join } from 'path';
+
+import { inTurnFor, UNFINISHED_PREFIX, writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
 
 import {
   serialiseBundle,
@@ -57,29 +59,36 @@ export async function writeBundleFolder(
 
   const s = serialiseBundle(bundle);
 
-  await writeFile(
-    join(metaDir, MANIFEST_FILE),
-    JSON.stringify(s.manifest, null, 2) + '\n',
-    'utf8',
-  );
-  await writeFile(
-    join(metaDir, ATTESTATION_FILE),
-    JSON.stringify(s.attestation, null, 2) + '\n',
-    'utf8',
-  );
-
-  // One file per envelope, named by an encoding of the recipient DID.
-  // Sequential writes are fine: bundles rarely have more than a handful
-  // of envelopes at first-contact time, and ordering keeps test output
-  // deterministic.
-  for (const envelope of s.envelopes) {
-    const name = encodeDidForFilename(envelope.recipient) + '.json';
-    await writeFile(
-      join(envelopesDir, name),
-      JSON.stringify(envelope, null, 2) + '\n',
-      'utf8',
-    );
+  // Left by an app that ended as it was writing one.
+  for (const dir of [metaDir, envelopesDir]) {
+    for (const name of await readdir(dir)) if (name.startsWith(UNFINISHED_PREFIX)) await unlink(join(dir, name)).catch(() => {});
   }
+
+  // One file per envelope, named by an encoding of the recipient DID: a recipient's last stands.
+  const envelopes = new Map(s.envelopes.map((e) => [encodeDidForFilename(e.recipient) + '.json', e]));
+  for (const [name, envelope] of envelopes) await keep(join(envelopesDir, name), envelope);
+  await keep(join(metaDir, ATTESTATION_FILE), s.attestation);
+  // Last: a folder with a manifest is a whole workspace.
+  await keep(join(metaDir, MANIFEST_FILE), s.manifest);
+}
+
+/** Write `value` as the JSON at `path`, whole; not at all where it's there already. */
+async function keep(path: string, value: unknown): Promise<void> {
+  const text = JSON.stringify(value, null, 2) + '\n';
+  const was = await readFile(path, 'utf8').catch(() => null);
+  if (was !== text) await writeWhole(path, text);
+}
+
+/**
+ * Change the bundle in `workspaceDir`: read, changed by `change`, and written.
+ * One change at a time, so two made together both stand.
+ */
+export function updateBundleFolder(workspaceDir: string, change: (bundle: Bundle) => void): Promise<void> {
+  return inTurnFor(workspaceDir, async () => {
+    const bundle = await readBundleFolder(workspaceDir);
+    change(bundle);
+    await writeBundleFolder(bundle, workspaceDir);
+  });
 }
 
 /**

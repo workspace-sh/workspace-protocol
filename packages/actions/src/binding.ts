@@ -41,6 +41,8 @@ export interface Described {
     triggers: { on: Trigger; of: string | null }[];
     /** What a person can do to one of its values, in order: a tap runs the first, and a press and hold offers them all. */
     commands: { name: string; label: string }[];
+    /** What heads those commands, in the document's own words: one line of plain text. Without one they have no heading. */
+    title: string | null;
     fresh: string | null;
     needs: Needs;
 }

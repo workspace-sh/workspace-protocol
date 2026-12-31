@@ -167,7 +167,7 @@ fn describe(edn: &str) -> Result<J, String> {
         .map(|(name, label)| json!({ "name": name, "label": label }))
         .collect();
     Ok(json!({
-        "id": a.id, "hash": content_hash(edn), "on": on, "of": of, "triggers": triggers, "commands": commands,
+        "id": a.id, "hash": content_hash(edn), "on": on, "of": of, "triggers": triggers, "commands": commands, "title": a.title,
         "fresh": a.fresh, "needs": needs_json(&a.needs),
     }))
 }
