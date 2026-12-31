@@ -8,12 +8,13 @@
 // $XDG_DATA_HOME/workspace-share/seed (made on first run), or the file
 // SHARE_SEED_FILE names. Changes to the folder are passed on as they happen.
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { watch } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import sodium from 'sodium-universal';
 import b4a from 'b4a';
+import { writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
 import { folderFs } from '@workspace.sh/workspace/share/folder';
 import { shareUrl } from '@workspace.sh/workspace/share';
 
@@ -59,7 +60,7 @@ try {
   seed = b4a.alloc(32);
   sodium.randombytes_buf(seed);
   await mkdir(dirname(seedFile), { recursive: true });
-  await writeFile(seedFile, seed, { mode: 0o600 });
+  await writeWhole(seedFile, seed, { mode: 0o600, fresh: true });
 }
 
 const sharing = await startSharing({ seed, relay, fs: folderFs(folder) });

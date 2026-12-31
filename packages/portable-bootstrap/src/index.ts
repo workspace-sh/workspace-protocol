@@ -601,7 +601,7 @@ export type { CapabilityDescriptor, Delegated, Principal } from '@workspace.sh/u
 
 // Filesystem pack/unpack — write a bundle to a `.workspace/` folder layout
 // per docs/format/workspace-format.md and read it back.
-export { writeBundleFolder, readBundleFolder } from './folder.ts';
+export { writeBundleFolder, readBundleFolder, updateBundleFolder } from './folder.ts';
 
 // Live key delivery log (#9) — the second carrier. Publishes envelopes to a
 // replicated Hypercore log and scans it for deliveries addressed to a peer.

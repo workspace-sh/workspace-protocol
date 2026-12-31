@@ -7,7 +7,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -17,6 +18,7 @@ import {
   consumeBundle,
   writeBundleFolder,
   readBundleFolder,
+  updateBundleFolder,
   FORMAT_VERSION,
   type CapabilityDescriptor,
 } from '../src/index.ts';
@@ -212,5 +214,59 @@ test('light bundle: no recipients writes an empty envelopes/ and reads back clea
     const restored = await readBundleFolder(dir);
     assert.equal(restored.envelopes.length, 0);
     assert.equal(restored.manifest.workspaceId, bundle.manifest.workspaceId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Read, and changed, while it's written
+// ---------------------------------------------------------------------------
+
+async function bundleFor(recipients: number[]) {
+  const rootKp = seededKey(71);
+  const root = await principalFromSeed(rootKp.secretKey.subarray(0, 32));
+  const { createEnvelope } = await import('../src/index.ts');
+  const envelopeFor = async (byte: number) =>
+    createEnvelope({ did: (await principalFromSeed(seededKey(byte).secretKey.subarray(0, 32))).did() as never, resource: RESOURCE, key: new Uint8Array(32), role: 'editor' }, root);
+  const bundle = await createBundle({ root, rootSecretKey: rootKp.secretKey, recipients: [] });
+  for (const byte of recipients) bundle.envelopes.push(await envelopeFor(byte));
+  return { bundle, envelopeFor };
+}
+
+test('read while it is written by another process, a bundle is always whole', async () => {
+  await withTempWorkspace('busy', async (dir) => {
+    const { bundle } = await bundleFor([72, 73]);
+    await writeBundleFolder(bundle, dir);
+    // Its envelopes and its attestation as they are, and with a space more, over and over.
+    const source = `import { writeWhole } from ${JSON.stringify(import.meta.resolve('@workspace.sh/p2p-runtime/whole-file'))}; import { readdirSync, readFileSync } from 'node:fs';
+      const meta = process.env.DIR + '/.workspace/'; const files = ['manifest.json', 'attestation.json', ...readdirSync(meta + 'envelopes').map((n) => 'envelopes/' + n)];
+      for (let n = 0; n < 60; n++) for (const f of files) await writeWhole(meta + f, readFileSync(meta + f, 'utf8').trimEnd() + ' '.repeat(n % 2) + '\\n');`;
+    const child = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', source], { env: { ...process.env, DIR: dir }, stdio: 'inherit' });
+    const ended = new Promise((resolve) => child.on('close', resolve));
+    let done = false;
+    void ended.then(() => (done = true));
+    let reads = 0;
+    while (!done) {
+      assert.equal((await readBundleFolder(dir)).envelopes.length, 2);
+      reads++;
+    }
+    assert.equal(await ended, 0);
+    assert.ok(reads > 10, `${reads}`);
+  });
+});
+
+test('two changes made together both stand, and what a writer left unfinished is cleared', async () => {
+  await withTempWorkspace('together', async (dir) => {
+    const { bundle, envelopeFor } = await bundleFor([72]);
+    await writeBundleFolder(bundle, dir);
+    await writeFile(join(dir, '.workspace', 'envelopes', '.tmp-left'), '{');
+    await Promise.all([73, 74, 75].map(async (byte) => updateBundleFolder(dir, ((e) => (b) => void b.envelopes.push(e))(await envelopeFor(byte)))));
+    assert.equal((await readBundleFolder(dir)).envelopes.length, 4);
+    const names = await readdir(join(dir, '.workspace', 'envelopes'));
+    assert.equal(names.length, 4, names.join());
+    // Changed by nothing, nothing is written.
+    const manifest = join(dir, '.workspace', 'manifest.json');
+    const was = await stat(manifest);
+    await updateBundleFolder(dir, () => {});
+    assert.equal((await stat(manifest)).ino, was.ino);
   });
 });
