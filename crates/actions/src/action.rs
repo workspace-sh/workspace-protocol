@@ -312,6 +312,8 @@ pub struct Action {
     /// What a person can do to one of its values, in order, each with its
     /// label. A tap runs the first.
     pub commands: Vec<(String, String)>,
+    /// `:title`, the document's own words for it: what heads its commands.
+    pub title: Option<String>,
     pub id: String,
     /// `:on`, read: a document trigger or a clock. `crate::window::due` says when a clock is due.
     pub on: Trigger,
@@ -379,8 +381,21 @@ pub fn parse_action(text: &str) -> Result<Action, Error> {
     }
     let on = trigger::parse(get("on")).map_err(fail)?;
     let commands = commands(get("commands")).map_err(fail)?;
+    let title = match get("title") {
+        None => None,
+        Some(Value::Str(t)) => Some(
+            crate::template::one_line(t, LABEL_CHARS)
+                .ok_or_else(|| fail("an action's :title says something".into()))?,
+        ),
+        Some(_) => {
+            return Err(fail(
+                "an action's :title is text, like \"Daily word\"".into(),
+            ))
+        }
+    };
     Ok(Action {
         commands,
+        title,
         id,
         on,
         fresh,
@@ -474,6 +489,7 @@ fn duration(m: &[(Value, Value)]) -> Result<String, String> {
 pub fn evaluate(form: &Value, names: &[(String, Value)]) -> Result<Value, String> {
     let action = Action {
         commands: Vec::new(),
+        title: None,
         id: "template".into(),
         on: Trigger::None,
         fresh: None,

@@ -21,6 +21,7 @@ differs. Decided 25 Nov 2026 unless marked **proposed**.
 | `:as` | How its values are shown ([Templates](./templates.md)) | `[:strong value]` |
 | `:needs` | What it may ask for (see [Requests](#requests)) | `{:fetch ["nominatim.openstreetmap.org"]}` |
 | `:commands` | What a person can do to one of its values, in order; a tap runs the first ([Commands](#commands)) | `[[:reveal "Reveal"] [:flag "Flag"]]` |
+| `:title` | What heads those commands, in the document's own words ([Commands](#commands)) | `"Daily word"` |
 | `:fn` | The function: `(fn [request env ctx] …)` | |
 
 A key this version doesn't know is kept and ignored, so a later version
@@ -162,10 +163,37 @@ sit apart from the app's own items, so none can look built in.
   a kept value's menu (a touch and hold, a secondary click), and as
   accessibility actions.
 - **They're shown as the document's, never the app's:** in a section of
-  their own under the action's name, as plain text, at most 6 to an
-  action and 40 characters each. An app may shorten or leave out more.
+  their own, as plain text, at most 6 to an action and 40 characters
+  each. An app may shorten or leave out more.
+- **`:title` heads that section,** as one line of plain text, cut at 40
+  characters. Without one the section has no heading. An action's `:id`
+  is never shown there: it's a name for the format, not for a person.
 - **They're part of the action,** so of its hash: changing one asks for
   the grant again.
+
+## What a part is called
+
+A part of a value is an element with an `:id`, and a screen reader says
+its text. Where that doesn't say enough, `:aria-label` is said instead:
+"⬜" is a white square to a screen reader, and what matters is that
+nobody has opened it.
+
+```clojure
+[:td {:id (:id square) :aria-label (when-not (:open square) "Hidden")} (:face square)]
+```
+
+- **It's spoken, never drawn,** as one line of plain text, cut at 80
+  characters.
+- **It says what a part is called, not what it is.** A part is a button
+  to a screen reader whatever it's called, and there's no attribute that
+  makes it anything else.
+- **Not where it is:** the app says a table cell's row and column itself.
+- **`nil` is no name,** and the text is said.
+- **Only a part has one:** on an element without an `:id` it's an error.
+  A picture's words are its `:alt`.
+
+In Markdown it's HTML's own `aria-label`, on the element that holds the
+`id`.
 
 ## Asking
 
