@@ -9,12 +9,12 @@
 // The builtins are imported unprefixed so this package's `imports` map can
 // send them to Bare's.
 
-import { closeSync, fsyncSync, linkSync, openSync, renameSync, unlinkSync, writeSync } from 'fs';
-import { link, mkdir, open, rename, unlink } from 'fs/promises';
+import { closeSync, fchmodSync, fsyncSync, linkSync, openSync, renameSync, statSync, unlinkSync, writeSync } from 'fs';
+import { link, mkdir, open, rename, stat, unlink } from 'fs/promises';
 import b4a from 'b4a';
 
 export interface WholeOptions {
-  /** Its permissions: 0o600 for a secret, so it's never readable by others, not even while it's written. */
+  /** Its permissions, where not those of the one it takes the place of: 0o600 for a secret, so it's never readable by others, not even while it's written. */
   mode?: number;
   /** Throw (EEXIST) rather than replace one that's there: a seed is made once. Needs a disk with hard links, which phones don't give an app. */
   fresh?: boolean;
@@ -65,12 +65,14 @@ export function writeWhole(path: string, data: string | Uint8Array, options: Who
   return done;
 }
 
-async function replace(path: string, bytes: Uint8Array, { mode = 0o666, fresh = false, folder = false }: WholeOptions): Promise<void> {
+async function replace(path: string, bytes: Uint8Array, { mode, fresh = false, folder = false }: WholeOptions): Promise<void> {
   const temporary = beside(path);
   if (folder) await mkdir(path.slice(0, path.lastIndexOf('/')), { recursive: true });
   try {
-    const file = await open(temporary, 'wx', mode);
+    const now = mode === undefined && !fresh ? await stat(path).catch(() => null) : null;
+    const file = await open(temporary, 'wx', mode ?? 0o666);
     try {
+      if (now?.isFile()) await file.chmod(now.mode & 0o777);
       for (let at = 0; at < bytes.byteLength; ) at += (await file.write(bytes, at, bytes.byteLength - at, at)).bytesWritten;
       await file.sync();
     } finally {
@@ -85,13 +87,25 @@ async function replace(path: string, bytes: Uint8Array, { mode = 0o666, fresh = 
   }
 }
 
+/** Who may read the file there, or null where there is none. */
+function modeNow(path: string): number | null {
+  try {
+    const now = statSync(path);
+    return now.isFile() ? now.mode & 0o777 : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The same, before it returns: for what is kept where nothing can wait. */
-export function writeWholeSync(path: string, data: string | Uint8Array, { mode = 0o666, fresh = false }: Omit<WholeOptions, 'folder'> = {}): void {
+export function writeWholeSync(path: string, data: string | Uint8Array, { mode, fresh = false }: Omit<WholeOptions, 'folder'> = {}): void {
   const bytes = bytesOf(data);
   const temporary = beside(path);
   try {
-    const file = openSync(temporary, 'wx', mode);
+    const now = mode === undefined && !fresh ? modeNow(path) : null;
+    const file = openSync(temporary, 'wx', mode ?? 0o666);
     try {
+      if (now !== null) fchmodSync(file, now);
       for (let at = 0; at < bytes.byteLength; ) at += writeSync(file, bytes, at, bytes.byteLength - at, at);
       fsyncSync(file);
     } finally {

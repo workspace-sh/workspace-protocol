@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -88,6 +88,17 @@ test('written many times at once, the last asked for stands; read, changed and w
   const add = (n: number) => inTurnFor(at, async () => writeWhole(at, JSON.stringify([...(JSON.parse(readFileSync(at, 'utf8')) as number[]), n])));
   await Promise.all([1, 2, 3, 4].map(add));
   assert.deepEqual(JSON.parse(readFileSync(at, 'utf8')), [1, 2, 3, 4]);
+});
+
+test('one that takes the place of another is read by whoever read that one', async (t) => {
+  const at = place(t);
+  writeFileSync(at, 'before');
+  chmodSync(at, 0o640);
+  await writeWhole(at, 'after');
+  assert.equal(statSync(at).mode & 0o777, 0o640);
+  chmodSync(at, 0o664);
+  writeWholeSync(at, 'again');
+  assert.deepEqual([statSync(at).mode & 0o777, readFileSync(at, 'utf8')], [0o664, 'again']);
 });
 
 test('a seed is made once, and for its owner alone', async (t) => {
