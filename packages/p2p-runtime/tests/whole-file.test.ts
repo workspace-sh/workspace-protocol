@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -202,3 +202,37 @@ test('something was erased in a folder: nothing kept of a table there can bring 
   settleKept(rows);
   assert.deepEqual([clearKept(folder, '.table'), readdirSync(kept)], [[], []]);
 });
+
+for (const [how, write] of [['writeWhole', writeWhole], ['writeWholeSync', async (path: string, data: string) => writeWholeSync(path, data)]] as const)
+  test(`${how}: a file keeps its other names, a link stays one, and what nobody may write isn’t written`, async (t) => {
+    const at = place(t);
+    const dir = join(at, '..');
+    const kept = join(dir, 'kept');
+    keepOldIn(kept);
+    writeFileSync(at, 'old', { mode: 0o640 });
+
+    linkSync(at, join(dir, 'other name'));
+    await write(at, 'new to both');
+    assert.deepEqual([readFileSync(join(dir, 'other name'), 'utf8'), statSync(at).nlink, statSync(at).mode & 0o777], ['new to both', 2, 0o640]);
+    rmSync(join(dir, 'other name'));
+
+    // Through a link to a link, in another folder: written beside what it leads to, not beside the link.
+    mkdirSync(join(dir, 'elsewhere'));
+    symlinkSync('../record.json', join(dir, 'elsewhere', 'first'));
+    symlinkSync('first', join(dir, 'elsewhere', 'second'));
+    chmodSync(join(dir, 'elsewhere'), 0o555);
+    await write(join(dir, 'elsewhere', 'second'), 'through it');
+    chmodSync(join(dir, 'elsewhere'), 0o755);
+    assert.deepEqual([readFileSync(at, 'utf8'), statSync(at).mode & 0o777, readlinkSync(join(dir, 'elsewhere', 'second'))], ['through it', 0o640, 'first']);
+
+    // To nothing yet.
+    symlinkSync('made.json', join(dir, 'to none'));
+    await write(join(dir, 'to none'), 'made');
+    assert.ok(lstatSync(join(dir, 'to none')).isSymbolicLink());
+    assert.equal(readFileSync(join(dir, 'made.json'), 'utf8'), 'made');
+
+    chmodSync(at, 0o440);
+    await assert.rejects(write(at, 'no'), { code: 'EACCES' });
+    assert.deepEqual([readFileSync(at, 'utf8'), statSync(at).mode & 0o777], ['through it', 0o440]);
+    assert.deepEqual([readdirSync(dir).sort(), existsSync(kept) ? readdirSync(kept) : []], [['elsewhere', 'kept', 'made.json', 'record.json', 'to none'], []]);
+  });

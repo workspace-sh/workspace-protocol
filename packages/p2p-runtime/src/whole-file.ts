@@ -11,11 +11,15 @@
 // done (`keepOldIn`). Only what would cut it short there too refuses it: no
 // room, or a failing disk.
 //
+// A person's own files are written by it as well, and one can have more to it
+// than its content: other names, a link that leads to it, another owner,
+// nobody allowed to write it. None of that is lost to a save (`theOneThere`).
+//
 // The builtins are imported unprefixed so this package's `imports` map can
 // send them to Bare's.
 
-import { closeSync, fchmodSync, fsyncSync, ftruncateSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'fs';
-import { link, mkdir, open, rename, stat, unlink } from 'fs/promises';
+import { closeSync, fchmodSync, fsyncSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'fs';
+import { link, mkdir, open, rename, unlink } from 'fs/promises';
 import b4a from 'b4a';
 
 export interface WholeOptions {
@@ -70,15 +74,39 @@ export function writeWhole(path: string, data: string | Uint8Array, options: Who
   return done;
 }
 
-async function replace(path: string, bytes: Uint8Array, { mode, fresh = false, folder = false }: WholeOptions): Promise<void> {
-  const temporary = beside(path);
-  if (folder) await mkdir(path.slice(0, path.lastIndexOf('/')), { recursive: true });
+/**
+ * The file a write to `path` is for. `path` can be a link, which stays one:
+ * what it leads to is written. `stays`: another can't take its place, as that
+ * would part it from its other names, give it another owner, or write what
+ * nobody may.
+ */
+function theOneThere(path: string): { at: string; mode: number | null; stays: boolean } {
+  let at: string;
   try {
-    const now = mode === undefined && !fresh ? await stat(path).catch(() => null) : null;
+    at = realpathSync(path) as string;
+  } catch (error) {
+    if (codeOf(error) !== 'ENOENT') throw error;
+    return { at: path, mode: null, stays: isLink(path) };
+  }
+  const now = statSync(at);
+  const me = (globalThis as { process?: { getuid?: () => number } }).process?.getuid?.();
+  const stays = !now.isFile() || now.nlink > 1 || (me !== undefined && now.uid !== me) || (now.mode & 0o200) === 0;
+  return { at, mode: now.mode & 0o777, stays };
+}
+/** One of an app's own, which says who may read it, is replaced whatever is there. */
+const placeFor = (path: string, { mode, fresh }: WholeOptions): ReturnType<typeof theOneThere> => (fresh || mode !== undefined ? { at: path, mode: null, stays: false } : theOneThere(path));
+
+async function replace(named: string, bytes: Uint8Array, options: WholeOptions): Promise<void> {
+  const { mode, fresh = false, folder = false } = options;
+  if (folder) await mkdir(named.slice(0, named.lastIndexOf('/')), { recursive: true });
+  const { at: path, mode: now, stays } = placeFor(named, options);
+  if (stays) return writeWhereItIs(path, bytes, undefined, named);
+  const temporary = beside(path);
+  try {
     const file = await open(temporary, 'wx', mode ?? 0o666);
     try {
       // A stick or a server that keeps no such thing has none to pass on.
-      if (now?.isFile()) await file.chmod(now.mode & 0o777).catch(() => {});
+      if (now !== null) await file.chmod(now).catch(() => {});
       for (let at = 0; at < bytes.byteLength; ) at += (await file.write(bytes, at, bytes.byteLength - at, at)).bytesWritten;
       await file.sync().catch(unlessNoFlush);
     } finally {
@@ -88,29 +116,21 @@ async function replace(path: string, bytes: Uint8Array, { mode, fresh = false, f
     else await link(temporary, path).catch(() => claim(temporary, path, mode));
   } catch (error) {
     if (fresh || wouldCutShort(error)) throw error;
-    writeWhereItIs(path, bytes, mode);
+    writeWhereItIs(path, bytes, mode, named);
   } finally {
     await unlink(temporary).catch(() => {});
   }
   letGo(path);
 }
 
-/** Who may read the file there, or null where there is none. */
-function modeNow(path: string): number | null {
-  try {
-    const now = statSync(path);
-    return now.isFile() ? now.mode & 0o777 : null;
-  } catch {
-    return null;
-  }
-}
-
 /** The same, before it returns: for what is kept where nothing can wait. */
-export function writeWholeSync(path: string, data: string | Uint8Array, { mode, fresh = false }: Omit<WholeOptions, 'folder'> = {}): void {
+export function writeWholeSync(named: string, data: string | Uint8Array, options: Omit<WholeOptions, 'folder'> = {}): void {
+  const { mode, fresh = false } = options;
   const bytes = bytesOf(data);
+  const { at: path, mode: now, stays } = placeFor(named, options);
+  if (stays) return writeWhereItIs(path, bytes, undefined, named);
   const temporary = beside(path);
   try {
-    const now = mode === undefined && !fresh ? modeNow(path) : null;
     const file = openSync(temporary, 'wx', mode ?? 0o666);
     try {
       if (now !== null) quietly(() => fchmodSync(file, now));
@@ -128,7 +148,7 @@ export function writeWholeSync(path: string, data: string | Uint8Array, { mode, 
       }
   } catch (error) {
     if (fresh || wouldCutShort(error)) throw error;
-    writeWhereItIs(path, bytes, mode);
+    writeWhereItIs(path, bytes, mode, named);
   } finally {
     quietly(() => unlinkSync(temporary));
   }
@@ -151,6 +171,13 @@ const quietly = (step: () => void): void => {
     step();
   } catch {
     // Not there, or not something this disk does.
+  }
+};
+const isLink = (path: string): boolean => {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
   }
 };
 const codeOf = (error: unknown): string => String((error as { code?: unknown } | null)?.code);
@@ -184,12 +211,13 @@ export function writeWhereItIs(path: string, data: string | Uint8Array, mode?: n
     file = openSync(path, 'r+');
   } catch (error) {
     if (codeOf(error) !== 'ENOENT') throw error;
-    // None there: made, and not left part written.
-    file = openSync(path, 'wx', mode ?? 0o666);
+    // None there: made, and not left part written. A link to none stays, and what it names is made.
+    const link = isLink(path);
+    file = openSync(path, link ? 'w' : 'wx', mode ?? 0o666);
     try {
       fill(file, now, new Uint8Array(0));
     } catch (failed) {
-      quietly(() => unlinkSync(path));
+      quietly(() => unlinkSync(link ? (realpathSync(path) as string) : path));
       throw failed;
     }
     return;
