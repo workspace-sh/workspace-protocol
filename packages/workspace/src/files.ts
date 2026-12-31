@@ -692,6 +692,10 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
 
   // What the log has dropped, now that nothing wants its content.
   for (const [path, id] of leftovers) {
+    // Changed here since it was read, while this waited for others: the next pass takes it as the edit it is.
+    const known = host.hashes.get(path);
+    const now = await stat(placeOf(path)).catch(() => null);
+    if (now !== null && known !== undefined && (now.size !== known.size || now.mtimeMs !== known.mtimeMs)) continue;
     // Deleted, and not moved: this may be the last copy anyone has. It's the app's to take away, and until it has, each
     // pass says so. One that was erased goes for good. What a single-file table is unpacked to is no file of the person's.
     const erased = input.erasedIn?.some((table) => path.startsWith(`${table}/`));

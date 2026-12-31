@@ -567,3 +567,21 @@ test('one deleted elsewhere is the app’s to take away, where it does that; one
   const back = await syncWorkingFiles(h, input);
   assert.deepEqual([back.toDiscard, back.added.map(f => f.path)], [[], ['A.assets/gone.jpg']]);
 });
+
+test('one deleted elsewhere and changed here while the pass waited for another stays, and is taken in', async () => {
+  const changedMeanwhile = () => writeFileSync(join(h.folder, 'gone.jpg'), 'changed here');
+  const base = host(new Map([[refOf('slow').id, bytes('slow')]]));
+  const h = {...base, readChunks: async function* (r: BlobRef) { changedMeanwhile(); yield* base.readChunks(r); }};
+  writeFileSync(join(h.folder, 'gone.jpg'), 'gone');
+  const input = {live: [{path: 'slow.jpg', ref: refOf('slow')}], seen: {'gone.jpg': [refOf('gone').id], 'slow.jpg': [refOf('slow').id]}, textExtensions: TEXT};
+  for (const discards of [true, false]) {
+    rmSync(join(h.folder, 'slow.jpg'), {force: true});
+    h.memory = newFileMemory(null);
+    h.hashes.clear();
+    writeFileSync(join(h.folder, 'gone.jpg'), 'gone');
+    const r = await syncWorkingFiles({...h, canWrite: false}, {...input, discards});
+    assert.deepEqual([r.fetched, r.toDiscard ?? [], r.removed], [1, [], 0]);
+    assert.equal(readFileSync(join(h.folder, 'gone.jpg'), 'utf8'), 'changed here');
+  }
+  assert.deepEqual((await syncWorkingFiles(h, {...input, discards: true})).added.map(f => f.path), ['gone.jpg']);
+});
