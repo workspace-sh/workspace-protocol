@@ -226,6 +226,15 @@ somebody's words, is in values.
 It holds nothing of what was erased: not what it was, how long, or which fields
 were filled in.
 
+A table made of another, because edits to that couldn't be saved in it, says so
+in the application's entry that makes it: `copyOf`, with the `path` of the other
+and how many tables at that path had been erased whole `after` which it was
+made. It held all that the other did, so when the other is erased whole it goes
+too: whoever edits it ends its values and deletes it with `whole` and `with`,
+the other's path, and every device removes it for good, as it does the table
+itself. That counts only for a table whose own entry has said it is a copy of
+that one; otherwise it is a delete like any other.
+
 **Who may**, by the log, the same on every device:
 
 | Who | What |
