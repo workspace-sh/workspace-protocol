@@ -378,7 +378,7 @@ fn is_there(now: &str, at: &Range<usize>, comment: &str) -> bool {
             Comment::LineStart(inner) => (false, inner),
             _ => return None,
         };
-        Some((opens, Head::read(inner).ok()?.id)).filter(|_| !body.contains("<!--"))
+        (!body.contains("<!--")).then_some((opens, Head::read(inner).ok()?.id))
     };
     let Some(from) = now[..at.end].rfind("<!--") else {
         return false;
