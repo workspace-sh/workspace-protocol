@@ -175,8 +175,9 @@ function flush(file: number): void {
  * one that can't be replaced, or shouldn't be (its other names would keep the
  * old one). Its old content is put back if that fails, and at the next start if
  * the app ends part way (`keepOldIn`). It blocks, and is rarely needed.
+ * `asked`: the name it was written by, where that's a link to it.
  */
-export function writeWhereItIs(path: string, data: string | Uint8Array, mode?: number): void {
+export function writeWhereItIs(path: string, data: string | Uint8Array, mode?: number, asked = path): void {
   const now = bytesOf(data);
   let file: number;
   try {
@@ -199,7 +200,7 @@ export function writeWhereItIs(path: string, data: string | Uint8Array, mode?: n
     // Cut short before, and not put back yet: what it was then is what's worth keeping.
     putBack(nameFor(path));
     was = new Uint8Array(readFileSync(path));
-    kept = keep(path, was, now);
+    kept = keep(path, asked, was, now);
   } catch (error) {
     closeSync(file);
     throw error;
@@ -281,13 +282,13 @@ const files = (name: string) => ({ was: `${keptIn}/${name}.was`, now: `${keptIn}
 const processId = (): number => (globalThis as { process?: { pid?: number } }).process?.pid ?? 0;
 
 /** Whether it could be. With no room for it here, it's still put back should the write itself fail. */
-function keep(path: string, was: Uint8Array, now: Uint8Array): boolean {
+function keep(path: string, asked: string, was: Uint8Array, now: Uint8Array): boolean {
   if (keptIn === null) return false;
   const name = nameFor(path);
   const at = files(name);
   try {
     mkdirSync(keptIn, { recursive: true, mode: 0o700 });
-    const place = bytesOf(JSON.stringify({ path, by: processId() }));
+    const place = bytesOf(JSON.stringify({ path, asked, by: processId() }));
     for (const [to, data] of [[at.was, was], [at.now, now], [at.part, place]] as const) fill(openSync(to, 'w', 0o600), data, new Uint8Array(0));
     writing.add(name);
     renameSync(at.part, at.place);
@@ -339,9 +340,64 @@ function putBack(name: string): void {
     if (codeOf(error) === 'ENOENT' && existing(kept.path.slice(0, kept.path.lastIndexOf('/')))) drop(name);
     return;
   }
+  // Something in it was erased while it was away: only that it was cut short is known.
+  if (!existing(at.was)) return;
   const was = readFileSync(at.was);
   // As it was, or all there. Or written since by something else, whose it is now.
   if (b4a.equals(there, was) || !isPart(there, readFileSync(at.now), was) || restore(kept.path, was)) drop(name);
+}
+
+/** A file that was cut short and isn't whole again: it isn't here (`away`), couldn't be put back (`torn`), or is being written now (`busy`). */
+export interface StillKept {
+  path: string;
+  state: 'away' | 'torn' | 'busy';
+}
+
+function keptNow(): { name: string; path: string; asked: string; by: number }[] {
+  if (keptIn === null) return [];
+  let names: string[] = [];
+  quietly(() => (names = readdirSync(keptIn!) as string[]));
+  return names.flatMap((file) => {
+    if (!file.endsWith('.json')) return [];
+    try {
+      return [{ name: file.slice(0, -5), ...(JSON.parse(b4a.toString(readFileSync(`${keptIn}/${file}`), 'utf8')) as { path: string; asked: string; by: number }) }];
+    } catch {
+      // Whole again since it was listed.
+      return [];
+    }
+  });
+}
+
+/**
+ * Something in `folder` was erased, so nothing kept may bring it back. A file
+ * that is here is put back as it was, for what was erased to be taken out of
+ * it, and nothing of it is kept. One in something named `…ending` that isn't
+ * here, or can't be put back, loses what was kept of it, and only that it was
+ * cut short stays known, until it's written whole or `settleKept`: those are
+ * given.
+ */
+export function clearKept(folder: string, ending: string): StillKept[] {
+  const left: StillKept[] = [];
+  for (const { name, path, asked, by } of keptNow()) {
+    const mine = [asked, path].find((p) => p === folder || p.startsWith(`${folder}/`));
+    if (mine === undefined) continue;
+    const held = mine.toLowerCase().split('/').some((part) => part.endsWith(ending));
+    if (writing.has(name) || isRunning(by)) {
+      if (held) left.push({ path: mine, state: 'busy' });
+      continue;
+    }
+    quietly(() => putBack(name));
+    const at = files(name);
+    if (!held || !existing(at.place)) continue;
+    for (const file of [at.was, at.now]) if (existing(file)) unlinkSync(file);
+    left.push({ path: mine, state: existing(path) ? 'torn' : 'away' });
+  }
+  return left;
+}
+
+/** The file at `path`, which was cut short, is whole again by other means. */
+export function settleKept(path: string): void {
+  for (const kept of keptNow()) if ((kept.asked === path || kept.path === path) && !writing.has(kept.name) && !isRunning(kept.by)) drop(kept.name);
 }
 
 /** Whether `there` is what a write of `now` over `was`, cut short, leaves: each byte one's or the other's, or not written yet; and not all of it. */

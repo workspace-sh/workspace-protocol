@@ -11,11 +11,16 @@
 // `none` for no DHT, or `host:port[,…]` for a private one (./bootstrap.ts).
 // WORKSPACE_RELAYS chooses the relays: unset for Workspace's own (none on a
 // private DHT), `none` for no relay, or a comma-separated list of wss:// URLs
-// (../relays.ts).
+// (../relays.ts). WORKSPACE_BEING_WRITTEN names a private folder of the app's own
+// (whole-file.ts, `keepOldIn`).
 
 import { BOOTSTRAP_ENV, parseBootstrap } from './bootstrap.ts';
 import { WorkspaceChild, type StartSharing } from './child.ts';
 import { RELAYS_ENV, parseRelays } from '../relays.ts';
+import { keepOldIn } from '@workspace.sh/p2p-runtime/whole-file';
+
+// Where the app keeps what a file held while it's written where it is, for a workspace's own files too.
+if (process.env.WORKSPACE_BEING_WRITTEN) keepOldIn(process.env.WORKSPACE_BEING_WRITTEN);
 
 const bootstrap = parseBootstrap(process.env[BOOTSTRAP_ENV]);
 if (bootstrap !== undefined) {

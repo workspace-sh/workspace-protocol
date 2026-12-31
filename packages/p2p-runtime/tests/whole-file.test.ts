@@ -3,11 +3,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { inTurnFor, keepOldIn, UNFINISHED_PREFIX, writeWhole, writeWholeSync } from '../src/whole-file.ts';
+import { clearKept, inTurnFor, keepOldIn, settleKept, UNFINISHED_PREFIX, writeWhole, writeWholeSync } from '../src/whole-file.ts';
 
 function place(t: { after: (f: () => void) => void }): string {
   const dir = mkdtempSync(join(tmpdir(), 'whole-file-'));
@@ -169,4 +169,36 @@ test('what was cut short is put back, and never what something else has written 
   assert.deepEqual(cut('THE NEW one, LON'), ['the old one', 0]);
   assert.deepEqual(cut('THE NEW ONE, LONGER'), ['THE NEW ONE, LONGER', 0]);
   assert.deepEqual(cut('their own words'), ['their own words', 0]);
+});
+
+test('something was erased in a folder: nothing kept of a table there can bring it back', (t) => {
+  const root = join(place(t), '..');
+  const [kept, folder] = [join(root, 'kept'), join(root, 'folder')];
+  mkdirSync(kept);
+  mkdirSync(join(folder, 'People.table'), { recursive: true });
+  const [rows, doc] = [join(folder, 'People.table', 'rows.ndjson'), join(folder, 'Trip.md')];
+  const cut = (name: string, at: string, by = 0) => {
+    writeFileSync(at, 'THE NEW one');
+    for (const [end, text] of [['was', 'the old one'], ['now', 'THE NEW ONE'], ['json', JSON.stringify({ path: at, asked: at, by })]]) writeFileSync(join(kept, `${name}.${end}`), text!);
+  };
+  keepOldIn(kept);
+  cut('a', rows);
+  assert.deepEqual([clearKept(join(root, 'fold'), '.table'), readdirSync(kept).length], [[], 3], 'another folder’s');
+  assert.deepEqual([clearKept(folder, '.table'), readFileSync(rows, 'utf8'), readdirSync(kept)], [[], 'the old one', []], 'here: put back');
+  // Another process that runs is writing it.
+  cut('a', rows, process.ppid);
+  assert.deepEqual([clearKept(folder, '.table'), readdirSync(kept).length], [[{ path: rows, state: 'busy' }], 3]);
+  cut('a', rows);
+  cut('b', doc);
+  renameSync(folder, `${folder}-away`);
+  assert.deepEqual(clearKept(folder, '.table'), [{ path: rows, state: 'away' }]);
+  assert.deepEqual(readdirSync(kept).sort(), ['a.json', 'b.json', 'b.now', 'b.was'], 'the document’s waits as it was');
+  renameSync(`${folder}-away`, folder);
+  keepOldIn(kept);
+  assert.deepEqual([readFileSync(rows, 'utf8'), readFileSync(doc, 'utf8')], ['THE NEW one', 'the old one']);
+  assert.deepEqual(clearKept(folder, '.table'), [{ path: rows, state: 'torn' }]);
+  // Written whole, or said to be.
+  cut('a', rows);
+  settleKept(rows);
+  assert.deepEqual([clearKept(folder, '.table'), readdirSync(kept)], [[], []]);
 });
