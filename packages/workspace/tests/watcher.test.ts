@@ -97,7 +97,8 @@ async function collect(
   } finally {
     stop();
   }
-  return seen;
+  // The last probe can be reported after it was forgotten, on a busy machine: it's never what a test asks about.
+  return seen.filter(c => c.path !== '__watch-probe.md');
 }
 
 /** Settle time for tests asserting that NOTHING is reported. */
@@ -500,4 +501,47 @@ test('a file created after watching starts is reported', async () => {
     assert.ok(hit, `no event for a newly created file; saw ${JSON.stringify(seen.map(s => s.path))}`);
     assert.equal(text(hit.bytes), 'Test file\n');
   });
+});
+
+test('a subfolder that can’t be read, there already or made later, stops nothing else being heard', { skip: process.getuid?.() === 0 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'ws-shut-'));
+  const shut = join(dir, 'shut');
+  const later = join(dir, 'later');
+  try {
+    await mkdir(join(shut, 'inside'), { recursive: true });
+    await mkdir(join(dir, 'notes', 'deep'), { recursive: true });
+    await chmod(shut, 0o000);
+    const saw = (path: string) => (all: WorkingTreeChange[]) => all.some(c => c.path === path);
+    const seen = await collect(dir, () => writeFile(join(dir, 'notes', 'deep', 'a.md'), 'one'), saw('notes/deep/a.md'));
+    assert.ok(saw('notes/deep/a.md')(seen));
+
+    // Made while it's watched, in a folder made while it's watched.
+    const made = await collect(dir, async () => {
+      await mkdir(join(later, 'more'), { recursive: true });
+      await writeFile(join(later, 'more', 'b.md'), 'two');
+    }, saw('later/more/b.md'));
+    assert.ok(saw('later/more/b.md')(made));
+
+    // Readable again, and one inside a folder that wasn't.
+    const opened = await collect(dir, async () => {
+      await chmod(shut, 0o755);
+      await new Promise(r => setTimeout(r, 200));
+      await writeFile(join(shut, 'inside', 'c.md'), 'three');
+    }, saw('shut/inside/c.md'));
+    assert.ok(saw('shut/inside/c.md')(opened));
+
+    // The whole tree could be watched as it began, and one that can't be read comes.
+    const after = await collect(dir, async () => {
+      await rename(shut, join(dir, 'gone'));
+      await mkdir(join(shut, 'x', 'y'), { recursive: true });
+      await chmod(join(shut, 'x'), 0o000);
+      await new Promise(r => setTimeout(r, 300));
+      await writeFile(join(dir, 'notes', 'deep', 'd.md'), 'four');
+    }, saw('notes/deep/d.md'));
+    assert.ok(saw('notes/deep/d.md')(after));
+  } finally {
+    await chmod(join(shut, 'x'), 0o755).catch(() => {});
+    await chmod(shut, 0o755).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
 });
