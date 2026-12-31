@@ -219,6 +219,10 @@ view, `erase`, and every device carries it out from there.
 | `waits` | A request that has to be approved. It erases nothing |
 | `everywhere` | Set as the log takes it: whoever wrote it may erase in every table of the workspace, so it holds wherever the same row is, as in a copy kept after a conflict |
 
+The application names the table by a digest of its name, as it does in its
+entries: whoever has the table tells which it is, and the name itself, which is
+somebody's words, is in values.
+
 It holds nothing of what was erased: not what it was, how long, or which fields
 were filled in.
 
@@ -293,7 +297,7 @@ application's (Workspace's `packages/core`, `tableValues.ts` and
 
 | In the log | In values |
 |---|---|
-| That a cell, a page, a row or a held answer changed, by the row's id, with the name of the change and those it had seen | What it changed to, and which field: one value each, so an answer is one for each question |
+| That a cell, a page, a row or a held answer changed, by the row's id and a digest of the name of the table it is in, with the name of the change and those it had seen | What it changed to, and which field: one value each, so an answer is one for each question |
 | How many changes are packed | An import, a paste, and every change to fields and views, many to a value |
 | That a form is published, to whom, when it closes, and whether it takes one answer each | What it is called, what it asks, and who is asking |
 | That there is an attachment | What it is called, in one value, and its content in the next |
@@ -312,9 +316,13 @@ application's (Workspace's `packages/core`, `tableValues.ts` and
   to them again, whole, in entries that say how many they stand for. Whoever has
   those passes the new ones over.
 
-Still in the log: the table's path and the names of its tables, its title and
-description (its manifest, by which a device lists it before it has its files),
-the ids of rows, and who changed what when.
+Still in the log: the table's path, with an empty document at its manifest's by
+which a device lists it before it has its files; digests of the names of its
+tables, the ids of its rows, fields, views and forms, and who changed what when.
+A digest says nothing by itself, and somebody who guesses the name can tell
+that they have. The path is the one thing in the log that somebody typed, and
+stays there: the application says so where a table is named, and where it is
+erased.
 
 ## What erasing doesn't reach
 
