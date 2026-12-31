@@ -75,6 +75,14 @@ The action itself is in a file beside the document
   a string as itself, a list of numbers or strings joined by `, `.
   Markdown's punctuation is escaped where it would mean something. A line
   break is a hard break, and a space in a heading or a table row.
+- **A shown value (`{:show …}`) is never written to the file,** even where
+  a person types in the page it's drawn on. The app holds the document as
+  it's saved, draws values over a copy (`apply` with `shown`), and turns an
+  edit of the copy back into an edit of the document (`unshown`): each
+  drawn place goes back to what the document has there, and the rest is as
+  it was typed. Deleting or copying a place whole is an edit like any
+  other. Typing inside a shown value changes nothing. An edit that leaves
+  only a scrap of one is refused, and the document is drawn again.
 
 ### Where the actions are
 
