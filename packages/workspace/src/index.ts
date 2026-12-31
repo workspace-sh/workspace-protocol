@@ -1614,6 +1614,11 @@ export class Workspace {
    * True if this device manages the workspace: it holds the root key, or an
    * Admin's or Manager's delegation (`/workspace`, `/workspace/manage`).
    */
+  /** Whether it keeps what a table holds where it can be erased (values.ts). False for one made before they were: nothing in a table can be recorded in it. */
+  get keepsValues(): boolean {
+    return this.values !== null;
+  }
+
   get isAdmin(): boolean {
     return this.root !== null || this.manages;
   }

@@ -627,6 +627,8 @@ export interface WsInfoResult {
   did: string;
   rootDid: string;
   isAdmin: boolean;
+  /** `Workspace.keepsValues`. */
+  keepsValues: boolean;
   /** Whether this device can append to the data log. False for an invited member. */
   writable: boolean;
   length: number;

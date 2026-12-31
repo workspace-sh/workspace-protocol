@@ -1421,6 +1421,7 @@ export class WorkspaceChild {
       did: ws.did,
       rootDid: ws.rootDid,
       isAdmin: ws.isAdmin,
+      keepsValues: ws.keepsValues,
       writable: ws.writable,
       length: ws.length,
     };

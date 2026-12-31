@@ -115,6 +115,7 @@ export class RemoteWorkspace {
   readonly rootDid: string;
   /** True if this handle can invite members: it holds the root key, or an Admin's or a Manager's grant. */
   readonly isAdmin: boolean;
+  readonly keepsValues: boolean;
 
   private transport: Transport;
   /**
@@ -148,6 +149,7 @@ export class RemoteWorkspace {
     this.did = info.did;
     this.rootDid = info.rootDid;
     this.isAdmin = info.isAdmin;
+    this.keepsValues = info.keepsValues;
     // A child that predates the field could always write, so absence is true.
     this._writable = info.writable !== false;
     this._length = info.length;
