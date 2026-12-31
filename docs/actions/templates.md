@@ -86,6 +86,8 @@ Any element may have an `:id`. A tap on it runs the action with that id as `:par
 - **The innermost wins:** a tap on an element inside another is told the inner
   one's id.
 - **A link inside a value is still a link,** and isn't a part.
+- **`:aria-label` says what a part is called** to a screen reader, where its
+  text doesn't ([Reference](./reference.md#what-a-part-is-called)).
 - **Written as HTML's own `id`,** on the element where HTML has it. A
   `:table` whose cells have an `:id`, `:width`, `:height`, `:valign`,
   `:colspan` or `:rowspan` is written as an HTML table, since a Markdown one
