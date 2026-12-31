@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { keyPairFromSeed } from '@workspace.sh/p2p-runtime';
 
 import { appendManaging, signedOrSelf } from '../src/base.ts';
-import { askToErase, ERASE, type EraseReason } from '../src/erase.ts';
+import { ANSWER_DAYS, askToErase, ERASE, type EraseReason } from '../src/erase.ts';
 import { answerIdOf } from '../src/share/answer.ts';
 import { filesHolding, how, meet, team, text, until, type Device } from './helpers-values.ts';
 
@@ -201,4 +201,26 @@ test('what other devices wrote last is told from what this one did, the newest f
   assert.deepEqual(await read(owner, 9), ['{"by":"ed","n":2}', '{"by":"ed","n":1}']);
   assert.deepEqual(await read(ed, 9), ['{"by":"owner"}']);
   assert.equal((await owner.ws.lastFromOthers(1)).length, 1);
+});
+
+test('an answer is given another last day by whoever may erase it, and by nobody else, whatever they put in the log', async (t) => {
+  const { owner, join } = await team(t);
+  const mel = await join('mel', 'manager');
+  const ed = await join('ed', 'editor');
+  for (const d of [mel, ed]) meet(owner, d);
+  for (const d of [mel, ed]) await until('it to write', () => d.ws.writable);
+  await mel.ws.setAnswerDays(TABLE, [{ row: ROW, until: '2027-01-04' }, { row: 'other', longer: '2028-01-04' }]);
+  const days = async (d: Device) => (await d.ws.erasures())!.days;
+  const said = [{ path: TABLE, row: ROW, until: '2027-01-04' }, { path: TABLE, row: 'other', longer: '2028-01-04' }];
+  for (const d of [owner, mel, ed]) await until('it to be heard', async () => (await days(d)).length === 2);
+  for (const d of [owner, mel, ed]) assert.deepEqual(await days(d), said);
+  await assert.rejects(ed.ws.setAnswerDays(TABLE, [{ row: ROW, until: '2026-01-01' }]), /only someone who manages/);
+  // Written all the same: the log takes no notice of it.
+  const actor = await (ed.ws as any).actor();
+  const [record] = (await (owner.ws as any).formRecords()).filter((r: { t: string }) => r.t === 'answer-days');
+  const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, ANSWER_DAYS, { path: TABLE, sealed: record.sealed });
+  await appendManaging((ed.ws as any).base, { t: 'answer-days', ucan, ...(self ? { self } : {}) } as never);
+  await ed.ws.write(text('{"after":1}'), { paths: [TABLE] });
+  await until('what came after it', async () => (await owner.ws.lastFromOthers(5)).some((b) => new TextDecoder().decode(b) === '{"after":1}'));
+  for (const d of [owner, ed]) assert.deepEqual(await days(d), said);
 });

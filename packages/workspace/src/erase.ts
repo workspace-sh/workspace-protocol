@@ -12,6 +12,8 @@
 //   table, an answer to a form whose last day has passed (`expired`), or one
 //   whose sender asks for it (`asked`), with the sender's own signed request.
 //   A member erases an answer of their own directly, with no more than that.
+// - An answer's last day is fixed when it comes. A sooner one given to it since is erasing it, only later, and keeping it
+//   longer undoes a promise, so either is for whoever manages the path, and counts only as an `answer-days` record says.
 // - `apply` checks the rank. What is sealed it can't check, as it runs on
 //   devices that don't hold the key: those who open the record check that the
 //   request is the answer's sender's, and the application that the last day has
@@ -38,6 +40,8 @@ import { answerIdOf } from './share/answer.ts';
 export const ERASE = '/workspace/files/erase';
 /** Erase an answer one sent oneself. It reads nothing and edits nothing else. */
 export const ERASE_OWN = '/workspace/files/submit/erase';
+/** Give answers another last day: a sooner one is erasing them, only later. */
+export const ANSWER_DAYS = '/workspace/files/erase/days';
 /** Say that this device has carried some out. */
 export const ERASE_DONE = '/workspace/files/erase/done';
 
@@ -72,7 +76,9 @@ export type EraseRecord = {
   cid: string;
 };
 export type EraseDoneRecord = { t: 'erase-done'; of: string[]; by: Did; log: LogKey; cid: string };
-export type ErasureRecord = EraseRecord | EraseDoneRecord;
+/** Answers given another last day by whoever may erase them: which, and until when, sealed as an erasure is. */
+export type AnswerDaysRecord = { t: 'answer-days'; path: string; sealed: { under: KeyRef; box: string }; by: Did; cid: string };
+export type ErasureRecord = EraseRecord | EraseDoneRecord | AnswerDaysRecord;
 
 /** The most one record erases, and the longest box: more takes several. */
 export const MOST_ERASED = 400;
@@ -98,13 +104,26 @@ export function checkErase(a: Invoked, rank: number, wide: number, records: read
   if (rank < need) return null;
   const out = { t: 'erase' as const, path, reason: reason as EraseReason, at, ...(wide >= need ? { everywhere: true as const } : {}), ...(waits ? { waits: true as const } : {}), by: a.issuer, cid: a.cid };
   if (whole) return a.args.sealed === undefined ? { ...out, whole: true } : null;
-  const s = a.args.sealed;
+  const sealed = checkSealed(a.args.sealed, path, records);
+  return sealed === null ? null : { ...out, sealed };
+}
+
+/** What a record holds sealed, under a key the log has for that path. */
+function checkSealed(s: unknown, path: string, records: readonly SystemRecord[]): { under: KeyRef; box: string } | null {
   if (typeof s !== 'object' || s === null) return null;
   const { box } = s as Record<string, unknown>;
   const under = readKeyRef((s as Record<string, unknown>).under);
   if (under === null || !scopeCovers(under.scope, path) || typeof box !== 'string' || box.length === 0 || box.length > MAX_BOX) return null;
   if (!records.some((r) => r.t === 'key' && r.id === under.id && r.epoch === under.epoch)) return null;
-  return { ...out, sealed: { under, box } };
+  return { under, box };
+}
+
+/** An `answer-days` record: from whoever may erase from the table by choice, as `rank`, theirs on the path, says. */
+export function checkAnswerDays(a: Invoked, rank: number, records: readonly SystemRecord[], ranks: { manager: number }): AnswerDaysRecord | null {
+  const { path } = a.args;
+  if (!isTablePath(path) || rank < ranks.manager) return null;
+  const sealed = checkSealed(a.args.sealed, path, records);
+  return sealed === null ? null : { t: 'answer-days', path, sealed, by: a.issuer, cid: a.cid };
 }
 
 /** The same, from the member who sent the answer it erases: whatever they may do in the workspace now, while they are in it. */
@@ -130,6 +149,42 @@ export function checkEraseDone(a: Invoked, member: boolean, log: LogKey, records
   }
   const mine = [...new Set(of)].filter((c) => left.has(c));
   return mine.length === 0 ? null : { t: 'erase-done', of: mine, by: a.issuer, log, cid: a.cid };
+}
+
+/** An answer's other last day (YYYY-MM-DD): a sooner one than its sender was promised, or a later one it's kept to. */
+export interface AnswerDays {
+  row: string;
+  until?: string;
+  longer?: string;
+}
+
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+export function sealAnswerDays(days: readonly AnswerDays[], under: { ref: KeyRef; key: Uint8Array }): AnswerDaysRecord['sealed'] {
+  if (days.length === 0 || days.length > MOST_ERASED) throw new Error(`one record is of one to ${MOST_ERASED} answers`);
+  const text = JSON.stringify({ days: days.map(({ row, until, longer }) => [row, until ?? null, longer ?? null]) });
+  return { under: under.ref, box: b4a.toString(seal(b4a.from(text), under.key), 'base64') };
+}
+
+/** Every answer given another last day that this device can read of, in the log's order, with the table's path then. */
+export function answerDaysIn(records: readonly SystemRecord[], ring: Keyring): Array<AnswerDays & { path: string }> {
+  const out: Array<AnswerDays & { path: string }> = [];
+  for (const r of records as readonly (SystemRecord | ErasureRecord)[]) {
+    if (r.t !== 'answer-days') continue;
+    const key = ring.get(r.sealed.under) ?? ring.named(r.sealed.under.id);
+    if (key === null) continue;
+    try {
+      const { days } = JSON.parse(b4a.toString(open(b4a.from(r.sealed.box, 'base64'), key))) as { days?: unknown };
+      if (!Array.isArray(days) || days.length > MOST_ERASED) continue;
+      for (const [row, until, longer] of days as unknown[][]) {
+        const isDay = (v: unknown): v is string => typeof v === 'string' && DAY.test(v);
+        if (isWord(row)) out.push({ path: r.path, row, ...(isDay(until) ? { until } : {}), ...(isDay(longer) ? { longer } : {}) });
+      }
+    } catch {
+      // Not one of ours.
+    }
+  }
+  return out;
 }
 
 /** What a record erases, opened. */

@@ -247,6 +247,14 @@ day. Where only the device's own says so, as for somebody alone with one device,
 it asks whoever is there, naming the date it goes by. One whose clock is behind
 does nothing: another device will. Two that act at once do no harm.
 
+**An answer's last day** is fixed as it comes, by whoever takes it in. Giving it
+a sooner one afterwards is erasing it, only later, and keeping it longer undoes
+what its sender was promised, so both are for whoever manages the table. An
+`answer-days` record says which answers, and the day, sealed as an erasure is;
+`apply` checks the rank. Every device reads a change of an answer's last day in
+the table's own entries as nothing, unless a record says the same: one made by
+hand by somebody who only edits has no effect.
+
 The application keeps an answer longer only where its sender was told that it
 might be; the record of that is with the answer. A device that hadn't heard may
 have erased it first, and that stands.
@@ -267,6 +275,7 @@ removed meanwhile, may have been carried out by then.
 | `erase({path, reason, what, whole, waits, request}, entry)` | Writes the record, with the entry that ends the values |
 | `erasures(stamp)` | Every erasure this device can read, whether it stands, and whether this device has carried it out |
 | `eraseDone(names)` | Says that it has |
+| `setAnswerDays(path, days)` | Gives answers another last day. For whoever may erase there by choice |
 | `eraseSent(path, entry)` | Erases an answer this device's member sent |
 | `sentValues(entries)`, `sentBy(member)` | Where answers members sent are, and which a member sent by name: this device's own, with nobody named |
 | `lastFromOthers(n)` | The last entries other devices wrote: what day it is by somebody else's clock |

@@ -56,7 +56,7 @@ import {
   type Groups,
 } from './groups.ts';
 import { checkEntry as checkFormEntry, checkPublish as checkFormPublish, checkTaken as checkFormTaken, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormsRecord } from './forms.ts';
-import { checkErase, checkEraseDone, checkEraseOwn, ERASE, ERASE_DONE, ERASE_OWN, type ErasureRecord } from './erase.ts';
+import { ANSWER_DAYS, checkAnswerDays, checkErase, checkEraseDone, checkEraseOwn, ERASE, ERASE_DONE, ERASE_OWN, type ErasureRecord } from './erase.ts';
 import { formMeetOf } from './share/link.ts';
 import { isDid, isWorkspacePath, MAX_BOXES, pathPolicy, pathUnder, readBlock, readBoxes, readKeyRef, scopeCovers, type BlockHeader, type KeyBox, type KeyRecord, type KeyRef } from './keys.ts';
 
@@ -1096,7 +1096,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
           if (r === null) continue;
           if (node.optimistic) await host.ackWriter(node.from);
           await record(r);
-        } else if (v.t === 'erase' || v.t === 'erase-done') {
+        } else if (v.t === 'erase' || v.t === 'erase-done' || v.t === 'answer-days') {
           // Erasing (erase.ts): as with forms, the log says who may, so a device's own invocation will do.
           const invoked = async (cmd: string) => {
             const self = v.self === undefined ? null : await selfInvoked(v, cmd, rootDid);
@@ -1107,6 +1107,10 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
           if (v.t === 'erase-done') {
             const a = await invoked(ERASE_DONE);
             if (a !== null) r = checkEraseDone(a, owner || (state.members.has(a.issuer) && !state.removed.has(a.issuer) && !state.removed.has(state.via.get(a.issuer) ?? a.issuer)), node.from, records);
+          } else if (v.t === 'answer-days') {
+            const a = await invoked(ANSWER_DAYS);
+            const path = a?.args.path;
+            if (a !== null) r = checkAnswerDays(a, owner ? OWNER_RANK : typeof path === 'string' ? pathRank(state, rootDid, a.issuer, path) : -1, records, RANK);
           } else if (v.own === true) {
             const a = await invoked(ERASE_OWN);
             if (a !== null) r = checkEraseOwn(a, state, records);

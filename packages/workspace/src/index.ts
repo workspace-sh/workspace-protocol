@@ -64,7 +64,7 @@ import {
   type OpenedFormEntry,
   type PublishedForm,
 } from './forms.ts';
-import { ERASE, ERASE_DONE, ERASE_OWN, erasuresIn, isKeptBack, MOST_DONE, sealErased, type ErasedThing, type EraseReason, type Erasure, type Said } from './erase.ts';
+import { ANSWER_DAYS, answerDaysIn, ERASE, ERASE_DONE, ERASE_OWN, erasuresIn, isKeptBack, MOST_DONE, MOST_ERASED, sealAnswerDays, sealErased, type AnswerDays, type ErasedThing, type EraseReason, type Erasure, type Said } from './erase.ts';
 import { erasureProgress, LastMet, type ErasureProgress } from './erase-progress.ts';
 export type { PathHolder } from './access.ts';
 import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
@@ -191,7 +191,7 @@ import type { WsSyncResult } from './ipc/protocol.ts';
 // reach into `./requests.ts` directly to name their types.
 export { REQUEST_EXPIRY_MS, MAX_PENDING } from './requests.ts';
 export { ENTRY_ID as FORM_ENTRY_ID, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormSenders, type FormToSend, type OpenedFormEntry, type PublishedForm } from './forms.ts';
-export { askToErase, ERASE, ERASE_DONE, ERASE_OWN, isKeptBack, MOST_ERASED, type ErasedThing, type EraseReason, type Erasure } from './erase.ts';
+export { askToErase, ERASE, ERASE_DONE, ERASE_OWN, isKeptBack, MOST_ERASED, type AnswerDays, type ErasedThing, type EraseReason, type Erasure } from './erase.ts';
 export type { ErasureDevice, ErasureProgress } from './erase-progress.ts';
 export type { AskStage, PendingRequest, RequestEnded } from './requests.ts';
 
@@ -4191,6 +4191,24 @@ export class Workspace {
     return kept.cid;
   }
 
+  /**
+   * Give answers in the table at `path` another last day. From whoever may erase from it by choice: a sooner day given
+   * by anybody else, in the table's own changes, counts for nothing, and nor does a later one.
+   */
+  async setAnswerDays(path: string, days: readonly AnswerDays[]): Promise<void> {
+    if (!(await this.mayErase(path))) throw new Error(NOT_YOURS_TO_ERASE);
+    for (let i = 0; i < days.length; i += MOST_ERASED) {
+      const actor = await this.actor();
+      const under = await keyForWrite(actor, [path]);
+      this.ring = null;
+      if (under === null) throw new Error(NO_CONTENT_KEY_YET);
+      const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, ANSWER_DAYS, { path, sealed: sealAnswerDays(days.slice(i, i + MOST_ERASED), under) });
+      await appendManaging(this.base, { t: 'answer-days', ucan, ...(self ? { self } : {}) });
+    }
+    this.scheduleFlush();
+    await this.base.update();
+  }
+
   /** Erase an answer this device's member sent to a form published to members. Whoever they are now, it is theirs to erase. */
   async eraseSent(path: string, entry: string): Promise<void> {
     const actor = await this.actor();
@@ -4204,13 +4222,14 @@ export class Workspace {
   /** Each erasure's record as it was opened and checked, by its name. */
   private readonly erasuresOpened = new Map<string, Said>();
 
-  /** What was erased for good, as far as this device can read it. Null where `stamp`, from last time, is still the one: nothing has changed. */
-  async erasures(stamp?: string): Promise<{ stamp: string; erasures: Erasure[] } | null> {
+  /** What was erased for good, as far as this device can read it, and the answers given another last day. Null where `stamp`, from last time, is still the one: nothing has changed. */
+  async erasures(stamp?: string): Promise<{ stamp: string; erasures: Erasure[]; days: Array<AnswerDays & { path: string }> } | null> {
     const records = await this.formRecords();
     const ring = await this.keyring();
     const erasures = await erasuresIn(records, ring, this.rootDid, this.base.localWriterKey, this.erasuresOpened);
-    const now = b4a.toString(sha256(b4a.from(erasures.map((e) => `${e.cid}${e.done ? '+' : ''}`).join())), 'hex').slice(0, 32);
-    return now === stamp ? null : { stamp: now, erasures };
+    const days = answerDaysIn(records, ring);
+    const now = b4a.toString(sha256(b4a.from(`${erasures.map((e) => `${e.cid}${e.done ? '+' : ''}`).join()} ${days.length}`)), 'hex').slice(0, 32);
+    return now === stamp ? null : { stamp: now, erasures, days };
   }
 
   /**

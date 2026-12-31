@@ -21,7 +21,7 @@
 // The `Transport` type below is erased at compile time and never reaches the
 // bundler, so it can keep coming from the barrel.
 import type { NameParts, Role } from '../base.ts';
-import type { ErasedThing, EraseReason, Erasure } from '../erase.ts';
+import type { AnswerDays, ErasedThing, EraseReason, Erasure } from '../erase.ts';
 import type { ErasureProgress } from '../erase-progress.ts';
 import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
@@ -696,9 +696,14 @@ export class RemoteWorkspace {
   }
 
   /** What was erased for good, as far as this device can read it, with a stamp; null where `stamp`, from last time, is still the one. */
-  async erasures(stamp?: string): Promise<{ stamp: string; erasures: Erasure[] } | null> {
+  async erasures(stamp?: string): Promise<{ stamp: string; erasures: Erasure[]; days: Array<AnswerDays & { path: string }> } | null> {
     const now = (await this.rpc({ method: 'wsErase', handle: this.handle, op: 'list', ...(stamp === undefined ? {} : { stamp }) })) as WsEraseResult;
-    return now.erasures === undefined ? null : { stamp: now.stamp!, erasures: now.erasures };
+    return now.erasures === undefined ? null : { stamp: now.stamp!, erasures: now.erasures, days: now.days ?? [] };
+  }
+
+  /** Give answers another last day (Workspace.setAnswerDays): for whoever may erase from the table by choice. */
+  async setAnswerDays(path: string, days: readonly AnswerDays[]): Promise<void> {
+    await this.rpc({ method: 'wsErase', handle: this.handle, op: 'days', path, days: [...days] });
   }
 
   /** Say that this device has carried these out. */

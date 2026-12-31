@@ -960,7 +960,8 @@ export class WorkspaceChild {
         if (params.op === 'progress') return { ok: true, progress: await ws.erasureProgress() } satisfies WsEraseResult;
         if (params.op === 'others') return { ok: true, others: (await ws.lastFromOthers(need(params.count, 'how many'))).map(bytesToHex) } satisfies WsEraseResult;
         if (params.op === 'by') return { ok: true, by: await ws.sentBy(params.did as Did | undefined) } satisfies WsEraseResult;
-        if (params.op === 'done') await ws.eraseDone(need(params.ids, 'ids'));
+        if (params.op === 'days') await ws.setAnswerDays(need(params.path, 'a path'), need(params.days, 'days'));
+        else if (params.op === 'done') await ws.eraseDone(need(params.ids, 'ids'));
         else if (params.op === 'own') await ws.eraseSent(need(params.path, 'a path'), need(params.entry, 'an entry id'));
         else {
           const { path, reason, at, what, whole, waits, request, then } = params;
