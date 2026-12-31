@@ -27,6 +27,34 @@ writer's removal. Today a concurrent edit to one document is settled by the
 apps, whole-document: the later entry in the base's order takes the path, and
 the other is kept beside it as a conflict copy.
 
+### The same views on every device
+
+`apply` builds the workspace's views, the documents' log and the system's,
+from the entries every device holds. Its output must be the same on every
+device: the same records, in the same places, from the same entries. A device
+that writes a record another doesn't, or refuses an entry another takes, has a
+different workspace from then on, though both hold the same entries.
+
+So what `apply` writes and refuses is part of the workspace's format, not of
+the app's version. A change to either, a new system record, a new check, one
+taken away, needs a new `FORMAT_VERSION` (`packages/portable-bootstrap/src/index.ts`),
+and is had only by workspaces made after it. A change that leaves every output
+as it was (faster, tidier) needs none.
+
+The version is in the manifest, signed by the root, and never changes. It is
+checked before anything is applied:
+
+| The workspace's version | What a device does |
+|---|---|
+| Its own | Opens it |
+| Later | Refuses with `MADE_LATER`, from `readBundleFolder` on opening and `decodeWelcome` on joining: before the rest of the manifest is read, a runtime is made or a byte is written |
+| Earlier | `Workspace.open` refuses with `UNREADABLE_FORMAT`, before a runtime is made. Joining refuses with `MADE_EARLIER`, before a folder is. An app offers to make a new workspace from the old one's folder |
+
+The one exception is a person's own record of their devices, opened with
+`earlier: true`. It holds no tables, and `apply` must go on giving the same
+output for what it does hold. A change that would alter that can't rely on
+the exception.
+
 ## Forks: what cannot happen, and what can
 
 **A log cannot fork.** A Hypercore has exactly one writer by construction, and

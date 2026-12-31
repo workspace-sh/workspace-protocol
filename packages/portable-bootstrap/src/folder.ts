@@ -25,6 +25,7 @@ import {
   serialiseBundle,
   deserialiseBundle,
   type Bundle,
+  refuseLater,
   type SerialisedBundle,
 } from './index.ts';
 
@@ -87,13 +88,16 @@ export async function writeBundleFolder(
  *
  * Returns the in-memory Bundle ready for `consumeBundle`. Does not validate
  * the attestation — that's `consumeBundle`'s job. This function only handles
- * the filesystem layer.
+ * the filesystem layer. Throws `MADE_LATER` for one a later version made.
  */
 export async function readBundleFolder(workspaceDir: string): Promise<Bundle> {
   const metaDir = join(workspaceDir, META_DIR);
   const envelopesDir = join(metaDir, ENVELOPES_DIR);
 
   const manifestText = await readFile(join(metaDir, MANIFEST_FILE), 'utf8');
+  const manifest = JSON.parse(manifestText) as SerialisedBundle['manifest'];
+  // Before the files beside it, which a later version may write another way.
+  refuseLater(manifest);
   const attestationText = await readFile(join(metaDir, ATTESTATION_FILE), 'utf8');
 
   // Envelopes directory may be empty (light bundle with no pre-invited
@@ -115,7 +119,7 @@ export async function readBundleFolder(workspaceDir: string): Promise<Bundle> {
   }
 
   const serialised: SerialisedBundle = {
-    manifest: JSON.parse(manifestText) as SerialisedBundle['manifest'],
+    manifest,
     attestation: JSON.parse(attestationText) as SerialisedBundle['attestation'],
     envelopes,
   };

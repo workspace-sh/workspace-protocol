@@ -322,6 +322,8 @@ export type Params =
       identitySeedHex: Hex;
       /** The workspace's root seed, from the device that created it. Makes the handle an admin. */
       rootSeedHex?: Hex;
+      /** Also when an earlier version made it. See WorkspaceOpenOptions. */
+      earlier?: boolean;
       storage: string;
       bootstrap?: BootstrapNode[];
       /** Relays this device allows, in order; the child's own list when absent. */
@@ -390,6 +392,8 @@ export type Params =
       invite?: string;
       /** Ask into a copy of this workspace already in `folder`. See WorkspaceAskOptions. */
       again?: boolean;
+      /** Also when an earlier version made it. See WorkspaceOpenOptions. */
+      earlier?: boolean;
     }
   /** Stop the ask named `askId`. It fails with `JOIN_CANCELLED`. */
   | { method: 'wsAskCancel'; askId: string }
@@ -627,8 +631,6 @@ export interface WsInfoResult {
   did: string;
   rootDid: string;
   isAdmin: boolean;
-  /** `Workspace.keepsValues`. */
-  keepsValues: boolean;
   /** Whether this device can append to the data log. False for an invited member. */
   writable: boolean;
   length: number;

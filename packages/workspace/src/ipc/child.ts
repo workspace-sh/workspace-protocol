@@ -697,6 +697,7 @@ export class WorkspaceChild {
             storage: params.storage,
             identitySeed: hexToBytes(params.identitySeedHex),
             ...(params.rootSeedHex !== undefined ? { rootSeed: hexToBytes(params.rootSeedHex) } : {}),
+            ...(params.earlier === true ? { earlier: true } : {}),
             bootstrap: params.bootstrap ?? this.defaultBootstrap,
             relays: params.relays ?? this.relays,
             ...(this.relaySocket ? { relaySocket: this.relaySocket } : {}),
@@ -769,6 +770,7 @@ export class WorkspaceChild {
             ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
             ...(params.invite === undefined ? {} : { invite: decodeInvite(params.invite) }),
             ...(params.again === true ? { again: true } : {}),
+            ...(params.earlier === true ? { earlier: true } : {}),
             ...(askId !== undefined
               ? {
                   signal: controller.signal,
@@ -1421,7 +1423,6 @@ export class WorkspaceChild {
       did: ws.did,
       rootDid: ws.rootDid,
       isAdmin: ws.isAdmin,
-      keepsValues: ws.keepsValues,
       writable: ws.writable,
       length: ws.length,
     };

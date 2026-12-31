@@ -499,7 +499,7 @@ specific role.
 
 ```json
 {
-  "formatVersion": 1,
+  "formatVersion": 2,
   "workspaceId": "z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc",
   "createdAt": 1717200000,
   "rootDid": "did:key:z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc",
@@ -529,10 +529,14 @@ the root can name a different one.
 log, the creator's blob log, and the creator's values log
 ([`values.md`](./values.md)).
 
-`formatVersion` is 1. There is one format, the newest: before alpha,
-every app follows what is on `develop`, and no copy is refused for the
-number it carries. The number is still signed (§ attestation.json), so
-changing it after the root signed is refused like any other change.
+`formatVersion` is 2, and a workspace keeps the one it was made with. Every
+device in it must read its log alike, so a change to what `apply` writes or
+refuses takes a new number and new workspaces
+([`multi-writer.md`](../sync/multi-writer.md#the-same-views-on-every-device)).
+A device refuses any number but its own, later or earlier, before it
+applies or writes anything, and says which it is. The number is signed
+(§ attestation.json), so changing it after the root signed is refused like
+any other change.
 
 ### `attestation.json`
 
@@ -557,7 +561,7 @@ Format mirrors the `SignedAttestation` struct in
   "payload": {
     "workspaceId": "z6MkpKpf2nFiC5h9qDPgJrkBbYBaThkAEcVCgGuBHkXqK4Vc",
     "createdAt": 1717200000,
-    "formatVersion": 1,
+    "formatVersion": 2,
     "topicId": "af8757dc370b001d97d81bda285b80b147e6ca845967ce387e42ec54425209b9",
     "logs": { "data": "…", "keyDelivery": "…", "blobs": "…" }
   },
@@ -1032,11 +1036,11 @@ Explicit so future contributors don't quietly pick defaults:
    declaration live — in `manifest.json`, in a per-folder dotfile,
    both?
 5. ~~**Workspace identity vs root identity.**~~ **Resolved**: 1 workspace = 1 root identity in v1. The workspace's root pubkey IS the workspaceId at the URI layer; no separate identifier. Orgs with multiple workspaces create multiple `.workspace` folders, each with its own root keypair. See [`uri-scheme.md`](./uri-scheme.md) for the URI-side framing of this decision.
-6. **Workspace versioning, after alpha.** `manifest.json` carries a
-   `formatVersion`, 1 until alpha, with no compatibility rules: the
-   newest format is the only one. What warrants a new number once there
-   are users to keep compatible, and what an older reader does with a
-   newer workspace, is decided then.
+6. ~~**Workspace versioning.**~~ **Resolved**: a change to what `apply`
+   writes or refuses takes a new `formatVersion`, and a device opens only
+   its own ([`multi-writer.md`](../sync/multi-writer.md#the-same-views-on-every-device)).
+   There are no migrations: a new workspace is made from the old one's
+   folder.
 7. **Manifest content boundary.** What belongs in `manifest.json` vs
    separate files in `.workspace/`? Tension between "single
    authoritative file" and "separation of concerns."

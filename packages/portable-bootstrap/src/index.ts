@@ -80,11 +80,27 @@ export interface Manifest {
 }
 
 /**
- * The `.workspace/` format version this code writes. There is one format: the
- * newest. Before alpha no copy is ever refused for the number it carries, so a
- * folder written with an earlier number opens as any other.
+ * The version of a workspace this code makes, signed into its manifest and
+ * kept for as long as the workspace is. It says how every device in it reads
+ * its log: `workspaceApply` must give the same views on all of them, so a
+ * change to what that writes or refuses needs a new number here, and with it
+ * new workspaces (docs/sync/multi-writer.md § The same views on every device).
+ * One with a later number is refused before anything of it is read
+ * (`refuseLater`); one with an earlier number by `Workspace.open`.
+ *
+ * 2: what a table holds is kept where it can be erased, and a table's move is
+ * a record of its own.
  */
-export const FORMAT_VERSION = 1;
+export const FORMAT_VERSION = 2;
+
+/** Said of a workspace a later version made. Nothing of it is read past its number, and nothing is written. */
+export const MADE_LATER = 'this workspace was made by a later version of Workspace, so this one cannot open it';
+
+/** Throw `MADE_LATER` for a manifest a later version wrote: before the rest of it is read, whose shape this version can't know. */
+export function refuseLater(manifest: unknown): void {
+  const version = (manifest as { formatVersion?: unknown } | null | undefined)?.formatVersion;
+  if (typeof version === 'number' && version > FORMAT_VERSION) throw new Error(MADE_LATER);
+}
 
 const DID_KEY_PREFIX = 'did:key:';
 
@@ -471,7 +487,8 @@ export async function consumeBundle(
     );
   }
 
-  // Step 1: the manifest is the one the root signed.
+  // Step 1: a version this one reads, and the manifest the root signed.
+  refuseLater(bundle.manifest);
   verifyManifest(bundle.manifest, bundle.attestation);
 
   // Step 2: find envelope.

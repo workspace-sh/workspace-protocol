@@ -10,17 +10,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { didFromSeed, keyPairFromSeed, publicKeyFromDid, type CreateRuntimeOptions, type Log, type LogKey, type P2PRuntime, type Did } from '@workspace.sh/p2p-runtime';
+import { didFromSeed, keyPairFromSeed, publicKeyFromDid, signWorkspaceAttestation, type CreateRuntimeOptions, type Log, type LogKey, type P2PRuntime, type Did } from '@workspace.sh/p2p-runtime';
 import {
   consumeEnvelope,
   decodeGrant,
   decodeGrantIndex,
   deserialiseEnvelope,
   findGrant,
+  encodeWelcome,
+  FORMAT_VERSION,
   readBundleFolder,
   presentMembership,
   verifyMembership,
@@ -29,7 +31,7 @@ import {
 import { principalFromSeed, readChain, replayStore } from '@workspace.sh/ucan-boundary';
 
 import { fakeBases } from './fake-base.ts';
-import { JOIN_CANCELLED, NO_ACCESS, NO_MEMBER_ONLINE, NOT_FOUND, NOT_YET_A_WRITER, UNREADABLE_FORMAT, Workspace, rootDidFromLink, type JoinStage } from '../src/index.ts';
+import { JOIN_CANCELLED, MADE_EARLIER, MADE_LATER, NO_ACCESS, NO_MEMBER_ONLINE, NOT_FOUND, NOT_YET_A_WRITER, UNREADABLE_FORMAT, Workspace, rootDidFromLink, type JoinStage } from '../src/index.ts';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -1278,4 +1280,78 @@ test('open says a folder is in another format only when it is whole and its gran
   } finally {
     await rm(folder, { recursive: true, force: true });
   }
+});
+
+/** The bundle in `folder` as a version `by` numbers later or earlier would have signed it. */
+async function madeBy(folder: string, by: number) {
+  const bundle = await readBundleFolder(folder);
+  const manifest = { ...bundle.manifest, formatVersion: FORMAT_VERSION + by };
+  const { rootDid: _rootDid, ...payload } = manifest;
+  return { ...bundle, manifest, attestation: signWorkspaceAttestation(payload, keyPairFromSeed(ROOT_SEED).secretKey) };
+}
+
+/** Everything in `folder`, by path: what it holds, and when it was last written. */
+async function everythingIn(folder: string) {
+  const files = (await readdir(folder, { recursive: true, withFileTypes: true })).filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name)).sort();
+  return Promise.all(files.map(async (path) => [path, (await readFile(path)).toString('hex'), (await stat(path)).mtimeMs]));
+}
+
+test('a workspace a later version made isn’t opened: that is said, nothing is applied, and nothing is written', async () => {
+  const createRuntime = makeRuntimeFactory();
+  await withTmp(async (folder) => {
+    const made = await Workspace.create({ createRuntime, folder, storage: `${folder}-store`, rootSeed: ROOT_SEED });
+    await made.write(enc.encode('kept'));
+    await made.close();
+    await writeBundleFolder(await madeBy(folder, 1), folder);
+    const before = await everythingIn(join(folder, '..'));
+    let runtimes = 0;
+    const counted = async (opts: CreateRuntimeOptions) => (runtimes++, createRuntime(opts));
+    const open = () => Workspace.open({ createRuntime: counted, folder, storage: `${folder}-store`, identitySeed: ROOT_SEED, earlier: true });
+    await assert.rejects(open, (e: Error) => e.message === MADE_LATER);
+    // Its other files may be written in ways this version can't read: that isn't what is said.
+    const envelopes = join(folder, '.workspace', 'envelopes');
+    const [envelope] = await readdir(envelopes);
+    await rm(join(folder, '.workspace', 'attestation.json'));
+    await rm(join(envelopes, envelope!));
+    await assert.rejects(open, (e: Error) => e.message === MADE_LATER);
+    assert.equal(runtimes, 0, 'no runtime was made, so nothing was applied or sent');
+    const after = await everythingIn(join(folder, '..'));
+    assert.deepEqual(after, before.filter(([path]) => !/attestation\.json$|envelopes/.test(path as string)));
+  });
+});
+
+test('a workspace an earlier version made isn’t opened before anything is applied, but for a person’s own record', async () => {
+  const createRuntime = makeRuntimeFactory();
+  await withTmp(async (folder) => {
+    const made = await Workspace.create({ createRuntime, folder, rootSeed: ROOT_SEED });
+    await made.close();
+    await writeBundleFolder(await madeBy(folder, -1), folder);
+    let runtimes = 0;
+    const counted = async (opts: CreateRuntimeOptions) => (runtimes++, createRuntime(opts));
+    await assert.rejects(() => Workspace.open({ createRuntime: counted, folder, identitySeed: ROOT_SEED }), (e: Error) => e.message === UNREADABLE_FORMAT);
+    assert.equal(runtimes, 0);
+    await (await Workspace.open({ createRuntime: counted, folder, identitySeed: ROOT_SEED, earlier: true })).close();
+    assert.equal(runtimes, 1);
+  });
+});
+
+test('a device let into a workspace another version made says so, and makes no folder for it', async () => {
+  const createRuntime = makeRuntimeFactory();
+  await withTmp(async (folder) => {
+    const admin = await Workspace.create({ createRuntime, folder, rootSeed: ROOT_SEED });
+    await admin.invite(didFromSeed(BOB_SEED));
+    await admin.publishGrants();
+    for (const [by, said] of [[1, MADE_LATER], [-1, MADE_EARLIER]] as const) {
+      const { manifest, attestation } = await madeBy(folder, by);
+      // The member that lets it in, once it is connected.
+      const welcoming = async (opts: CreateRuntimeOptions) => {
+        const runtime = await createRuntime(opts);
+        return { ...runtime, joinTopic: async () => void opts.auth?.onWelcome?.(publicKeyFromDid(didFromSeed(ROOT_SEED)), encodeWelcome({ manifest, attestation })) } as unknown as P2PRuntime;
+      };
+      const join = Workspace.join({ createRuntime: welcoming, link: `workspace://v1/${admin.id}`, folder: `${folder}-bob`, identitySeed: BOB_SEED, timeoutMs: 3_000 });
+      await assert.rejects(join, (e: Error) => e.message === said);
+      await assert.rejects(stat(`${folder}-bob/.workspace`), { code: 'ENOENT' });
+    }
+    await admin.close();
+  });
 });

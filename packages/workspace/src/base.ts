@@ -653,6 +653,12 @@ const MAX_RECORD_BYTES = 1024 * 1024;
  * The workspace's `apply`. `baseKey` is read when a block is applied, never
  * before: a new base learns its key only once it exists. `rootDid` is the
  * workspace's root: every invocation a record carries must be about it.
+ *
+ * What it writes and what it refuses must be the same on every device: these
+ * are the workspace's views, and two devices that build them differently hold
+ * different workspaces. A change to either needs a new `FORMAT_VERSION`, so
+ * that no older app applies a workspace made with it, and this one applies
+ * none made before (docs/sync/multi-writer.md § The same views on every device).
  */
 export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
   return async (nodes, ownViews, ownHost) => {

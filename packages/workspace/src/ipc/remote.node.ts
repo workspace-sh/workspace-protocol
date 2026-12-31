@@ -41,6 +41,8 @@ export interface RemoteWorkspaceOpenOptions {
   identitySeed: Uint8Array;
   /** The workspace's root seed, on the device that created it: the handle is then an admin. */
   rootSeed?: Uint8Array;
+  /** Also when an earlier version made it: for a person's own record alone. See WorkspaceOpenOptions. */
+  earlier?: boolean;
   storage: string;
   bootstrap?: BootstrapNode[];
   nodeBin?: string;
@@ -74,6 +76,7 @@ export async function openWorkspace(opts: RemoteWorkspaceOpenOptions): Promise<R
     storage: opts.storage,
     identitySeedHex: bytesToHex(opts.identitySeed),
     rootSeedHex: opts.rootSeed ? bytesToHex(opts.rootSeed) : undefined,
+    ...(opts.earlier === true ? { earlier: true } : {}),
     bootstrap: opts.bootstrap,
   });
 }
@@ -149,6 +152,8 @@ export interface RemoteWorkspaceAskOptions {
   invite?: string;
   /** Ask into a copy of this workspace already in `folder`, keeping its documents. See WorkspaceAskOptions. */
   again?: boolean;
+  /** Also when an earlier version made it: for a person's own record alone. See WorkspaceOpenOptions. */
+  earlier?: boolean;
   storage: string;
   bootstrap?: BootstrapNode[];
   /** How long to wait for an admin to accept. Default: ten minutes. */
@@ -182,6 +187,7 @@ export async function askToJoinWorkspace(opts: RemoteWorkspaceAskOptions): Promi
       timeoutMs: opts.timeoutMs,
       ...(opts.invite === undefined ? {} : { invite: opts.invite }),
       ...(opts.again === true ? { again: true } : {}),
+      ...(opts.earlier === true ? { earlier: true } : {}),
     },
     {
       ...(opts.onStage ? { onStage: opts.onStage } : {}),

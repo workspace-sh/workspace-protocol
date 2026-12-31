@@ -171,6 +171,8 @@ import {
   type Manifest,
   type Revocation,
   type Welcome,
+  FORMAT_VERSION,
+  MADE_LATER,
   revocationHolds,
 } from '@workspace.sh/portable-bootstrap';
 import { RevokedMembers, type Removal } from './revoked.ts';
@@ -279,6 +281,12 @@ export interface WorkspaceOpenOptions {
    * that can invite. A seed for a different workspace is refused.
    */
   rootSeed?: Uint8Array;
+  /**
+   * Also when an earlier version made it. Only for a workspace holding nothing
+   * that version's `apply` and this one's read differently: a person's own
+   * record of their devices, which has no tables in it.
+   */
+  earlier?: boolean;
   /** Working-store path (app-private). Unset → the runtime's temp default. */
   storage?: string;
   bootstrap?: Bootstrap;
@@ -361,6 +369,12 @@ export interface WorkspaceAskOptions {
    * refused.
    */
   again?: boolean;
+  /**
+   * Also when an earlier version made it. Only for a workspace holding nothing
+   * that version's `apply` and this one's read differently: a person's own
+   * record of their devices, which has no tables in it.
+   */
+  earlier?: boolean;
   /** Working-store path (app-private). Unset → the runtime's temp default. */
   storage?: string;
   bootstrap?: Bootstrap;
@@ -493,6 +507,13 @@ export const NO_ADMIN_ONLINE =
  */
 export const UNREADABLE_FORMAT = 'this workspace was written by another version of Workspace, in a format this one cannot read';
 
+/**
+ * Said on joining a workspace an earlier version made, which is refused before
+ * its folder is made here: there is nothing of it on this device to keep.
+ */
+export const MADE_EARLIER = 'this workspace was made by an earlier version of Workspace, so this device cannot join it';
+
+export { MADE_LATER };
 export type { JoinStage } from './types.ts';
 
 /** How long `connecting` lasts before a join says it is waiting for a member. */
@@ -1614,11 +1635,6 @@ export class Workspace {
    * True if this device manages the workspace: it holds the root key, or an
    * Admin's or Manager's delegation (`/workspace`, `/workspace/manage`).
    */
-  /** Whether it keeps what a table holds where it can be erased (values.ts). False for one made before they were: nothing in a table can be recorded in it. */
-  get keepsValues(): boolean {
-    return this.values !== null;
-  }
-
   get isAdmin(): boolean {
     return this.root !== null || this.manages;
   }
@@ -1829,7 +1845,9 @@ export class Workspace {
   static async open(opts: WorkspaceOpenOptions): Promise<Workspace> {
     const bundle = await readBundleFolder(opts.folder);
     const manifest: Manifest = bundle.manifest;
-    if (!manifest.logs) {
+    // Before a runtime is made or anything is applied: this version's `apply`
+    // must not meet the log of a workspace made for another's.
+    if (!manifest.logs || (manifest.formatVersion < FORMAT_VERSION && opts.earlier !== true)) {
       throw new Error(UNREADABLE_FORMAT);
     }
 
@@ -2029,6 +2047,8 @@ export class Workspace {
     // `localProof` when a connection opens.
     let proof: Uint8Array = new Uint8Array(0);
     let welcomed: Welcome | null = null;
+    /** Set when the workspace this device is let into was made by a later version. */
+    let madeLater: Error | null = null;
     let welcome: Uint8Array | null = null;
     // Who the root has said is no longer a member. The gate closure below
     // reads this object, and the workspace fills it from the key delivery log
@@ -2058,6 +2078,7 @@ export class Workspace {
             welcomed = decodeWelcome(bytes, rootDid);
             rememberMet(runtime, opts.storage, workspaceId, from);
           } catch (e) {
+            if (e instanceof Error && e.message === MADE_LATER) madeLater = e;
             // eslint-disable-next-line no-console
             console.warn(`[workspace] refused a welcome: ${e instanceof Error ? e.message : String(e)}`);
           }
@@ -2092,6 +2113,7 @@ export class Workspace {
       let lookedAgainAt = Date.now();
       while (welcomed === null) {
         throwIfCancelled(signal);
+        if (madeLater !== null) throw madeLater as Error;
         if (Date.now() > memberDeadline) throw new Error(NO_MEMBER_ONLINE);
         if (!waiting && Date.now() - connectedAt > WAITING_AFTER_MS) {
           waiting = true;
@@ -2110,6 +2132,7 @@ export class Workspace {
       progress('opening');
       const { manifest, attestation } = welcomed as Welcome;
       if (!manifest.logs) throw new Error('the workspace this device was welcomed into names no logs');
+      if (manifest.formatVersion < FORMAT_VERSION) throw new Error(MADE_EARLIER);
       // From now on this device welcomes others as any member does.
       welcome = encodeWelcome({ manifest, attestation });
 
@@ -2193,6 +2216,8 @@ export class Workspace {
     // `join`'s own comment explains for its own `proof`.
     let proof: Uint8Array = new Uint8Array(0);
     let welcomed: Welcome | null = null;
+    /** Set when the workspace this device is let into was made by a later version. */
+    let madeLater: Error | null = null;
     let welcome: Uint8Array | null = null;
     let grantEnvelope: Envelope | null = null;
     // Read by the auth getter below on every new connection: true while this
@@ -2245,6 +2270,7 @@ export class Workspace {
             welcomed = decodeWelcome(bytes, rootDid);
             rememberMet(runtime, opts.storage, workspaceId, from);
           } catch (e) {
+            if (e instanceof Error && e.message === MADE_LATER) madeLater = e;
             // eslint-disable-next-line no-console
             console.warn(`[workspace] refused a welcome: ${e instanceof Error ? e.message : String(e)}`);
           }
@@ -2412,6 +2438,7 @@ export class Workspace {
       let lookedAgainAt = Date.now();
       while (welcomed === null) {
         throwIfCancelled(signal);
+        if (madeLater !== null) throw madeLater as Error;
         if (Date.now() > memberDeadline) throw new Error(NO_MEMBER_ONLINE);
         // Look again rather than wait on one lookup, for the same reason
         // `join` does (#505): a lookup that finds nobody is not proof that
@@ -2424,6 +2451,7 @@ export class Workspace {
       }
       const { manifest, attestation } = welcomed as Welcome;
       if (!manifest.logs) throw new Error('the workspace this device was welcomed into names no logs');
+      if (manifest.formatVersion < FORMAT_VERSION && opts.earlier !== true) throw new Error(MADE_EARLIER);
       welcome = encodeWelcome({ manifest, attestation });
 
       await writeBundleFolder({ manifest, attestation, envelopes: [envelope] }, opts.folder);

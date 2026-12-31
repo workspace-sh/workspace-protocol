@@ -17,6 +17,7 @@ import {
   serialiseBundle,
   deserialiseBundle,
   FORMAT_VERSION,
+  MADE_LATER,
   type Bundle,
   type CapabilityDescriptor,
   type Manifest,
@@ -179,16 +180,18 @@ test('a manifest the root signed with an id that is not its key is rejected', as
   );
 });
 
-test('a workspace signed with another format number opens: no copy is refused for its number', async () => {
+test('a workspace a later version made is refused for its number, and an earlier one still says what is in it', async () => {
   const bundle = await trivialBundle(65);
-  const four = resigned(bundle, { ...bundle.manifest, formatVersion: 4 }, seededKey(65).secretKey);
-  const consumed = await consumeBundle(four, four.envelopes[0]!.recipient, seededKey(98).secretKey);
-  assert.ok(consumed.mine);
+  const numbered = (formatVersion: number) => resigned(bundle, { ...bundle.manifest, formatVersion }, seededKey(65).secretKey);
+  const later = numbered(FORMAT_VERSION + 1);
+  await assert.rejects(() => consumeBundle(later, later.envelopes[0]!.recipient, seededKey(98).secretKey), new RegExp(MADE_LATER));
+  const earlier = numbered(FORMAT_VERSION - 1);
+  assert.ok((await consumeBundle(earlier, earlier.envelopes[0]!.recipient, seededKey(98).secretKey)).mine);
 });
 
 test('a format number changed after the root signed is refused, as any changed field is', async () => {
   const bundle = await trivialBundle(65);
-  const changed: Bundle = { ...bundle, manifest: { ...bundle.manifest, formatVersion: 4 } };
+  const changed: Bundle = { ...bundle, manifest: { ...bundle.manifest, formatVersion: FORMAT_VERSION - 1 } };
   await assert.rejects(
     () => consumeBundle(changed, changed.envelopes[0]!.recipient, seededKey(98).secretKey),
     /attestation payload does not match manifest/,

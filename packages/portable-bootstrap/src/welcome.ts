@@ -14,7 +14,7 @@ import b4a from 'b4a';
 
 import type { Did, SignedAttestation } from '@workspace.sh/p2p-runtime';
 
-import { deserialiseBundle, serialiseBundle, verifyManifest, type Bundle, type Manifest } from './index.ts';
+import { deserialiseBundle, refuseLater, serialiseBundle, verifyManifest, type Bundle, type Manifest } from './index.ts';
 
 const WELCOME_KIND = 'workspace/welcome@1';
 
@@ -49,6 +49,7 @@ export function decodeWelcome(bytes: Uint8Array, rootDid: Did): Welcome {
   if (record === null || typeof record !== 'object' || record.kind !== WELCOME_KIND) {
     throw new Error('not a welcome this version reads');
   }
+  refuseLater(record.manifest);
   let welcome: Welcome;
   try {
     const restored = deserialiseBundle({
