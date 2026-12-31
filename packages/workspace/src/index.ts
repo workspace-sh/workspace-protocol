@@ -25,7 +25,7 @@
 // Randomness via sodium rather than `node:crypto` or the `crypto` global, so
 // this module packs into a Bare worklet for the mobile path (#229).
 import b4a from 'b4a';
-import { mkdir, readdir, readFile, stat, writeFile } from 'fs/promises';
+import { mkdir, readdir, readFile, stat } from 'fs/promises';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 import sodiumModule from 'sodium-universal';
 
@@ -100,6 +100,7 @@ import {
   type RequestHandling,
 } from '@workspace.sh/p2p-runtime';
 import { workspaceSeed } from '@workspace.sh/p2p-runtime/derive';
+import { UNFINISHED_PREFIX, writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
 import {
   chainContainer,
   checkInvocation,
@@ -126,6 +127,7 @@ import {
   deserialiseEnvelope,
   writeBundleFolder,
   readBundleFolder,
+  updateBundleFolder,
   decodeDelivery,
   scanDeliveries,
   ROLE_COMMANDS,
@@ -2983,9 +2985,7 @@ export class Workspace {
       ...(this.root ? [] : [this.membership()]),
     );
     if (this.root) {
-      const bundle: Bundle = await readBundleFolder(this.folder);
-      bundle.envelopes.push(envelope);
-      await writeBundleFolder(bundle, this.folder);
+      await updateBundleFolder(this.folder, (bundle) => void bundle.envelopes.push(envelope));
       this.folderGrants = null;
     }
     await this.deliver(envelope);
@@ -3277,9 +3277,8 @@ export class Workspace {
     if (b4a.equals(ucan, this.membership())) return false;
     this.membershipOverride = ucan;
     this.presentAtGate?.(ucan);
-    const bundle: Bundle = await readBundleFolder(this.folder);
-    bundle.envelopes.push({ recipient: this.did, resource: this.resource, ucan, wrappedKey: wrap(fresh.key, publicKeyFromDid(this.did)) });
-    await writeBundleFolder(bundle, this.folder);
+    const envelope = { recipient: this.did, resource: this.resource, ucan, wrappedKey: wrap(fresh.key, publicKeyFromDid(this.did)) };
+    await updateBundleFolder(this.folder, (bundle) => void bundle.envelopes.push(envelope));
     await this.learnRole();
     this.runtime.refreshAuth?.();
     return true;
@@ -3780,9 +3779,7 @@ export class Workspace {
       : null;
     if (this.root && envelope) {
       // Offline carrier: add to the folder bundle.
-      const bundle: Bundle = await readBundleFolder(this.folder);
-      bundle.envelopes.push(envelope);
-      await writeBundleFolder(bundle, this.folder);
+      await updateBundleFolder(this.folder, (bundle) => void bundle.envelopes.push(envelope));
       this.folderGrants = null;
     }
     this.delivering.add(did);
@@ -4923,9 +4920,7 @@ async function renewGrant(args: {
     const chains = await readChains(envelope.ucan);
     if (!chains.some((chain) => chain.some((d) => args.revoked.isRevoked(d.cid)))) {
       await consumeEnvelope(envelope, args.selfDid, args.secretKey, args.rootDid);
-      const bundle = await readBundleFolder(args.folder);
-      bundle.envelopes.push(envelope);
-      await writeBundleFolder(bundle, args.folder);
+      await updateBundleFolder(args.folder, (bundle) => void bundle.envelopes.push(envelope));
       return envelope.ucan;
     }
     // The index still lists the revoked one: the admin has not published a new grant yet.
@@ -5138,9 +5133,7 @@ async function loadAdminState<T>(path: string | null): Promise<T[]> {
 
 async function saveAdminState(path: string | null, store: { toJSON(): unknown }): Promise<void> {
   if (path === null) return;
-  const at = path.lastIndexOf('/');
-  if (at > 0) await mkdir(path.slice(0, at), { recursive: true });
-  await writeFile(path, JSON.stringify(store.toJSON()), 'utf8');
+  await writeWhole(path, JSON.stringify(store.toJSON()), { folder: true });
 }
 
 /** What Export Folder… writes into `.workspace/`, and all it writes. */
@@ -5155,7 +5148,7 @@ const IDENTITY_ENTRIES = new Set(['manifest.json', 'attestation.json', 'policy.j
  * every time (#594).
  */
 function isOsLitter(entry: string): boolean {
-  return entry === '.DS_Store' || entry.startsWith('._') || entry === '.directory' || entry === 'Thumbs.db' || entry === 'desktop.ini';
+  return entry.startsWith(UNFINISHED_PREFIX) || entry === '.DS_Store' || entry.startsWith('._') || entry === '.directory' || entry === 'Thumbs.db' || entry === 'desktop.ini';
 }
 
 /**
