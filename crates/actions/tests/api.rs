@@ -464,3 +464,29 @@ fn a_site_is_named_in_ascii() {
     assert!(needs("a.example\u{200b}")["error"].is_string());
     assert!(needs("a.example\\evil")["error"].is_string());
 }
+
+#[test]
+fn an_edit_with_a_value_shown_in_it() {
+    let doc = "<!--action {:id :a/b :on :open :fn (fn [r env ctx] {:show \"x\"})} -->\n\nIt's <!--[kept a/b {}]--><!--[kept/end]--> now.\n";
+    let mut results = json!([{ "key": "a/b {}", "action": "a/b", "inputs": "{}", "at": "2026-12-31T09:00:00Z", "keepEdn": "\"shown\"" }]);
+    let read = c("read", json!({ "format": "markdown", "text": doc }));
+    results[0]["key"] = read["places"][0]["key"].clone();
+    let drawn = c(
+        "apply",
+        json!({ "format": "markdown", "text": doc, "results": results, "shown": true }),
+    );
+    let drawn = drawn["text"].as_str().unwrap();
+    assert!(drawn.contains("shown"));
+    let saved = |edited: &str| {
+        c(
+            "unshown",
+            json!({ "format": "markdown", "text": doc, "results": results, "edited": edited }),
+        )
+    };
+    assert_eq!(
+        saved(&drawn.replace(" now", " today")),
+        json!({ "refused": false, "text": doc.replace(" now", " today") })
+    );
+    let half = drawn.replace("own<!--[kept/end]--> now", "");
+    assert_eq!(saved(&half), json!({ "refused": true, "text": doc }));
+}

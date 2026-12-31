@@ -5,8 +5,9 @@ The engine for [Workspace actions](../../docs/actions/README.md),
 
 - **`api`** is the whole engine as one call, an operation's name and JSON
   in, JSON out. Every binding is this one function: `plan` what an event
-  runs, `run` it, `answer` what it asks, `apply` what it keeps, `record`
-  and `check` the run. It's what an app uses; the modules below are what
+  runs, `run` it, `answer` what it asks, `apply` what it keeps, `unshown`
+  to save an edit made while values are shown, `record` and `check` the
+  run. It's what an app uses; the modules below are what
   it's made of.
 - **`markdown`**, **`canvas`** and **`table`** read a document's actions
   and the places that keep their values, and write a value back changing

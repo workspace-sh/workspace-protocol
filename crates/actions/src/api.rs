@@ -48,6 +48,7 @@ pub const OPS: &[&str] = &[
     "run",
     "answer",
     "apply",
+    "unshown",
     "reconnect",
     "record",
     "check",
@@ -68,6 +69,7 @@ fn dispatch(op: &str, input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<
         "run" => run_op(input, interrupt),
         "answer" => answer_op(input),
         "apply" => apply_op(input),
+        "unshown" => unshown_op(input),
         "reconnect" => {
             Ok(json!({ "text": markdown::reconnect(text(input, "text")?, text(input, "key")?)? }))
         }
@@ -352,7 +354,8 @@ fn marker_time(t: Timestamp) -> String {
     t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-fn apply_op(input: &J) -> Result<J, String> {
+/// The values to write, from `results`.
+fn updates_in(input: &J) -> Result<Vec<Update>, String> {
     let mut updates = Vec::new();
     for r in input
         .get("results")
@@ -368,6 +371,30 @@ fn apply_op(input: &J) -> Result<J, String> {
             keep: edn(r, "keepEdn")?,
         });
     }
+    Ok(updates)
+}
+
+/// A document edited while values were drawn in it (`apply` with `shown`):
+/// what to save, with what it keeps in their places. An edit that leaves a
+/// scrap of a shown value is `refused`, and `text` is the document as it was.
+fn unshown_op(input: &J) -> Result<J, String> {
+    let stored = text(input, "text")?;
+    match text(input, "format")? {
+        "markdown" => {
+            let out = markdown::unshown(
+                stored,
+                files(input),
+                &updates_in(input)?,
+                text(input, "edited")?,
+            );
+            Ok(json!({ "refused": out.is_none(), "text": out.as_deref().unwrap_or(stored) }))
+        }
+        other => Err(format!("{other:?} isn't edited with values shown in it")),
+    }
+}
+
+fn apply_op(input: &J) -> Result<J, String> {
+    let updates = updates_in(input)?;
     // Drawn on this device from `{:show …}`, never saved.
     let live = input.get("shown").and_then(J::as_bool).unwrap_or(false);
     match text(input, "format")? {

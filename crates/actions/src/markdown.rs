@@ -46,6 +46,9 @@ use crate::place::{Defined, Doc, Place, Problem, Update};
 use crate::size::{over, too_large, Budget, KEPT_BYTES};
 use crate::template::{self, At};
 
+mod shown_edit;
+pub use shown_edit::unshown;
+
 const CLOSE: &str = "<!--[kept/end]-->";
 
 /// A place and where its whole marker, opening comment to closing, is.
@@ -232,6 +235,28 @@ pub type Applied = (String, Vec<String>, Vec<Problem>, Vec<(String, usize)>);
 /// As `apply_reporting_with`. `live` says these are values to draw on this
 /// device (`{:show …}`) in text that's never saved, where a clock can count.
 pub fn apply_as(text: &str, files: Option<&Files>, updates: &[Update], live: bool) -> Applied {
+    let (mut edits, skipped, problems, sizes) = edits(text, files, updates, live);
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut out = text.to_string();
+    for (start, end, with) in edits {
+        out.replace_range(start..end, &with);
+    }
+    (out, skipped, problems, sizes)
+}
+
+/// How many bytes each value took, by its key.
+type Sizes = Vec<(String, usize)>;
+
+/// Each piece of a text replaced, and with what.
+type Edits = Vec<(usize, usize, String)>;
+
+/// What writing the values changes in `text`: no two of them overlap.
+fn edits(
+    text: &str,
+    files: Option<&Files>,
+    updates: &[Update],
+    live: bool,
+) -> (Edits, Vec<String>, Vec<Problem>, Sizes) {
     let mut sizes = Vec::new();
     let (mut doc, marked) = scan(text);
     if let Some(files) = files {
@@ -239,7 +264,7 @@ pub fn apply_as(text: &str, files: Option<&Files>, updates: &[Update], live: boo
     }
     let mut skipped = Vec::new();
     let mut problems = Vec::new();
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut edits: Edits = Vec::new();
     // The cells of one column share their marker.
     let mut counted: Vec<(usize, usize)> = Vec::new();
     for m in &marked {
@@ -296,12 +321,7 @@ pub fn apply_as(text: &str, files: Option<&Files>, updates: &[Update], live: boo
             Err(message) => problems.push(Problem::new(u.key.clone(), message)),
         }
     }
-    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
-    let mut out = text.to_string();
-    for (start, end, with) in edits {
-        out.replace_range(start..end, &with);
-    }
-    (out, skipped, problems, sizes)
+    (edits, skipped, problems, sizes)
 }
 
 /// What a place shows: the marker's `:as`, or its action's, given the value;
