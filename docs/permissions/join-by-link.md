@@ -227,8 +227,10 @@ would replace.
    every six hours while it runs, until the invite is spent, revoked or expires. The log takes the record only from
    a maker that reaches the role. The device also keeps its own count of the
    invite, keyed by the delegation's CID, in its own data directory, never in
-   the folder — the folder is the thing people copy. Copy Invite Link always
-   makes a new invite.
+   the folder — the folder is the thing people copy. That count is on the disk
+   before there is a link, and again before anyone is let in with it: where it
+   can't be written, the invite isn't made, or its use is left to another
+   device. Copy Invite Link always makes a new invite.
 2. **The Owner's, Admin's and Manager's devices answer claims**, whether or
    not *access requests* are on: each is on the request topic while an invite
    in the log is live that it can give the role of. They are two doors, and a person who has handed out a link

@@ -6,10 +6,10 @@
 // answering device; and an invite taken back from the device that made it,
 // or the Owner's or an Admin's, in the log.
 
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import b4a from 'b4a';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -38,6 +38,7 @@ import {
 import { chainContainer, chainFor, delegate, invocationContainer, invoke, principalFromSeed, readChain, readChains, type Delegated } from '@workspace.sh/ucan-boundary';
 
 import { admitMember, answeringDevices, membership, recordInvite, removeMember, roleOf, systemRecords, uninvite, workspaceApply } from '../src/base.ts';
+import { disk } from '../src/admin-records.ts';
 import { Workspace } from '../src/index.ts';
 import { fakeBases } from './fake-base.ts';
 import { ROOT, ROOT_DID, asRoot } from './signers.ts';
@@ -451,5 +452,141 @@ test('a claim under a delegation onward from an invite’s key is no invite: no 
     // The invite itself still has its one use.
     assert.equal((await answer(owner, await claimOf(made.link, owner.rootDid, ERIN_S), ERIN_S)).verdict, 'ok');
     await Promise.all(all.map((w) => w.close()));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// What this device keeps of its invites is on the disk first
+// ---------------------------------------------------------------------------
+
+/** A disk that takes its time, or refuses: what happened, in the order it did. */
+function slowDisk(t: TestContext) {
+  const events: string[] = [];
+  const write = disk.write;
+  const state = { events, fails: false };
+  disk.write = async (path, text) => {
+    // Turns of the loop, more than anything here takes that doesn't wait for this.
+    for (let i = 0; i < 400; i++) await new Promise((r) => setImmediate(r));
+    if (state.fails) throw new Error('no room');
+    await write(path, text);
+    const kind = path.split('/').at(-2)!;
+    const [one] = JSON.parse(text) as [{ usesLeft?: number; revoked?: boolean }?];
+    events.push(kind !== 'invites' ? kind : one === undefined ? 'no invites' : one.revoked ? 'revoked' : `uses ${one.usesLeft}`);
+  };
+  t.after(() => void (disk.write = write));
+  const quiet = console.warn;
+  console.warn = () => {};
+  t.after(() => void (console.warn = quiet));
+  return state;
+}
+
+const made = (net: ReturnType<typeof runtimes>, folder: string) => Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT, storage: `${folder}.storage` });
+const again = (net: ReturnType<typeof runtimes>, folder: string) => Workspace.open({ createRuntime: net.createRuntime, folder, rootSeed: ROOT, identitySeed: ROOT, storage: `${folder}.storage` });
+/** The invites a device has on its disk, whatever is still in its memory. */
+const onDisk = async (folder: string): Promise<{ usesLeft: number; revoked: boolean }[]> => {
+  const dir = `${folder}.storage/invites`;
+  const [file] = await readdir(dir).catch(() => []);
+  return file === undefined ? [] : JSON.parse(await readFile(join(dir, file), 'utf8'));
+};
+
+test('there is no link until its invite is on the disk; where it can’t be, making it fails, and nothing is left of it', async (t) => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const owner = await made(net, folder);
+    const slow = slowDisk(t);
+    await owner.createInvite();
+    slow.events.push('link');
+    assert.deepEqual(slow.events, ['uses 1', 'link']);
+
+    slow.fails = true;
+    await assert.rejects(owner.createInvite(), /couldn’t keep a record of the invite, so it wasn’t made: no room/);
+    assert.equal(owner.listInvites().length, 1, 'not in the list');
+    assert.equal((await stateOf(owner)).invites.size, 1, 'nor in the log');
+    slow.fails = false;
+    await owner.createInvite();
+    assert.equal(owner.listInvites().length, 2);
+    await owner.close();
+  });
+});
+
+test('nobody is let in with an invite before its use is on the disk, by one route or two; where it can’t be, it isn’t used', async (t) => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const owner = await made(net, folder);
+    const { link } = await owner.createInvite();
+    const slow = slowDisk(t);
+
+    slow.fails = true;
+    assert.equal((await answer(owner, await claimOf(link, owner.rootDid, CAROL_S), CAROL_S)).verdict, 'unknown', 'left to another device');
+    assert.equal(owner.listInvites()[0]!.usesLeft, 1);
+    slow.fails = false;
+
+    const wires = [channelTo(net, owner, CAROL_S), channelTo(net, owner, CAROL_S)];
+    for (const wire of wires) {
+      wire.say(encodeRequestMessage({ kind: 'claim', name: 'Carol', invitation: await claimOf(link, owner.rootDid, CAROL_S) }));
+    }
+    await until('both to be answered', () => wires.every((w) => w.heard().length > 0), 20_000);
+    assert.deepEqual(wires.map((w) => w.heard()[0]!.kind), ['grant', 'grant']);
+    assert.deepEqual((await onDisk(folder)).map((i) => i.usesLeft), [0]);
+    // The use, and then how she got in, before the log let her in.
+    assert.ok(slow.events.indexOf('uses 0') !== -1 && slow.events.indexOf('uses 0') < slow.events.indexOf('members'), slow.events.join());
+    await owner.close();
+
+    const reopened = await again(net, folder);
+    assert.equal((await answer(reopened, await claimOf(link, reopened.rootDid, DAN_S), DAN_S)).verdict, 'used');
+    await reopened.close();
+  });
+});
+
+test('the use is on the disk when the claim is answered', async (t) => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const owner = await made(net, folder);
+    const { link } = await owner.createInvite();
+    slowDisk(t);
+    assert.equal((await answer(owner, await claimOf(link, owner.rootDid, CAROL_S), CAROL_S)).verdict, 'ok');
+    assert.deepEqual((await onDisk(folder)).map((i) => i.usesLeft), [0]);
+    await owner.close();
+  });
+});
+
+test('an invite taken back stays so, and one that couldn’t be can be asked again', async (t) => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const owner = await made(net, folder);
+    const { link, record } = await owner.createInvite();
+    const log = (owner as unknown as { keyDeliveryLog: { append: (b: Uint8Array) => Promise<number> } }).keyDeliveryLog;
+    const append = log.append;
+    log.append = async () => Promise.reject(new Error('no room'));
+    await assert.rejects(owner.revokeInvite(record.id), /no room/);
+    assert.equal(owner.listInvites()[0]!.revoked, false, 'not said to be taken back');
+    log.append = append;
+
+    slowDisk(t);
+    assert.equal(await owner.revokeInvite(record.id), true);
+    assert.deepEqual((await onDisk(folder)).map((i) => i.revoked), [true]);
+    assert.equal((await answer(owner, await claimOf(link, owner.rootDid, CAROL_S), CAROL_S)).verdict, 'revoked');
+    await owner.close();
+  });
+});
+
+test('a workspace that closes has kept how each member got in, and closes though it can’t', async (t) => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const owner = await made(net, folder);
+    const slow = slowDisk(t);
+    const records = (owner as unknown as { records: { met: { changed(): void }; members: { changed(): void } } }).records;
+    // Changed, and nobody waits for it but closing.
+    records.members.changed();
+    records.met.changed();
+    await owner.close();
+    slow.events.push('closed');
+    assert.deepEqual([...slow.events.slice(0, -1)].sort(), ['members', 'met']);
+    assert.equal(slow.events.at(-1), 'closed');
+
+    const reopened = await again(net, folder);
+    slow.fails = true;
+    (reopened as unknown as { records: typeof records }).records.members.changed();
+    await reopened.close();
   });
 });
