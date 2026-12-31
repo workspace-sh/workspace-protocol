@@ -773,11 +773,11 @@ function acquireSwarm(
   };
 }
 
-/** Called by a runtime that has admitted `conn`, so it is no longer nobody's. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 /** What a refused peer is sent: the reasons, or an empty message where there's none to give. */
 const refusalOf = (why: Uint8Array[]): Uint8Array[] => (why.length > 0 ? why : [new Uint8Array(0)]);
 
+/** Called by a runtime that has admitted `conn`, so it is no longer nobody's. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 function noteAdmitted(shared: SharedSwarm | null, conn: any): void {
   if (shared === null) return;
   const timer = shared.pending.get(conn);
@@ -1223,12 +1223,12 @@ export class NodeRuntime implements P2PRuntime {
   private relayUrls: string[] | null = null;
   private releaseRelay: (() => void) | null = null;
   private stopWatchingAdmitted: (() => void) | null = null;
-  /** How to tell an admitted connection why it is being dropped. */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   /** What each member reached since this started last answered, by its key: whether it let this device in. */
   private readonly answers = new Map<string, boolean>();
   private refusedAt: number | null = null;
   private readonly refusedListeners = new Set<() => void>();
+  /** How to tell an admitted connection why it is being dropped. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly tellRefused = new WeakMap<any, (why: Uint8Array) => void>();
 
   constructor(opts: CreateRuntimeOptions = {}) {
