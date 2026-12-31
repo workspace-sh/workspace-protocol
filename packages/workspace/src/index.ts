@@ -597,6 +597,13 @@ export interface WorkspaceStatus {
    * was, and anything shown should say so rather than "looking for peers".
    */
   accessRevokedAt?: number;
+  /**
+   * Since when every member this device reached has refused it, epoch ms,
+   * with nothing signed to say why. Seen as it connected, and never proof
+   * that it was removed. Goes as soon as one lets it in. Absent while nobody
+   * has been reached, and where `accessRevokedAt` says more.
+   */
+  refusedAt?: number;
 }
 
 /** How long an invite's claim stays good, in seconds: long enough to cross a relay, short enough not to keep. */
@@ -1023,6 +1030,7 @@ export class Workspace {
   private stopWatching: (() => void) | null = null;
   private offPeers: (() => void) | null = null;
   private offNetwork: (() => void) | null = null;
+  private offRefused: (() => void) | null = null;
   private announceState: AnnounceState;
   private readonly statusListeners = new Set<(status: WorkspaceStatus) => void>();
   /**
@@ -1203,6 +1211,7 @@ export class Workspace {
       );
     }
     this.offPeers = this.runtime.onPeersChanged?.(() => this.emitStatus()) ?? null;
+    this.offRefused = this.runtime.onRefusedChanged?.(() => this.emitStatus()) ?? null;
     this.offNetwork = this.runtime.onNetworkChanged?.(() => this.emitStatus()) ?? null;
 
     if (this.publishesGrants()) {
@@ -1527,7 +1536,7 @@ export class Workspace {
       ...this.unsharedBlocks(),
       writable: this.writable,
       ...(this.ownRole === undefined ? {} : { role: this.ownRole }),
-      ...this.accessRevoked(revoked?.at),
+      ...this.refused(revoked?.at),
     };
   }
 
@@ -1535,6 +1544,13 @@ export class Workspace {
   private accessRevoked(revokedAt: number | undefined): { accessRevokedAt?: number } {
     const at = revokedAt ?? this.revoked.removedAt(this.did);
     return at === undefined ? {} : { accessRevokedAt: at * 1000 };
+  }
+
+  /** What a device that isn't let in can say: its access ended, or else only that everyone it reached refused it. */
+  private refused(revokedAt: number | undefined): Pick<WorkspaceStatus, 'accessRevokedAt' | 'refusedAt'> {
+    const ended = this.accessRevoked(revokedAt);
+    const since = this.runtime.refusedSince?.() ?? null;
+    return ended.accessRevokedAt !== undefined || since === null ? ended : { refusedAt: since };
   }
 
   private unsharedBlocks(): { unshared?: number } {
@@ -4846,6 +4862,8 @@ export class Workspace {
     this.revoked.stop();
     this.offPeers?.();
     this.offPeers = null;
+    this.offRefused?.();
+    this.offRefused = null;
     this.offNetwork?.();
     this.offNetwork = null;
     this.closed = true;
