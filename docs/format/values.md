@@ -236,6 +236,20 @@ looks at its own clock before it destroys anything for being past it.
 
 Every reading of the record asks whether what it names may be erased for now
 (`isKeptBack`). Nothing holds an answer yet, so the answer is always that it may.
+A device asks the same (`keptBack`) before it erases an answer whose time is up:
+one that is held waits.
+
+**When an answer's time is up.** Any device whose person edits the table erases
+it, by itself, and no person has to remember. A device's clock can be wrong, and
+what is erased can't be brought back, so two have to agree: the device's own, and
+the date on something another device has written to the log since the answer's last
+day. Where only the device's own says so, as for somebody alone with one device,
+it asks whoever is there, naming the date it goes by. One whose clock is behind
+does nothing: another device will. Two that act at once do no harm.
+
+The application keeps an answer longer only where its sender was told that it
+might be; the record of that is with the answer. A device that hadn't heard may
+have erased it first, and that stands.
 
 **Carrying it out.** The record goes into the log together with the entry that
 ends the values, in one append. Each device then takes what it names out of its
@@ -248,12 +262,14 @@ removed meanwhile, may have been carried out by then.
 
 | Call | Does |
 |---|---|
-| `mayErase(path)` | Whether this device's member may erase anything there |
+| `mayErase(path, reason)` | Whether this device's member may erase anything there, or, with another reason than `chosen`, an answer |
+| `keptBack(path, rows)` | Which of these may not be erased for now |
 | `erase({path, reason, what, whole, waits, request}, entry)` | Writes the record, with the entry that ends the values |
 | `erasures(stamp)` | Every erasure this device can read, whether it stands, and whether this device has carried it out |
 | `eraseDone(names)` | Says that it has |
 | `eraseSent(path, entry)` | Erases an answer this device's member sent |
-| `sentValues(entries)`, `sentBy(member)` | Where answers members sent are, and which a member sent by name |
+| `sentValues(entries)`, `sentBy(member)` | Where answers members sent are, and which a member sent by name: this device's own, with nobody named |
+| `lastFromOthers(n)` | The last entries other devices wrote: what day it is by somebody else's clock |
 | `askToErase(seed, workspace, entry)` | A sender's signed request |
 
 ## What uses them

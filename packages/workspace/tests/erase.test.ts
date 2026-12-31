@@ -29,6 +29,11 @@ test('whoever manages a table erases from it, and the values go with the record,
   for (const d of [mel, vera]) await until('the value', async () => (await how(d, ref!)) === NAME);
 
   assert.deepEqual([await owner.ws.mayErase(TABLE), await mel.ws.mayErase(TABLE), await vera.ws.mayErase(TABLE)], [true, true, false]);
+  const ed = await join('ed', 'editor');
+  const away = meet(owner, ed);
+  await until('the editor to hear of its role', () => ed.ws.writable);
+  await away();
+  assert.deepEqual([await ed.ws.mayErase(TABLE), await ed.ws.mayErase(TABLE, 'expired'), await vera.ws.mayErase(TABLE, 'expired')], [false, true, false], 'an answer whose time is up, for whoever edits');
   const cid = await mel.ws.erase({ path: TABLE, reason: 'chosen', what: [thing()] }, { entry: text('{"erased":1}'), paths: [TABLE], clears: [ref!] });
   for (const d of [owner, mel, vera]) {
     await until('the value to go', async () => (await how(d, ref!)) === '(erased)');
@@ -118,6 +123,8 @@ test('a member erases an answer of their own, and nobody else’s', async (t) =>
   await vera.ws.sendFormEntry({ path: TABLE, form: 'signup', entry: { id: entry, form: 'signup', at: '2026-12-20T10:04:05Z', values: { name: NAME } } });
   await until('everyone to have it', async () => (await vic.ws.sentValues([entry])).length === 1);
   await assert.rejects(vic.ws.eraseSent(TABLE, entry), /isn’t an answer you sent/);
+  assert.deepEqual((await vera.ws.sentBy()).map((s) => [s.path, s.form, s.entry, s.at % 86_400_000]), [[TABLE, 'signup', entry, 0]], 'their own, with nobody named, and the day of it');
+  assert.deepEqual([await vic.ws.sentBy(), await vic.ws.sentBy(vera.ws.did)], [[], await vera.ws.sentBy()]);
   await vera.ws.eraseSent(TABLE, entry);
   await until('the owner to hear', async () => (await erasures(owner)).length === 1);
   const [e] = await erasures(owner);
@@ -179,4 +186,19 @@ test('a member whose own answer was erased is told of that one', async (t) => {
   assert.deepEqual((await vera.ws.erasureProgress()).map((p) => [p.reason, p.manages]), [['asked', false]]);
   await until('the owner to have both', async () => (await owner.ws.erasureProgress()).length === 2);
   assert.ok((await owner.ws.erasureProgress()).every((p) => p.manages));
+});
+
+test('what other devices wrote last is told from what this one did, the newest first', async (t) => {
+  const { owner, join } = await team(t);
+  const ed = await join('ed', 'editor');
+  meet(owner, ed);
+  await until('the editor to write', () => ed.ws.writable);
+  assert.deepEqual(await ed.ws.keptBack(TABLE, [ROW]), [], 'nothing is held back yet');
+  for (const n of [1, 2]) await ed.ws.write(text(`{"by":"ed","n":${n}}`), { paths: [TABLE] });
+  await owner.ws.write(text('{"by":"owner"}'), { paths: [TABLE] });
+  const read = async (d: Device, n: number) => (await d.ws.lastFromOthers(n)).map((b) => new TextDecoder().decode(b)).filter((s) => s.startsWith('{"by"'));
+  await until('both there', async () => (await read(owner, 9)).length === 2 && (await read(ed, 9)).length === 1);
+  assert.deepEqual(await read(owner, 9), ['{"by":"ed","n":2}', '{"by":"ed","n":1}']);
+  assert.deepEqual(await read(ed, 9), ['{"by":"owner"}']);
+  assert.equal((await owner.ws.lastFromOthers(1)).length, 1);
 });

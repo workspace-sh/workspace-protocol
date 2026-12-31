@@ -951,13 +951,15 @@ export class WorkspaceChild {
           if (v === undefined) throw new Error(`erasing (${params.op}) needs ${what}`);
           return v;
         };
-        if (params.op === 'may') return { ok: true, may: await ws.mayErase(need(params.path, 'a path')) } satisfies WsEraseResult;
+        if (params.op === 'may') return { ok: true, may: await ws.mayErase(need(params.path, 'a path'), params.reason) } satisfies WsEraseResult;
+        if (params.op === 'kept') return { ok: true, kept: await ws.keptBack(need(params.path, 'a path'), need(params.ids, 'ids')) } satisfies WsEraseResult;
         if (params.op === 'list') {
           return { ok: true, ...(await ws.erasures(params.stamp)) } satisfies WsEraseResult;
         }
         if (params.op === 'sent') return { ok: true, sent: await ws.sentValues(need(params.ids, 'ids')) } satisfies WsEraseResult;
         if (params.op === 'progress') return { ok: true, progress: await ws.erasureProgress() } satisfies WsEraseResult;
-        if (params.op === 'by') return { ok: true, by: await ws.sentBy(need(params.did, 'a member') as Did) } satisfies WsEraseResult;
+        if (params.op === 'others') return { ok: true, others: (await ws.lastFromOthers(need(params.count, 'how many'))).map(bytesToHex) } satisfies WsEraseResult;
+        if (params.op === 'by') return { ok: true, by: await ws.sentBy(params.did as Did | undefined) } satisfies WsEraseResult;
         if (params.op === 'done') await ws.eraseDone(need(params.ids, 'ids'));
         else if (params.op === 'own') await ws.eraseSent(need(params.path, 'a path'), need(params.entry, 'an entry id'));
         else {

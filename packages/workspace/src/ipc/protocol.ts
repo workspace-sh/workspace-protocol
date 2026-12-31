@@ -468,12 +468,13 @@ export type Params =
    * the entry that ends the values it was in, as `wsWrite` takes one), erase an answer they sent (`own`), what has been
    * erased (`list`, with the `stamp` it was last answered with, which answers with no list where nothing changed), say
    * that this device has carried some out (`done`), where the answers members sent are (`sent`), and which answers a member (`did`) sent by name (`by`),
-   * and how far each erasure has got (`progress`).
+   * how far each erasure has got (`progress`), which of `ids` may not be erased for now (`kept`), and the last `count`
+   * entries of other devices, which say what day it is (`others`).
    */
   | {
       method: 'wsErase';
       handle: string;
-      op: 'may' | 'erase' | 'own' | 'list' | 'done' | 'sent' | 'by' | 'progress';
+      op: 'may' | 'erase' | 'own' | 'list' | 'done' | 'sent' | 'by' | 'progress' | 'kept' | 'others';
       did?: string;
       path?: string;
       reason?: EraseReason;
@@ -486,6 +487,7 @@ export type Params =
       entry?: string;
       stamp?: string;
       ids?: string[];
+      count?: number;
     }
   /**
    * A form link answered from this device the way a web page answers it: as a visitor with a key of its own,
@@ -788,8 +790,11 @@ export interface WsEraseResult {
   /** Absent where the stamp asked with is still the one. */
   erasures?: Erasure[];
   sent?: Array<{ path: string; entry: string; refs: ValueRef[] }>;
-  by?: Array<{ path: string; form: string; entry: string }>;
+  by?: Array<{ path: string; form: string; entry: string; at: number }>;
   progress?: ErasureProgress[];
+  kept?: string[];
+  /** Entries, in hex. */
+  others?: string[];
 }
 
 type OmitEach<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;

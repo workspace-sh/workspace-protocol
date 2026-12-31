@@ -64,7 +64,7 @@ import {
   type OpenedFormEntry,
   type PublishedForm,
 } from './forms.ts';
-import { ERASE, ERASE_DONE, ERASE_OWN, erasuresIn, MOST_DONE, sealErased, type ErasedThing, type EraseReason, type Erasure, type Said } from './erase.ts';
+import { ERASE, ERASE_DONE, ERASE_OWN, erasuresIn, isKeptBack, MOST_DONE, sealErased, type ErasedThing, type EraseReason, type Erasure, type Said } from './erase.ts';
 import { erasureProgress, LastMet, type ErasureProgress } from './erase-progress.ts';
 export type { PathHolder } from './access.ts';
 import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
@@ -4145,10 +4145,15 @@ export class Workspace {
   // Erasing for good (erase.ts)
   // -------------------------------------------------------------------------
 
-  /** Whether this device's member may erase anything on `path` by choice: whoever manages it. */
-  async mayErase(path: string): Promise<boolean> {
+  /** Whether this device's member may erase from `path`: anything by choice, for whoever manages it; an answer past its last day, or whose sender asks, for whoever edits it. */
+  async mayErase(path: string, reason: EraseReason = 'chosen'): Promise<boolean> {
     if (this.root) return true;
-    return pathRank(membership(await this.formRecords()), this.rootDid, this.did, path) >= RANK.manager;
+    return pathRank(membership(await this.formRecords()), this.rootDid, this.did, path) >= (reason === 'chosen' ? RANK.manager : RANK.editor);
+  }
+
+  /** Which of these rows of the table at `path` may not be erased for now, whoever asks and whatever their time. */
+  async keptBack(path: string, rows: readonly string[]): Promise<string[]> {
+    return rows.filter((row) => isKeptBack(path, row));
   }
 
   /**
@@ -4232,9 +4237,12 @@ export class Workspace {
     await this.base.update();
   }
 
-  /** The answers a member sent by name, whichever of their devices sent them. */
-  async sentBy(did: Did): Promise<Array<{ path: string; form: string; entry: string }>> {
-    return (await this.formRecords()).flatMap((r) => (r.t === 'form-entry' && (r.author === did || r.device === did) ? [{ path: r.path, form: r.form, entry: r.entry }] : []));
+  /** The answers a member sent by name, whichever of their devices sent them, and the day of each: this device's own member's, where nobody is named. */
+  async sentBy(did?: Did): Promise<Array<{ path: string; form: string; entry: string; at: number }>> {
+    const records = await this.formRecords();
+    const self = this.root ? this.rootDid : this.did;
+    const who = did ?? membership(records).via.get(self) ?? self;
+    return records.flatMap((r) => (r.t === 'form-entry' && (r.author === who || r.device === who) ? [{ path: r.path, form: r.form, entry: r.entry, at: r.at }] : []));
   }
 
   /** Where the answers members sent under these ids are, as they sent them: what is over with an answer that is erased. */
@@ -4395,6 +4403,17 @@ export class Workspace {
       else out.push({ bytes: read.bytes, ...(read.by === undefined ? {} : { by: read.by }) });
     }
     return { entries: out, writerKey: this.base.localWriterKey, ...(unreadable > 0 ? { unreadable } : {}) };
+  }
+
+  /** The last `n` entries that other devices wrote, the newest first: what they say of the day, say, for a device that can't be sure of its own clock. */
+  async lastFromOthers(n: number): Promise<Uint8Array[]> {
+    await this.readThrough();
+    const out: Uint8Array[] = [];
+    for (let i = this.readCache.length - 1; i >= 0 && out.length < n; i--) {
+      const { bytes, by } = this.readCache[i]!;
+      if (bytes !== null && by !== undefined && by !== this.base.localWriterKey) out.push(bytes);
+    }
+    return out;
   }
 
   /**

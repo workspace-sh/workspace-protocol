@@ -648,9 +648,19 @@ export class RemoteWorkspace {
     await this.rpc({ method: 'wsForm', handle: this.handle, op: 'taken', path, form, entryId: entry });
   }
 
-  /** Whether this device's member may erase anything on `path` by choice. */
-  async mayErase(path: string): Promise<boolean> {
-    return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'may', path })) as WsEraseResult).may ?? false;
+  /** Whether this device's member may erase from `path`: anything by choice, or, for another `reason`, an answer. */
+  async mayErase(path: string, reason: EraseReason = 'chosen'): Promise<boolean> {
+    return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'may', path, reason })) as WsEraseResult).may ?? false;
+  }
+
+  /** The last `n` entries that other devices wrote, the newest first. */
+  async lastFromOthers(n: number): Promise<Uint8Array[]> {
+    return (((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'others', count: n })) as WsEraseResult).others ?? []).map(hexToBytes);
+  }
+
+  /** Which of these rows may not be erased for now (Workspace.keptBack). */
+  async keptBack(path: string, rows: readonly string[]): Promise<string[]> {
+    return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'kept', path, ids: [...rows] })) as WsEraseResult).kept ?? [];
   }
 
   /** Erase from the table at `path`, for good and everywhere (Workspace.erase). `then`: the entry that ends the values it was in. */
@@ -701,9 +711,9 @@ export class RemoteWorkspace {
     return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'progress' })) as WsEraseResult).progress ?? [];
   }
 
-  /** The answers a member sent by name. */
-  async sentBy(did: string): Promise<Array<{ path: string; form: string; entry: string }>> {
-    return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'by', did })) as WsEraseResult).by ?? [];
+  /** The answers a member sent by name, and the day of each: this device's own member's, where nobody is named. */
+  async sentBy(did?: string): Promise<Array<{ path: string; form: string; entry: string; at: number }>> {
+    return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'by', ...(did === undefined ? {} : { did }) })) as WsEraseResult).by ?? [];
   }
 
   /** Where the answers members sent under these ids are, as they sent them. */
