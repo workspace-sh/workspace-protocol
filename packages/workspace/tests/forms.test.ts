@@ -58,10 +58,13 @@ async function workspace() {
 
 type Base = Awaited<ReturnType<Awaited<ReturnType<typeof workspace>>['device']>>;
 
+/** What a record says of a definition: where it is, when it closes and whether it takes one each. */
+const asks = (d: Record<string, unknown>) => ({ definition: [{ log: 'ef'.repeat(32), first: 0, counts: [1] }], ...(typeof d.closes === 'string' ? { closes: Date.parse(d.closes) } : {}), ...(d.max_per_person === 1 ? { one: true } : {}) });
+
 /** Publish (or take back) a form as `signer`, from `base`. */
 async function publish(base: Base, signer: Signer, args: { senders?: FormSenders; definition?: Record<string, unknown>; unpublish?: true; sealer?: ReturnType<typeof newSealer> }) {
   const sealer = args.sealer ?? newSealer(random, { ref: editorsRef, key: editorsKeyBytes });
-  const body = args.unpublish ? { path: TABLE, form: 'signup', unpublish: true, at: 1 } : { path: TABLE, form: 'signup', definition: args.definition ?? definition(), senders: args.senders ?? { all: true }, sealer, at: 1 };
+  const body = args.unpublish ? { path: TABLE, form: 'signup', unpublish: true, at: 1 } : { path: TABLE, form: 'signup', ...asks(args.definition ?? definition()), senders: args.senders ?? { all: true }, sealer, at: 1 };
   const { ucan, self } = await signedOrSelf(signer, ROOT_DID, FORM_PUBLISH, body);
   await appendManaging(base, { t: 'form', ucan, ...(self ? { self } : {}) });
   return sealer;

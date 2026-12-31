@@ -90,9 +90,13 @@ gone, and whether everything wanted is here.
 - **Only a values log's own device brings anything from it.** An entry from
   anyone else that names it counts for nothing, or a member could bring
   another's value on a path of their own and end it there.
-- **A member's answer to a form** is brought by its `form-entry` record in the
-  system view instead ([Forms](../permissions/roles-and-sharing.md#forms)),
-  on the form's path: its sender may be a viewer, who writes no entry.
+- **What a form asks, and a member's answer to it,** are brought by their
+  `form` and `form-entry` records in the system view instead
+  ([Forms](../permissions/roles-and-sharing.md#forms)), on the form's path:
+  whoever sends an answer may be a viewer, who writes no entry. What a form
+  asks is over, with no entry to end it, once the form is published again or
+  taken back; that and every answer sent are over once the table is erased
+  whole.
 - **An entry ends a value only if it names every path the value was brought
   on.** `apply` has already refused an entry whose writer can't edit every path
   it names.
@@ -291,6 +295,7 @@ application's (Workspace's `packages/core`, `tableValues.ts` and
 |---|---|
 | That a cell, a page, a row or a held answer changed, by the row's id, with the name of the change and those it had seen | What it changed to, and which field: one value each, so an answer is one for each question |
 | How many changes are packed | An import, a paste, and every change to fields and views, many to a value |
+| That a form is published, to whom, when it closes, and whether it takes one answer each | What it is called, what it asks, and who is asking |
 | That there is an attachment | What it is called, in one value, and its content in the next |
 | Of an answer: its id, its form, the day it came, its last day, and which version of the form's information its sender saw | What was answered |
 

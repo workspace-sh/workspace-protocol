@@ -43,6 +43,7 @@ import { appendKey, appendManaging, appendWithEntry, asFolder, boxedTo, keyRecor
 import { idOfLinkId, linkIdOf } from './link-id.ts';
 import {
   closesOf,
+  MAX_DEFINITION_BYTES,
   formKey,
   formsIn,
   maySend,
@@ -1144,6 +1145,19 @@ export class Workspace {
     this.manifestBlobKey = args.manifestBlobKey;
     this.values = args.values;
     this.values?.onWaiting(() => this.emitStatus());
+    this.values?.onChange(({ arrived }) => {
+      if (arrived.length === 0) return;
+      if (this.formToRenew) {
+        this.formToRenew = false;
+        this.logReadAt = -1;
+        this.readLogSoon();
+      }
+      // Whoever lists forms reads them again as the workspace changes: one left out is there now.
+      if (this.formAwaited) {
+        this.formAwaited = false;
+        for (const cb of this.listeners) cb();
+      }
+    });
     this.root = args.root;
     this.rootKeyPair = args.rootKeyPair;
     this.announced = args.announced;
@@ -2950,6 +2964,10 @@ export class Workspace {
   /** The log's membership as last read for invites and the answering devices: what `listInvites` reads. */
   private logState: Membership | null = null;
   private logReadAt = -1;
+  /** A form wants a new key, and what it asks hasn't come. */
+  private formToRenew = false;
+  /** A form was left out of what was asked for, as what it asks hasn't come. */
+  private formAwaited = false;
   private readingLog = false;
   private readLogAgain = false;
   /** The read running now, which closing waits for. */
@@ -3036,7 +3054,13 @@ export class Workspace {
       const manages = this.root !== null || pathRank(state, this.rootDid, me, form.path) >= RANK.manager;
       const old = form.sealer.under.epoch < editorsEpoch(records, form.path) || editorLeft(records, state, this.rootDid, form.path);
       if (!manages || !old || !this.myTurnToGive(state, records, form.sealer.under.id, `form:${form.path}`)) continue;
-      await this.publishForm({ path: form.path, form: form.form, definition: form.definition, senders: form.senders }).catch((e: unknown) => {
+      // Not here yet: looked at again as it comes.
+      const definition = await this.asked(form);
+      if (definition === null) {
+        this.formToRenew = true;
+        continue;
+      }
+      await this.publishForm({ path: form.path, form: form.form, definition, senders: form.senders }).catch((e: unknown) => {
         // eslint-disable-next-line no-console
         console.warn(`[workspace] could not give a form its new key: ${e instanceof Error ? e.message : String(e)}`);
       });
@@ -4012,14 +4036,20 @@ export class Workspace {
     const same = now?.t === 'form' && now.sealer.under.id === covering.ref.id && now.sealer.under.epoch === covering.ref.epoch;
     const sealer = same ? now.sealer : newSealer(randomBytesOf, covering);
     const at = Date.now();
-    // As JSON carries it: an invocation's arguments hold no `undefined`.
-    const definition = JSON.parse(JSON.stringify(input.definition)) as Record<string, unknown>;
+    const said = b4a.from(JSON.stringify(input.definition));
+    if (said.byteLength > MAX_DEFINITION_BYTES) throw new Error('that form is too long to publish');
+    const closes = closesOf(input.definition);
+    const refs = await this.putValues([said], { path: input.path, for: 'members' });
+    const asks = { definition: runsOf(refs), ...(closes === null ? {} : { closes }), ...(onePerMember(input.definition) ? { one: true } : {}) };
     const senders = JSON.parse(JSON.stringify(input.senders)) as FormSenders;
-    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, FORM_PUBLISH, { path: input.path, form: input.form, definition, senders, sealer, at });
+    const { ucan, self } = await signedOrSelf(actor.signer, actor.rootDid, FORM_PUBLISH, { path: input.path, form: input.form, ...asks, senders, sealer, at });
     await appendManaging(this.base, { t: 'form', ucan, ...(self ? { self } : {}) });
     await this.base.update();
     const after = formsIn(await this.formRecords()).get(formKey(input.path, input.form));
-    if (after?.t !== 'form' || after.at !== at) throw new Error('the workspace didn’t take that form: only someone who manages its table can publish it');
+    if (after?.t !== 'form' || JSON.stringify(after.definition) !== JSON.stringify(asks.definition)) {
+      await this.requireValues().forget(refs);
+      throw new Error('the workspace didn’t take that form: only someone who manages its table can publish it');
+    }
   }
 
   /** Take a form back: nobody sends to it from now on. Entries already sent stay. */
@@ -4031,24 +4061,41 @@ export class Workspace {
     if (formsIn(await this.formRecords()).get(formKey(path, form))?.t === 'form') throw new Error('the workspace didn’t take that form back: only someone who manages its table can');
   }
 
-  /** A form as published now, for whoever manages its table: null when it isn't. */
+  /** What a form asks, or null while that hasn't come: 'change' says when it does. */
+  private async asked(r: FormRecord): Promise<Record<string, unknown> | null> {
+    const ref = readRuns(r.definition)?.[0];
+    if (ref === undefined || this.values === null) return null;
+    const [value] = await this.readValues([ref]);
+    if (value!.state === 'waiting') this.formAwaited = true;
+    if (value!.state !== 'here' || value!.for !== 'members') return null;
+    try {
+      const said: unknown = JSON.parse(b4a.toString(value!.bytes));
+      return typeof said === 'object' && said !== null && !Array.isArray(said) ? (said as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** A form as published now, for whoever manages its table: null when it isn't, or what it asks hasn't come ('change' says when it does). */
   async publishedForm(path: string, form: string): Promise<PublishedForm | null> {
     await this.base.update();
     const now = formsIn(await this.formRecords()).get(formKey(path, form));
-    return now?.t === 'form' ? { path, form, definition: now.definition, senders: now.senders, by: now.by, at: now.at } : null;
+    const definition = now?.t === 'form' ? await this.asked(now) : null;
+    return now?.t === 'form' && definition !== null ? { path, form, definition, senders: now.senders, by: now.by, at: now.at } : null;
   }
 
-  /** Every form published in the workspace now, for the devices that read their tables and turn entries into rows. */
+  /** Every form published in the workspace now, for the devices that read their tables and turn entries into rows. One whose questions haven't come is left out until they do ('change'). */
   async publishedForms(): Promise<PublishedForm[]> {
     await this.base.update();
     const out: PublishedForm[] = [];
     for (const r of formsIn(await this.formRecords()).values()) {
-      if (r.t === 'form') out.push({ path: r.path, form: r.form, definition: r.definition, senders: r.senders, by: r.by, at: r.at });
+      const definition = r.t === 'form' ? await this.asked(r) : null;
+      if (r.t === 'form' && definition !== null) out.push({ path: r.path, form: r.form, definition, senders: r.senders, by: r.by, at: r.at });
     }
     return out;
   }
 
-  /** The forms this device's member may send to, with how many it has sent to each. */
+  /** The forms this device's member may send to, with how many it has sent to each. One whose questions haven't come is left out until they do ('change'). */
   async formsFor(): Promise<FormToSend[]> {
     await this.base.update();
     const records = await this.formRecords();
@@ -4058,9 +4105,11 @@ export class Workspace {
     for (const r of formsIn(records).values()) {
       if (r.t !== 'form' || !maySend(state, r.senders, this.did)) continue;
       const sent = (records as readonly FormsRecord[]).filter((e) => e.t === 'form-entry' && e.path === r.path && e.form === r.form && e.author === me).length;
-      const closes = closesOf(r.definition);
-      const one = onePerMember(r.definition);
-      out.push({ path: r.path, form: r.form, definition: r.definition, closes, onePerMember: one, sent, canSend: (closes === null || Date.now() <= closes) && !(one && sent > 0) });
+      const definition = await this.asked(r);
+      if (definition === null) continue;
+      const closes = r.closes ?? null;
+      const one = r.one === true;
+      out.push({ path: r.path, form: r.form, definition, closes, onePerMember: one, sent, canSend: (closes === null || Date.now() <= closes) && !(one && sent > 0) });
     }
     return out;
   }
@@ -4127,7 +4176,7 @@ export class Workspace {
       const read = parts.every((p) => p.state === 'here') ? entryOf(parts.map((p) => (p as { bytes: Uint8Array }).bytes)) : null;
       if (read === null) continue;
       const form = current.get(formKey(path, r.form));
-      const closes = form?.t === 'form' ? closesOf(form.definition) : null;
+      const closes = form?.t === 'form' ? (form.closes ?? null) : null;
       out.push({ path, form: r.form, entry: r.entry, author: r.author, device: r.device, at: r.at, value: read.entry, late: closes !== null && r.at > closes, refs: refs.map((ref, i) => ({ field: read.fields[i]!, ref })) });
     }
     return out;
@@ -4792,13 +4841,14 @@ export class Workspace {
     const values = this.requireValues();
     if (contents.length === 0) return [];
     // Someone who only gives something seals it to whoever may take it; anything else is a writer's.
-    if (!this.writable && !(typeof opts.for === 'object' && 'to' in opts.for)) throw new Error(NOT_YET_A_WRITER);
+    if (!this.writable && opts.for !== 'members' && !(typeof opts.for === 'object' && 'to' in opts.for)) throw new Error(NOT_YET_A_WRITER);
     const under = await this.keyForValues(opts.path, opts.for ?? 'readers');
     return values.put(contents.map((c) => sealValue(c, under, this.k0)));
   }
 
   private async keyForValues(path: string, readers: ValueReaders): Promise<Parameters<typeof sealValue>[1]> {
     if (!isWorkspacePath(path)) throw new Error('a value is on a path in the workspace');
+    if (readers === 'members') return 'members';
     if (typeof readers === 'object') return 'to' in readers ? { to: readers.to, random: randomBytesOf } : this.groupKey(readers.group);
     const actor = await this.actor();
     const key = readers === 'editors' ? await editorsKey(actor, path) : await keyForWrite(actor, [path]);

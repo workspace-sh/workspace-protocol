@@ -217,8 +217,8 @@ then does replication start.
 **Built.**
 
 **Inside a workspace** (`workspace/src/forms.ts`). A `form` record publishes
-a table's form view: its definition, who may send, and the form's sealing
-key. The sealing key is an Ed25519 pair whose seed is sealed under the
+a table's form view: where its definition is (a value for every member), who
+may send, and the form's sealing key. The sealing key is an Ed25519 pair whose seed is sealed under the
 content key covering the table's path, so exactly the table's readers can
 open entries. A `form-entry` record is the sender's own invocation of
 `/workspace/files/submit`. Its content travels beside it, sealed to the

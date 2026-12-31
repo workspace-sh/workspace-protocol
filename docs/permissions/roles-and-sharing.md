@@ -180,7 +180,7 @@ grant covers, signed by the device using it, carrying the chain as proofs:
 | `/workspace/files/edit/join` | `{base, writerKey, blobs?, values?}` | Collaborator, Manager, Admin |
 | `/workspace/files/read/form` | `{share}` | a form link |
 | `/workspace/files/edit/add` | `{share, entry, digest}` | a form link, through the visitor's own key |
-| `/workspace/files/share/form` | `{path, form, definition, senders, sealer, at}` to publish a form; `{path, form, unpublish, at}` to take it back | whoever manages the table's path, as the log says ([Forms](#forms)) |
+| `/workspace/files/share/form` | `{path, form, definition, closes?, one?, senders, sealer, at}` to publish a form; `{path, form, unpublish, at}` to take it back | whoever manages the table's path, as the log says ([Forms](#forms)) |
 | `/workspace/files/submit` | `{path, form, entry, values, sealer, at}` | a form's senders, as its record names them |
 | `/workspace/files/edit/take` | `{path, form, entry}` | whoever edits the table's path |
 | `/workspace/files/erase` | `{path, reason, at, sealed}`, or `{path, reason, at, whole}` for a whole table; `waits` for a request to be approved | whoever manages the table's path; for `expired` and `asked`, whoever edits it ([Erasing for good](../format/values.md#erasing-for-good)) |
@@ -397,13 +397,16 @@ Decided 16 Dec 2026 (maintainer decision).
 
 - **Publishing.** A `form` record, an invocation of
   `/workspace/files/share/form`, from someone who manages the table's path
-  (the Owner, an Admin, a Manager, or a Manager given the path). It carries
-  the form's definition (the `.table` library's FormDefinition, which a
-  sender draws and checks without the table), who may send (all members,
-  groups, or members by DID), and the form's sealing key. The record is
-  plain inside the log, which `K0` encrypts as a whole: every member reads
-  the form, members admitted to a path alone included, and nobody else.
-  Published again, it replaces what it said; `unpublish` takes it back.
+  (the Owner, an Admin, a Manager, or a Manager given the path). It says
+  where the form's definition is (the `.table` library's FormDefinition, which
+  a sender draws and checks without the table), who may send (all members,
+  groups, or members by DID), and the form's sealing key. What a form asks is
+  somebody's words, so it is a [value](../format/values.md), sealed under `K0`:
+  every member reads the form, members admitted to a path alone included, and
+  nobody else. The record keeps what the log goes by: when the form closes,
+  and whether it takes one entry each. Published again, it replaces what it
+  said; `unpublish` takes it back, and so does erasing the whole table. What
+  it asked before is then cleared from every device.
 - **Who may send** is decided from the record, as the log stands when an
   entry is applied, the way what a group gives is: no delegation is issued
   to each sender, so a form for all members or a group follows who is in

@@ -16,9 +16,10 @@
 //             the old path count as brought on the new one from then on, so
 //             whoever edits there can end them.
 //
-// A member's answer to a form is brought by its record in the system view
-// instead (forms.ts): its sender needn't be a writer, and has no entry to say
-// it in.
+// What a form asks, and a member's answer to it, are brought by their records
+// in the system view instead (forms.ts): whoever wrote one needn't be a
+// writer, and has no entry to say it in. What a form asks is over once a later
+// record says so, with no entry to end it.
 //
 // Ending a value takes an edit of every path it was brought on, which `apply`
 // has already checked against the paths in the block's header.
@@ -30,6 +31,7 @@ import b4a from 'b4a';
 import { open, publicKeyFromDid, seal, SEAL_OVERHEAD, unwrap, wrap, type Did, type LogKey, type MultiLog, type ValueRange, type ValuesLog, type ValuesStore } from '@workspace.sh/p2p-runtime';
 
 import { unwrapData, type SystemRecord } from './base.ts';
+import { formKey } from './forms.ts';
 import { isDid, isWorkspacePath, MAX_BOXES, pathUnder, readBlock, readBoxes, type BlockHeader, type Keyring, type KeyRef } from './keys.ts';
 import { readRuns, runsOf } from './value-runs.ts';
 import type { ValueRef, ValuesChange, ValueState } from './values-types.ts';
@@ -64,14 +66,18 @@ export function paddedLength(length: number): number {
 
 /**
  * A value as its blocks: a header naming its key (by id, or boxed to its
- * readers), the content sealed under it with its length and its padding, cut
+ * readers, or saying it is for every member, who all hold the workspace's own),
+ * the content sealed under it with its length and its padding, cut
  * into blocks, each sealed again under the workspace's own key.
  */
-export function sealValue(content: Uint8Array, under: { ref: KeyRef; key: Uint8Array } | { to: readonly string[]; random: (n: number) => Uint8Array }, k0: Uint8Array): Uint8Array[] {
+export function sealValue(content: Uint8Array, under: { ref: KeyRef; key: Uint8Array } | { to: readonly string[]; random: (n: number) => Uint8Array } | 'members', k0: Uint8Array): Uint8Array[] {
   if (content.byteLength > MAX_VALUE_BYTES) throw new Error(`a value is at most ${MAX_VALUE_BYTES} bytes, got ${content.byteLength}`);
   let key: Uint8Array;
   let head: Uint8Array;
-  if ('ref' in under) {
+  if (under === 'members') {
+    key = k0;
+    head = b4a.from(JSON.stringify({ members: true }));
+  } else if ('ref' in under) {
     key = under.key;
     head = b4a.from(JSON.stringify({ key: under.ref.id }));
   } else {
@@ -102,10 +108,13 @@ export function openValue(blocks: readonly Uint8Array[], ring: Keyring, selves: 
     const view = new DataView(whole.buffer, whole.byteOffset, whole.byteLength);
     if (whole[0] !== VALUE) return { state: 'damaged' };
     const body = 5 + view.getUint32(1);
-    const head = JSON.parse(b4a.toString(whole.subarray(5, body))) as { key?: unknown; to?: unknown };
+    const head = JSON.parse(b4a.toString(whole.subarray(5, body))) as { key?: unknown; to?: unknown; members?: unknown };
     let key: Uint8Array | null = null;
     let sealed: Extract<ValueState, { state: 'here' }>['for'] = 'to';
-    if (typeof head.key === 'string') {
+    if (head.members === true) {
+      key = k0;
+      sealed = 'members';
+    } else if (typeof head.key === 'string') {
       key = ring.named(head.key);
       const kind = ring.kindOf(head.key);
       sealed = kind === 'editors' || kind === 'group' ? kind : 'readers';
@@ -178,25 +187,33 @@ interface Known {
   erased: boolean;
 }
 
+/** Values a form's record brought: what it asks, or an answer to it. */
+export interface FormValues {
+  refs: readonly ValueRef[];
+  path: string;
+  /** Published again since, taken back, or its table erased whole. */
+  over: boolean;
+}
+
 /** Every value the log has brought, and what became of it: built from the data view's blocks, in order. */
 export class ValueIndex {
   private readonly blocks: Array<{ by: LogKey; paths: readonly string[]; said: EntryValues } | null> = [];
   private known = new Map<string, Known>();
   private families = new Map<Known, Known[]>();
   private readonly owns: (writer: LogKey, log: LogKey) => boolean;
-  /** Members' answers to forms, as the system view has them, brought before any entry. */
-  private answers: ReadonlyArray<{ refs: readonly ValueRef[]; path: string }> = [];
+  /** What forms ask, and members' answers to them, as the system view has them, brought before any entry. */
+  private forms: readonly FormValues[] = [];
 
   /** `owns`: whether a values log is the one of the device that writes to `writer`. */
   constructor(owns: (writer: LogKey, log: LogKey) => boolean) {
     this.owns = owns;
   }
 
-  /** The values members' answers brought, all of them as the log has them now. */
-  setAnswers(answers: ReadonlyArray<{ refs: readonly ValueRef[]; path: string }>): void {
-    const same = (a: { refs: readonly ValueRef[]; path: string }, b: typeof a | undefined) => b !== undefined && a.path === b.path && a.refs.length === b.refs.length && a.refs.every((r, i) => nameOf(r) === nameOf(b.refs[i]!));
-    if (answers.length === this.answers.length && answers.every((a, i) => same(a, this.answers[i]))) return;
-    this.answers = answers;
+  /** The values forms and members' answers brought, all of them as the log has them now. */
+  setForms(forms: readonly FormValues[]): void {
+    const same = (a: FormValues, b: FormValues | undefined) => b !== undefined && a.path === b.path && a.over === b.over && a.refs.length === b.refs.length && a.refs.every((r, i) => nameOf(r) === nameOf(b.refs[i]!));
+    if (forms.length === this.forms.length && forms.every((f, i) => same(f, this.forms[i]))) return;
+    this.forms = forms;
     // Entries already read may name one that had not been heard of.
     this.refold();
   }
@@ -227,7 +244,9 @@ export class ValueIndex {
   private refold(): void {
     this.known = new Map();
     this.families = new Map();
-    for (const { refs, path } of this.answers) for (const ref of refs) this.bring(ref, [path]);
+    for (const { refs, path, over } of this.forms) {
+      for (const ref of refs) if (this.bring(ref, [path]) && over) this.known.get(nameOf(ref))!.erased = true;
+    }
     for (const block of this.blocks) if (block !== null) this.fold(block);
   }
 
@@ -509,7 +528,11 @@ export class Values {
     // The base's first writer is the Owner's device, which isn't a recorded member: it acts as the root.
     this.writers.set(this.base.key, this.rootDid);
     if (this.creators !== undefined) this.owners.set(this.creators, this.rootDid);
-    const answers: Array<{ refs: ValueRef[]; path: string }> = [];
+    const forms: FormValues[] = [];
+    const asked = new Map<string, FormValues>();
+    const end = (f: FormValues | undefined) => {
+      if (f !== undefined) f.over = true;
+    };
     let at = 0;
     for (; at < length && (await this.holds('system', at)); at++) {
       const r = JSON.parse(b4a.toString(await this.base.getSystem(at))) as SystemRecord;
@@ -517,15 +540,23 @@ export class Values {
       if (r.t === 'writer') {
         this.writers.set(r.key, r.did);
         if (r.values !== undefined && !this.owners.has(r.values)) this.owners.set(r.values, r.did);
-      } else if (r.t === 'form-entry') {
-        const refs = readRuns(r.values) ?? [];
+      } else if (r.t === 'form' || r.t === 'unform' || r.t === 'form-entry') {
+        // Only what a form asks now is kept, and an answer until an entry ends it.
+        if (r.t !== 'form-entry') end(asked.get(formKey(r.path, r.form)));
+        const refs = (r.t === 'unform' ? null : readRuns(r.t === 'form' ? r.definition : r.values)) ?? [];
         const log = refs[0]?.log;
-        if (log === undefined) continue;
-        if (!this.owners.has(log)) this.owners.set(log, r.device);
-        if (this.owners.get(log) === r.device) answers.push({ refs, path: r.path });
+        if (log === undefined || r.t === 'unform') continue;
+        const by = r.t === 'form' ? r.by : r.device;
+        if (!this.owners.has(log)) this.owners.set(log, by);
+        if (this.owners.get(log) !== by) continue;
+        const made = { refs, path: r.path, over: false };
+        forms.push(made);
+        if (r.t === 'form') asked.set(formKey(r.path, r.form), made);
+      } else if (r.t === 'erase' && r.whole === true) {
+        for (const f of forms) if (f.path === r.path) end(f);
       }
     }
-    this.index.setAnswers(answers);
+    this.index.setForms(forms);
     this.ownersRead = { length: at, rewrites, all: at === length };
   }
 

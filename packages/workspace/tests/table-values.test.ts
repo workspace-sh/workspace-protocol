@@ -134,6 +134,55 @@ test('a table that moved takes its values with it: ending them names where it is
   await until('it to go everywhere', async () => (await how(owner, cell!)) === '(erased)');
 });
 
+test('what a form asks is a value for every member: over once it is published again, taken back, or its table is erased whole', async (t) => {
+  const { owner, join: joinAs } = await team(t);
+  const vera = await joinAs('vera', 'viewer');
+  const late = await joinAs('late', 'manager');
+  meet(owner, vera);
+  const titled = (title: string) => ({ ...FORM, definition: { ...FORM.definition, title } });
+  type Read = { formRecords(): Promise<Array<{ t: string; definition?: Array<{ log: string; first: number; counts: number[] }> }>> };
+  const forms = async (d: Device) => (await (d.ws as unknown as Read).formRecords()).filter((r) => r.t === 'form');
+  const refs = async (d: Device) => (await forms(d)).map((r) => ({ log: r.definition![0]!.log, first: r.definition![0]!.first, count: r.definition![0]!.counts[0]! }));
+  const title = async (d: Device) => (await d.ws.formsFor())[0]?.definition.title;
+
+  await owner.ws.publishForm(titled('What was it like on the farm'));
+  await until('it to reach a member', async () => (await title(vera)) === 'What was it like on the farm');
+  assert.ok(!JSON.stringify(await forms(vera)).includes('farm'), 'the record has none of its words');
+  await owner.ws.publishForm(titled('What was it like in the town'));
+  await until('what it asks now', async () => (await title(vera)) === 'What was it like in the town');
+  const [first, second] = await refs(owner);
+  for (const d of [owner, vera]) await until('what it asked before to go', async () => (await how(d, first!)) === '(erased)');
+  for (const d of [owner, vera]) assert.deepEqual(await filesHolding(d, text('on the farm')), []);
+
+  // One that has the record, and not yet what it asks, leaves the form out, and says when it comes.
+  const off = meetLogOnly(owner, late);
+  await until('the record', async () => (await forms(late)).length === 2);
+  assert.deepEqual([await late.ws.formsFor(), await late.ws.publishedForms(), await late.ws.publishedForm(TABLE, 'signup')], [[], [], null]);
+  await off();
+  // The log is all there: only what is asked is still to come.
+  let heard = 0;
+  late.ws.on('change', () => heard++);
+  meet(owner, late);
+  await until('what it asks to come', async () => (await title(late)) === 'What was it like in the town' && heard > 0);
+
+  // An answer nobody has taken in, and what it was asked, go with the table.
+  await vera.ws.sendFormEntry({ path: TABLE, form: 'signup', entry: answer('veras-answer-0000009') });
+  await until('the answer', async () => (await owner.ws.formEntries(TABLE)).length === 1);
+  const [entry] = await owner.ws.formEntries(TABLE);
+  await owner.ws.erase({ path: TABLE, reason: 'chosen', whole: true }, { entry: text('{}'), paths: [TABLE] });
+  for (const d of [owner, vera, late]) {
+    for (const ref of [second!, ...entry!.refs.map((r) => r.ref)]) await until('it all to go', async () => (await how(d, ref)) === '(erased)');
+    assert.deepEqual([await d.ws.formsFor(), await d.ws.publishedForms()], [[], []]);
+  }
+  await assert.rejects(vera.ws.sendFormEntry({ path: TABLE, form: 'signup', entry: answer('veras-answer-0000010') }), /isn’t open/);
+
+  // The table made again has a form again, until that is taken back.
+  await owner.ws.publishForm(titled('What was it like by the sea'));
+  await until('it to reach a member', async () => (await title(vera)) === 'What was it like by the sea');
+  await owner.ws.unpublishForm(TABLE, 'signup');
+  for (const d of [owner, vera]) await until('that to go', async () => (await how(d, (await refs(d))[2]!)) === '(erased)');
+});
+
 test('an answer that came before the log did is waited for, never shown as empty', async (t) => {
   const { owner, join: joinAs } = await team(t);
   const vera = await joinAs('vera', 'viewer');

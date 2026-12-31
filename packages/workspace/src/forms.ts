@@ -1,12 +1,14 @@
 // Forms inside a workspace (workspace-protocol#166): a member who can't read a
 // table sends an entry to its form, and only the table's readers open it.
 //
-// - A `form` record publishes one of a table's form views: its definition
-//   (the `.table` library's FormDefinition, as JSON, which a sender draws and
-//   checks without the table), who may send (all members, groups, members),
-//   and the form's sealing key. Anyone who manages the table's path publishes,
-//   changes or takes back a form. The record is plain inside the log, which
-//   K0 encrypts as a whole: every member reads the form, and nobody else.
+// - A `form` record publishes one of a table's form views: where its
+//   definition is (the `.table` library's FormDefinition, as JSON, which a
+//   sender draws and checks without the table), who may send (all members,
+//   groups, members), and the form's sealing key. Anyone who manages the
+//   table's path publishes, changes or takes back a form. What a form asks is
+//   somebody's words, so it is a value (values.ts), sealed for every member,
+//   and is over once the form is published again or taken back, or its table
+//   is erased whole. The record keeps only what the log goes by.
 // - The sealing key is an Ed25519 key pair made for the form, at one epoch of
 //   the key of the table's editors (editors.ts): entries are wrapped to its public
 //   half, and its seed is sealed under that key, so exactly those who edit the
@@ -57,8 +59,11 @@ export type FormRecord = {
   t: 'form';
   path: string;
   form: string;
-  /** The `.table` library's FormDefinition, as JSON. */
-  definition: Record<string, unknown>;
+  /** Where the `.table` library's FormDefinition is, as JSON: a value for every member, in the publisher's values log. */
+  definition: ValueRun[];
+  /** What of it the log itself goes by: when it closes (epoch ms), and whether it takes one entry per member. */
+  closes?: number;
+  one?: true;
   senders: FormSenders;
   sealer: FormSealer;
   by: Did;
@@ -95,6 +100,7 @@ export const MAX_DEFINITION_BYTES = 64 * 1024;
 /** The most questions one entry answers, and the most blocks all of it takes. */
 const MAX_ENTRY_VALUES = 1_001;
 const MAX_ENTRY_BLOCKS = 4_096;
+const MAX_DEFINITION_BLOCKS = 8;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** The day of a time, epoch ms: all the log says of when an entry was made. Its order still gives a rough time. */
@@ -136,10 +142,13 @@ export function closesOf(definition: Record<string, unknown>): number | null {
 /** Whether a definition allows one entry per member. */
 export const onePerMember = (definition: Record<string, unknown>): boolean => definition.max_per_person === 1;
 
-/** The current record of each form (a `form` or `unform`), by path and form id. */
+/** The current record of each form (a `form` or `unform`), by path and form id. A table erased whole has none. */
 export function formsIn(records: readonly SystemRecord[]): Map<string, FormRecord | UnformRecord> {
   const out = new Map<string, FormRecord | UnformRecord>();
-  for (const r of records as readonly (SystemRecord | FormsRecord)[]) if (r.t === 'form' || r.t === 'unform') out.set(formKey(r.path, r.form), r);
+  for (const r of records) {
+    if (r.t === 'form' || r.t === 'unform') out.set(formKey(r.path, r.form), r);
+    else if (r.t === 'erase' && r.whole === true) for (const [key, form] of out) if (form.path === r.path) out.delete(key);
+  }
   return out;
 }
 
@@ -176,15 +185,16 @@ export function checkPublish(a: Invoked, rank: number, records: readonly SystemR
     const now = formsIn(records).get(formKey(path, form));
     return now?.t === 'form' ? { t: 'unform', path, form, by: a.issuer, at, cid: a.cid } : null;
   }
-  const definition = a.args.definition;
-  if (typeof definition !== 'object' || definition === null || Array.isArray(definition)) return null;
-  if (JSON.stringify(definition).length > MAX_DEFINITION_BYTES) return null;
+  const { definition, closes, one } = a.args;
+  const refs = readRuns(definition);
+  if (refs === null || refs.length !== 1 || refs[0]!.count > MAX_DEFINITION_BLOCKS) return null;
+  if ((closes !== undefined && !Number.isSafeInteger(closes)) || (one !== undefined && one !== true)) return null;
   const senders = readSenders(a.args.senders);
   const sealer = readSealer(a.args.sealer);
   // Under the table's editors' key, and no wider one: a viewer never opens an entry.
   if (senders === null || sealer === null || sealer.under.scope.kind !== 'editors' || !scopeCovers(sealer.under.scope, path)) return null;
   if (!records.some((r) => r.t === 'key' && r.id === sealer.under.id && r.epoch === sealer.under.epoch)) return null;
-  return { t: 'form', path, form, definition: definition as Record<string, unknown>, senders, sealer, by: a.issuer, at, cid: a.cid };
+  return { t: 'form', path, form, definition: definition as ValueRun[], ...(closes === undefined ? {} : { closes: closes as number }), ...(one ? { one } : {}), senders, sealer, by: a.issuer, at, cid: a.cid };
 }
 
 /**
@@ -204,8 +214,7 @@ export function checkEntry(a: Invoked, state: Membership, records: readonly Syst
   const now = formsIn(records).get(formKey(path, form));
   if (now?.t !== 'form') return null;
   if (!maySend(state, now.senders, a.issuer)) return null;
-  const closes = closesOf(now.definition);
-  if (closes !== null && at > closes) return null;
+  if (now.closes !== undefined && at > now.closes) return null;
   const all = records as readonly (SystemRecord | FormsRecord)[];
   // Any sealer the form has had: a sender may have drawn it before it was published again.
   if (!all.some((r) => r.t === 'form' && r.path === path && r.form === form && r.sealer.did === sealer)) return null;
@@ -213,7 +222,7 @@ export function checkEntry(a: Invoked, state: Membership, records: readonly Syst
   for (const r of all) {
     if (r.t !== 'form-entry' || r.form !== form || r.path !== path) continue;
     if (r.entry === entry) return null;
-    if (onePerMember(now.definition) && r.author === author) return null;
+    if (now.one && r.author === author) return null;
   }
   return { t: 'form-entry', path, form, entry, author, device: a.issuer, at, sealer, values: a.args.values as ValueRun[], cid: a.cid };
 }
