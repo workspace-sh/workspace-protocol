@@ -174,11 +174,12 @@ sit apart from the app's own items, so none can look built in.
 ## What a part is called
 
 A part of a value is an element with an `:id`, and a screen reader says
-its text. Where that isn't enough, `:aria-label` says it instead: each of
-a board's empty squares looks the same, and reads the same.
+its text. Where that doesn't say enough, `:aria-label` is said instead:
+"⬜" is a white square to a screen reader, and what matters is that
+nobody has opened it.
 
 ```clojure
-[:td {:id (str x "-" y) :aria-label (str "Row " y ", column " x ", hidden")} "·"]
+[:td {:id (:id square) :aria-label (when-not (:open square) "Hidden")} (:face square)]
 ```
 
 - **It's spoken, never drawn,** as one line of plain text, cut at 80
@@ -186,6 +187,8 @@ a board's empty squares looks the same, and reads the same.
 - **It says what a part is called, not what it is.** A part is a button
   to a screen reader whatever it's called, and there's no attribute that
   makes it anything else.
+- **Not where it is:** the app says a table cell's row and column itself.
+- **`nil` is no name,** and the text is said.
 - **Only a part has one:** on an element without an `:id` it's an error.
   A picture's words are its `:alt`.
 
