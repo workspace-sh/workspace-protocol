@@ -986,6 +986,7 @@ export class WorkspaceChild {
           ...(params.clears ? { clears: params.clears } : {}),
           ...(params.replaces ? { replaces: params.replaces } : {}),
           ...(params.moved ? { moved: params.moved } : {}),
+          ...(params.made ? { made: true } : {}),
         });
         return { ok: true } satisfies WsWriteResult;
       }

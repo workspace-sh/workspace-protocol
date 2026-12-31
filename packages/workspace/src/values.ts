@@ -30,7 +30,7 @@
 import b4a from 'b4a';
 import { open, publicKeyFromDid, seal, SEAL_OVERHEAD, unwrap, wrap, type Did, type LogKey, type MultiLog, type ValueRange, type ValuesLog, type ValuesStore } from '@workspace.sh/p2p-runtime';
 
-import { unwrapData, type SystemRecord } from './base.ts';
+import { pathNow, tablesMovedIn, unwrapData, type SystemRecord } from './base.ts';
 import { formKey } from './forms.ts';
 import { isDid, isWorkspacePath, MAX_BOXES, pathUnder, readBlock, readBoxes, type BlockHeader, type Keyring, type KeyRef } from './keys.ts';
 import { readRuns, runsOf } from './value-runs.ts';
@@ -197,7 +197,9 @@ export interface FormValues {
 
 /** Every value the log has brought, and what became of it: built from the data view's blocks, in order. */
 export class ValueIndex {
-  private readonly blocks: Array<{ by: LogKey; paths: readonly string[]; said: EntryValues } | null> = [];
+  private readonly blocks: Array<{ by: LogKey; paths: readonly string[]; said: EntryValues; made: boolean } | null> = [];
+  /** Where tables went, as the blocks say: what one brings at an old path is on the path the table has now. */
+  private tables: Array<Extract<SystemRecord, { t: 'table-moved' }>> = [];
   private known = new Map<string, Known>();
   private families = new Map<Known, Known[]>();
   private readonly owns: (writer: LogKey, log: LogKey) => boolean;
@@ -228,7 +230,7 @@ export class ValueIndex {
     const { bytes, by } = unwrapData(stored);
     const header = by === undefined ? undefined : readBlock(bytes)?.header;
     const said = header === undefined ? null : readValuesHeader(header);
-    const block = said === null ? null : { by: by!, paths: header!.paths, said };
+    const block = said === null ? null : { by: by!, paths: header!.paths, said, made: header!.made === true };
     this.blocks.push(block);
     if (block !== null) this.fold(block);
   }
@@ -244,6 +246,7 @@ export class ValueIndex {
   private refold(): void {
     this.known = new Map();
     this.families = new Map();
+    this.tables = [];
     for (const { refs, path, over } of this.forms) {
       for (const ref of refs) if (this.bring(ref, [path]) && over) this.known.get(nameOf(ref))!.erased = true;
     }
@@ -260,12 +263,15 @@ export class ValueIndex {
     return true;
   }
 
-  private fold({ by, paths, said }: NonNullable<(typeof this.blocks)[number]>): void {
+  private fold({ by, paths, said, made }: NonNullable<(typeof this.blocks)[number]>): void {
     const brought = new Set<string>();
+    const moves = tablesMovedIn({ paths, moved: said.moved, made }, this.tables);
+    if (moves.length > 0) this.tables.push({ t: 'table-moved', moves });
+    const at = this.tables.length === 0 ? paths : paths.map((p) => pathNow(this.tables, p));
     for (const ref of said.values) {
-      if (paths.length > 0 && this.owns(by, ref.log) && this.bring(ref, paths)) brought.add(nameOf(ref));
+      if (paths.length > 0 && this.owns(by, ref.log) && this.bring(ref, at)) brought.add(nameOf(ref));
     }
-    const mayEnd = (k: Known | undefined): k is Known => k !== undefined && k.paths.every((p) => paths.includes(p));
+    const mayEnd = (k: Known | undefined): k is Known => k !== undefined && k.paths.every((p) => paths.includes(p) || at.includes(p));
     for (const { from: old, to } of said.replaces) {
       const from = this.known.get(nameOf(old));
       const into = this.known.get(nameOf(to));

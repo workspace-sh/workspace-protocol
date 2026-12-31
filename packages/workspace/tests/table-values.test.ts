@@ -134,6 +134,36 @@ test('a table that moved takes its values with it: ending them names where it is
   await until('it to go everywhere', async () => (await how(owner, cell!)) === '(erased)');
 });
 
+test('a value brought where a table was is on the path the table has: whoever edits it there ends it, and whoever wrote it late ends what it stands for', async (t) => {
+  const { owner, join: joinAs } = await team(t);
+  const ed = await joinAs('ed', 'editor');
+  const off = meet(owner, ed);
+  await until('it to be able to write', () => ed.ws.writable);
+  const NEW = 'Moved.table';
+  const paths = (d: Device, ref: unknown) => (d.ws as unknown as { values: { pathsOf(ref: unknown): readonly string[] | null } }).values.pathsOf(ref);
+  const [before] = await owner.ws.putValues([text('before')], { path: TABLE });
+  await owner.ws.write(text('{}'), { paths: [TABLE], values: [before!], made: true });
+  await until('it to come', async () => (await how(ed, before!)) === 'before');
+  await off();
+  await owner.ws.write(text('{}'), { paths: [TABLE, NEW], moved: [{ from: TABLE, to: NEW }] });
+  // Not having heard: an edit there, which stands for what there was.
+  const [late] = await ed.ws.putValues([text('late')], { path: TABLE });
+  await ed.ws.write(text('{}'), { paths: [TABLE], values: [late!], replaces: [{ from: before!, to: late! }] });
+  meet(owner, ed);
+  for (const d of [owner, ed]) {
+    await until('it to be the one', async () => (await how(d, before!)) === 'late');
+    assert.deepEqual([paths(d, before!), paths(d, late!)], [[NEW], [NEW]]);
+  }
+  // Another table made at the first place has its own.
+  const [other] = await owner.ws.putValues([text('another')], { path: TABLE });
+  await owner.ws.write(text('{}'), { paths: [TABLE], values: [other!], made: true });
+  await until('that to come', async () => (await how(ed, other!)) === 'another');
+  assert.deepEqual(paths(ed, other!), [TABLE]);
+  await owner.ws.write(text('{}'), { paths: [NEW], clears: [late!] });
+  for (const d of [owner, ed]) await until('it to go', async () => (await how(d, late!)) === '(erased)' && (await how(d, before!)) === '(erased)');
+  assert.equal(await how(ed, other!), 'another');
+});
+
 test('what a form asks is a value for every member: over once it is published again, taken back, or its table is erased whole', async (t) => {
   const { owner, join: joinAs } = await team(t);
   const vera = await joinAs('vera', 'viewer');

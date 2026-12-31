@@ -502,10 +502,10 @@ export type Params =
   | { method: 'formLink'; op: 'add'; link: string; answerHex: Hex; seedHex: Hex; timeoutMs?: number }
   /**
    * `group`: sealed under that group's key, which only its members hold; the writer must be one. `editors`: to
-   * those who edit its one path. `values`: the values it brings, which `wsValues` put; `clears`, `replaces` and
-   * `moved` as `Workspace.write` says.
+   * those who edit its one path. `values`: the values it brings, which `wsValues` put; `clears`, `replaces`,
+   * `moved` and `made` as `Workspace.write` says.
    */
-  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string; editors?: boolean; values?: ValueRef[]; clears?: ValueRef[]; replaces?: Array<{ from: ValueRef; to: ValueRef }>; moved?: Array<{ from: string; to: string }> }
+  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string; editors?: boolean; values?: ValueRef[]; clears?: ValueRef[]; replaces?: Array<{ from: ValueRef; to: ValueRef }>; moved?: Array<{ from: string; to: string }>; made?: true }
   | { method: 'wsEntries'; handle: string }
   | { method: 'wsEntriesSince'; handle: string; from: number; epoch?: string }
   /** Every entry with the writer key it came from, and this device's own writer key. */

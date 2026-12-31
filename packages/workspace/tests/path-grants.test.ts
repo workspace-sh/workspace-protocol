@@ -12,7 +12,7 @@ import { decodeDelivery } from '@workspace.sh/portable-bootstrap';
 
 import { ROOT, ROOT_DID, asRoot, member } from './signers.ts';
 
-import { admitMember, appendKey, askToWrite, baseDataLog, keyRecords, membership, recordGrant, removeMember, setRole, systemRecords, unwrapData, workspaceApply, type Signer } from '../src/base.ts';
+import { admitMember, appendKey, askToWrite, baseDataLog, keyRecords, membership, recordGrant, removeMember, setRole, systemRecords, tableNow, unwrapData, workspaceApply, type Signer } from '../src/base.ts';
 import { holdersOf, keyForWrite, linkedKeysToGive, moveShared, pathGrantEnvelope, shareWithMember, type Actor } from '../src/access.ts';
 import { boxTo, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock } from '../src/keys.ts';
 import { principalFromSeed } from '@workspace.sh/ucan-boundary';
@@ -251,4 +251,62 @@ test('the log refuses a path grant that gives more than its maker holds, or more
   const carolActor: Actor = { base: w.admin, signer: stale, rootDid: ROOT_DID, selves: [self(CAROL)], random };
   const carolSharer = { k0: K0, resource: RESOURCE, issuer: stale.principal, membership: stale.membership };
   await assert.rejects(shareWithMember(carolActor, { path: 'Projects/', did: dave, role: 'viewer', ...carolSharer }), /didn’t take that share/);
+});
+
+test('what is written where a table was needs the right to edit it where it is now, until another table is made there', async () => {
+  const w = await workspace();
+  await w.scoped(BOB, 'Shared/', 'editor');
+  await w.whole(CAROL);
+  const seal = async (actor: Actor, s: string, paths: string[], more: Record<string, unknown> = {}) => {
+    const key = (await keyForWrite(actor, paths))!;
+    await baseDataLog(actor.base).append(sealBlock(text(s), key.ref, key.key, paths, more));
+  };
+  const as = async (name: string, seed: Uint8Array): Promise<Actor> => {
+    const base = await w.open(name);
+    const signer = seed === BOB ? await grantSigner(base, seed) : await member(seed);
+    assert.equal(await askToWrite(base, signer, ROOT_DID, undefined), true);
+    return { base, signer, rootDid: ROOT_DID, selves: [self(seed)], random };
+  };
+  const [b, c] = [await as('bob', BOB), await as('carol', CAROL)];
+  const OLD = 'Shared/Guests.table';
+  const NEW = 'Private/Guests.table';
+  await w.admin.update();
+  await seal(w.root, 'made', [OLD], { made: true });
+  await b.base.update();
+  await seal(b, 'Bob, before it is moved', [OLD]);
+  await w.admin.update();
+  await seal(w.root, 'moved', [OLD, NEW], { moved: [{ from: OLD, to: NEW }] });
+  for (const d of [b, c]) await d.base.update();
+  // Both at the old place: Carol may edit where it went, and Bob may not, though he says that he makes one there.
+  await seal(c, 'Carol, who had not heard', [OLD]);
+  await seal(b, 'Bob, after', [OLD]);
+  await seal(b, 'Bob, its picture', [`${OLD}/tables/t/attachments/p.png`]);
+  await seal(b, 'Bob, saying he makes one', [OLD], { made: true });
+  await seal(b, 'Bob, another table', ['Shared/Other.table']);
+  const kept = async () => (await reads(w.admin, CAROL)).filter((s) => s !== 'made' && s !== 'moved');
+  assert.deepEqual((await kept()).sort(), ['Bob, another table', 'Bob, before it is moved', 'Carol, who had not heard']);
+
+  // Moved again from there by somebody who hadn't heard: the first stands, and that place is the table's too.
+  await seal(c, 'moved', [OLD, 'Shared/Theirs.table'], { moved: [{ from: OLD, to: 'Shared/Theirs.table' }] });
+  await b.base.update();
+  await seal(b, 'Bob, at the other', ['Shared/Theirs.table']);
+  assert.ok(!(await kept()).includes('Bob, at the other'));
+  assert.equal(tableNow(await systemRecords(w.admin), 'Shared/Theirs.table'), NEW);
+
+  // Another made there, by somebody who may: it's the folder's, and Bob edits it as any.
+  await seal(w.root, 'another', [OLD], { made: true });
+  await b.base.update();
+  await seal(b, 'Bob, in the new one', [OLD]);
+  assert.deepEqual((await kept()).slice(-2), ['another', 'Bob, in the new one']);
+  const records = await systemRecords(w.admin);
+  assert.deepEqual([tableNow(records, OLD), tableNow(records, NEW)], [OLD, NEW]);
+});
+
+test('where a table is, after several moves, a swap, and one made where another was', () => {
+  const at = (...moves: Array<Array<[string, string]>>) => moves.map((m) => ({ t: 'table-moved' as const, moves: m.map(([from, to]) => ({ from, to })) }));
+  assert.equal(tableNow(at([['A.table', 'B.table']], [['B.table', 'C.table']]), 'A.table'), 'C.table');
+  assert.equal(tableNow(at([['A.table', 'B.table'], ['B.table', 'A.table']]), 'A.table'), 'B.table');
+  assert.equal(tableNow(at([['A.table', 'B.table']], [['A.table', 'A.table']]), 'A.table'), 'A.table');
+  assert.equal(tableNow(at([['A.table', 'B.table']], [['A.table', 'A.table']], [['A.table', 'D.table']]), 'A.table'), 'D.table');
+  assert.equal(tableNow([], 'A.table'), 'A.table');
 });

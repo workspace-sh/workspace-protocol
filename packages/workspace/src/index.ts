@@ -556,6 +556,7 @@ export interface WriteOptions {
   clears?: readonly ValueRef[];
   replaces?: ReadonlyArray<{ from: ValueRef; to: ValueRef }>;
   moved?: ReadonlyArray<{ from: string; to: string }>;
+  made?: boolean;
 }
 
 /** What one `syncOnce` did. Defined with the IPC surface, so the apps' hosts need not load the engine for it. */
@@ -4341,7 +4342,9 @@ export class Workspace {
    * their path. `clears` erases values, and `replaces` ends some that this
    * entry's `values` stand for now, as `clearValues` and `sealValuesAgain` do
    * with an entry of their own. `moved`: the tables and folders this entry
-   * moves, so that their values go with them.
+   * moves, so that their values go with them. `made`: it makes the table it
+   * names. Both are in the open, so every device knows where a table that was
+   * at a path is.
    */
   async write(entry: Uint8Array, opts: WriteOptions = {}): Promise<void> {
     await this.dataLog.append(await this.endingEntry(entry, opts));
@@ -4350,10 +4353,11 @@ export class Workspace {
 
   private async endingEntry(entry: Uint8Array, opts: WriteOptions): Promise<Uint8Array> {
     const { values = [], clears = [], replaces = [], moved = [] } = opts;
+    const made = opts.made ? { made: true } : {};
     if (values.length > 0 && !opts.paths?.length) throw new Error('an entry that brings values names the path they are on');
-    if (clears.length + replaces.length === 0) return this.sealedEntry(entry, opts, valuesHeader({ values, moved }));
+    if (clears.length + replaces.length === 0) return this.sealedEntry(entry, opts, { ...made, ...valuesHeader({ values, moved }) });
     const { paths, latest } = await this.ending([...clears, ...replaces.map((r) => r.from)], opts.paths);
-    return this.sealedEntry(entry, { ...opts, paths }, valuesHeader({ values, clears, replaces: replaces.map((r) => ({ from: latest(r.from), to: r.to })), moved }));
+    return this.sealedEntry(entry, { ...opts, paths }, { ...made, ...valuesHeader({ values, clears, replaces: replaces.map((r) => ({ from: latest(r.from), to: r.to })), moved }) });
   }
 
   /** What an entry that ends these values has to name: every path they are on. And each as it was last sealed. */
