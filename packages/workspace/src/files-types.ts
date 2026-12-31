@@ -26,6 +26,12 @@ export interface SyncFilesInput {
    * them that this device shared and the log no longer knows is what was erased: it goes, and isn't shared again.
    */
   erasedIn?: string[];
+  /**
+   * Tables the log has deleted, with no other there since. A file in the folder of one isn't new: the table is still on
+   * its way out, or was put back and isn't recorded yet, so it is let be. One that this device fetched, and that is
+   * there with no table around it, came too late, and goes.
+   */
+  deletedIn?: string[];
 }
 
 export interface SyncFilesResult {

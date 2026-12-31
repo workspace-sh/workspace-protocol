@@ -1119,8 +1119,8 @@ export class WorkspaceChild {
         } satisfies WsListResult;
       }
       case 'wsSyncFiles': {
-        const { live, seen, textExtensions, unpacked, erasedIn } = params;
-        return this.require(params.handle).syncFiles({ live, seen, textExtensions, ...(unpacked === undefined ? {} : { unpacked }), ...(erasedIn === undefined ? {} : { erasedIn }) });
+        const { live, seen, textExtensions, unpacked, erasedIn, deletedIn } = params;
+        return this.require(params.handle).syncFiles({ live, seen, textExtensions, ...(unpacked === undefined ? {} : { unpacked }), ...(erasedIn === undefined ? {} : { erasedIn }), ...(deletedIn === undefined ? {} : { deletedIn }) });
       }
       case 'wsWriteBlob':
         return this.require(params.handle).writeBlob(hexToBytes(params.bytesHex), params.paths ? { paths: params.paths } : {});

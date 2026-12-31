@@ -594,6 +594,13 @@ export async function syncWorkingFiles(host: FilesHost, input: SyncFilesInput): 
       leftovers.set(path, id);
       continue;
     }
+    const deleted = ref === undefined ? input.deletedIn?.find((table) => path.startsWith(`${table}/`)) : undefined;
+    if (deleted !== undefined) {
+      const inside = path.slice(deleted.length + 1).split('/').slice(0, 2).join('/');
+      const table = await stat(placeOf(`${deleted}/${inside}/schema.json`)).then(() => true, () => false);
+      if (!table && state.held[path] === id) leftovers.set(path, id);
+      continue;
+    }
     if (!host.canWrite) continue;
 
     // The same content, gone from where it was: a move, not a new file.
