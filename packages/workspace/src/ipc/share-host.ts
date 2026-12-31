@@ -7,12 +7,12 @@
 // guest of the file.
 
 import b4a from 'b4a';
-import { watch } from 'fs';
 import { sep } from 'path';
 import { startSharing as start } from '@workspace.sh/share';
 import type { RelaySocketFactory } from '@workspace.sh/p2p-runtime/relay';
 
 import { folderFs } from '../share/folder.ts';
+import { watchEverything } from '../watcher.ts';
 import type { StartSharing } from './child.ts';
 
 /**
@@ -36,8 +36,8 @@ export function sharingHost(opts: { socket?: RelaySocketFactory; watch?: boolean
       ...(onLinkOff ? { onLinkOff } : {}),
       ...(socket ? { socket } : {}),
     });
-    const watcher = watching
-      ? watch(folder, { recursive: true }, (_event: string, name: string | Uint8Array | null) => {
+    const stopWatching = watching
+      ? watchEverything(folder, (_event, name) => {
           if (name === null) return;
           const path = typeof name === 'string' ? name : b4a.toString(name, 'utf8');
           sharing.changed(path.split(sep).join('/'));
@@ -55,7 +55,7 @@ export function sharingHost(opts: { socket?: RelaySocketFactory; watch?: boolean
       changed: (path) => sharing.changed(path),
       moved: (from, to) => sharing.moved(from, to),
       async close() {
-        watcher?.close();
+        stopWatching?.();
         await sharing.close();
       },
     };

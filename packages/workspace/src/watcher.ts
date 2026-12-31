@@ -25,7 +25,7 @@
 // chokidar, no injected platform factory.
 
 import { stat, readFile, readdir } from 'fs/promises';
-import { watch } from 'fs';
+import { lstatSync, readdirSync, watch } from 'fs';
 import { join, relative, sep } from 'path';
 
 import { sha256Hex } from '@workspace.sh/p2p-runtime';
@@ -88,6 +88,86 @@ function meansGone(err: unknown): boolean {
 }
 
 
+
+type Heard = (event: string, filename: string | Uint8Array | null) => void;
+
+/**
+ * Hear of every change under `folder`. The host's own recursive watch where it
+ * can; on Linux Node gives that up for one subfolder it may not read, or for
+ * more folders than the system watches. Then each folder is watched by itself,
+ * and what can't be is left out. Throws only where `folder` itself can't be.
+ */
+export function watchEverything(folder: string, heard: Heard): () => void {
+  let stop = () => {};
+  let stopped = false;
+  const oneByOne = () => {
+    if (!stopped) stop = watchEachFolder(folder, heard);
+  };
+  try {
+    const all = watch(folder, { recursive: true }, heard);
+    stop = () => all.close();
+    // One it can't read came later.
+    all.on('error', () => {
+      all.close();
+      try {
+        oneByOne();
+      } catch (error) {
+        console.warn('[watcher] the folder can’t be watched any more:', error);
+      }
+    });
+  } catch {
+    oneByOne();
+  }
+  return () => {
+    stopped = true;
+    stop();
+  };
+}
+
+function watchEachFolder(folder: string, heard: Heard): () => void {
+  const watchers = new Map<string, { close(): void }>();
+  const drop = (dir: string): void => {
+    for (const [at, watcher] of [...watchers]) {
+      if (at !== dir && !at.startsWith(`${dir}/`)) continue;
+      watcher.close();
+      watchers.delete(at);
+    }
+  };
+  const add = (dir: string): void => {
+    if (watchers.has(dir)) return;
+    const watcher = watch(join(folder, ...dir.split('/')), (event, filename) => {
+      if (!filename) return;
+      const name = String(filename);
+      const inside = dir === '' ? name : `${dir}/${name}`;
+      if (event === 'rename') drop(inside);
+      addWithin(inside);
+      heard(event, inside);
+    });
+    watcher.on('error', () => drop(dir));
+    watchers.set(dir, watcher);
+    let entries;
+    try {
+      entries = readdirSync(join(folder, ...dir.split('/')), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) if (entry.isDirectory()) addWithin(dir === '' ? entry.name : `${dir}/${entry.name}`);
+  };
+  /** A folder in the workspace, watched if it's one, if anything in it could be reported, and if it can be. */
+  const addWithin = (dir: string): void => {
+    if (watchers.has(dir) || !isWatchablePath(`${dir}/x`)) return;
+    try {
+      if (lstatSync(join(folder, ...dir.split('/'))).isDirectory()) add(dir);
+    } catch {
+      // Gone, not readable, or one more than the system watches.
+    }
+  };
+  add('');
+  return () => {
+    for (const watcher of watchers.values()) watcher.close();
+    watchers.clear();
+  };
+}
 
 /**
  * Watch a workspace's working tree.
@@ -231,7 +311,7 @@ export function watchWorkingTree(
     }
   };
 
-  const watcher = watch(folder, { recursive: true }, (event, filename) => {
+  const stopHearing = watchEverything(folder, (event, filename) => {
     if (stopped || !filename) return;
     // Normalise to `/` so a workspace-relative path means the same thing on
     // every host — it becomes a document key, and the same workspace on
@@ -247,7 +327,7 @@ export function watchWorkingTree(
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
     try {
-      watcher.close();
+      stopHearing();
     } catch {
       /* already closed */
     }
