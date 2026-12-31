@@ -49,6 +49,8 @@ pub const OPS: &[&str] = &[
     "answer",
     "apply",
     "unshown",
+    "repairs",
+    "repair",
     "reconnect",
     "record",
     "check",
@@ -70,6 +72,8 @@ fn dispatch(op: &str, input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<
         "answer" => answer_op(input),
         "apply" => apply_op(input),
         "unshown" => unshown_op(input),
+        "repairs" => Ok(repairs_op(input)?),
+        "repair" => repair_op(input),
         "reconnect" => {
             Ok(json!({ "text": markdown::reconnect(text(input, "text")?, text(input, "key")?)? }))
         }
@@ -390,6 +394,32 @@ fn unshown_op(input: &J) -> Result<J, String> {
             Ok(json!({ "refused": out.is_none(), "text": out.as_deref().unwrap_or(stored) }))
         }
         other => Err(format!("{other:?} isn't edited with values shown in it")),
+    }
+}
+
+/// A document's earlier versions, the newest first.
+fn earlier(input: &J) -> Vec<&str> {
+    let given = input.get("earlier").and_then(J::as_array);
+    given.into_iter().flatten().filter_map(J::as_str).collect()
+}
+
+fn repairs_op(input: &J) -> Result<J, String> {
+    let found = match text(input, "format")? {
+        "markdown" => markdown::repairs(text(input, "text")?, &earlier(input)),
+        _ => Vec::new(),
+    };
+    let one = |r: &markdown::Repair| json!({ "key": r.key, "half": r.half, "actions": r.actions, "value": r.value, "was": r.was, "now": r.now });
+    Ok(json!({ "repairs": found.iter().map(one).collect::<Vec<_>>() }))
+}
+
+fn repair_op(input: &J) -> Result<J, String> {
+    let keys = input.get("keys").and_then(J::as_array);
+    let keys: Vec<&str> = keys.into_iter().flatten().filter_map(J::as_str).collect();
+    match text(input, "format")? {
+        "markdown" => {
+            Ok(json!({ "text": markdown::repair(text(input, "text")?, &earlier(input), &keys) }))
+        }
+        other => Err(format!("{other:?} has no markers to repair")),
     }
 }
 
