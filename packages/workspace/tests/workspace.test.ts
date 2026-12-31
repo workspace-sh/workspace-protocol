@@ -714,6 +714,34 @@ test('status: peers come from the runtime, and a change reaches listeners', asyn
   });
 });
 
+test('status: refused by everyone reached is said, a change reaches listeners, and it goes once let in', async () => {
+  const base = makeRuntimeFactory();
+  let since: number | null = null;
+  const notify = new Set<() => void>();
+  const createRuntime = async (opts: CreateRuntimeOptions) => ({
+    ...(await base(opts)),
+    refusedSince: () => since,
+    onRefusedChanged: (cb: () => void) => {
+      notify.add(cb);
+      return () => notify.delete(cb);
+    },
+  }) as P2PRuntime;
+  await withTmp(async (folder) => {
+    const ws = await Workspace.create({ createRuntime, folder, name: 'Acme', rootSeed: ROOT_SEED });
+    assert.equal('refusedAt' in ws.status(), false);
+    const heard: (number | undefined)[] = [];
+    ws.onStatus((s) => heard.push(s.refusedAt));
+    for (const at of [1_000, null]) {
+      since = at;
+      for (const cb of notify) cb();
+    }
+    assert.deepEqual(heard, [1_000, undefined]);
+    assert.equal(ws.status().accessRevokedAt, undefined, 'a refusal is not a removal');
+    await ws.close();
+    assert.equal(notify.size, 0, 'closing stops listening to the runtime');
+  });
+});
+
 test('a local-only runtime never announces, and resolves rather than throwing', async () => {
   const createRuntime = factoryWithJoin(
     () => Promise.reject(new Error('joinTopic must not be called on a local-only runtime')),
