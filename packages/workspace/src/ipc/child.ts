@@ -1134,7 +1134,7 @@ export class WorkspaceChild {
           case 'read':
             return {
               ok: true,
-              values: (await ws.readValues(params.refs)).map((v) => (v.state === 'here' ? { state: v.state, b64: b4a.toString(v.bytes, 'base64'), for: v.for } : v)),
+              values: (await ws.readValues(params.refs)).map((v) => (v.state === 'here' ? { state: v.state, b64: b4a.toString(v.bytes, 'base64'), for: v.for, ...(v.old ? { old: true as const } : {}) } : v)),
             } satisfies WsValuesResult;
           case 'clear':
             await ws.clearValues(params.refs);

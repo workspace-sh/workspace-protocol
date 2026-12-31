@@ -21,8 +21,11 @@ export type ValueReaders =
 
 /** How a value stands on this device. */
 export type ValueState =
-  /** `for`: who it is sealed for now, `to` being the holders of some keys. */
-  | { state: 'here'; bytes: Uint8Array; for: 'readers' | 'editors' | 'group' | 'to' }
+  /**
+   * `for`: who it is sealed for now, `to` being the holders of some keys. `old`: it has been sealed again since, and
+   * the new one hasn't come: this is what it was. Sealing it again here would be a third, which nothing reads.
+   */
+  | { state: 'here'; bytes: Uint8Array; for: 'readers' | 'editors' | 'group' | 'to'; old?: true }
   /** No peer has brought it yet, or no entry this device has read names it. */
   | { state: 'waiting' }
   /** It is here, and this device holds no key for it. */

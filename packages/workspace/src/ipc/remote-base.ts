@@ -786,7 +786,7 @@ export class RemoteWorkspace {
   /** How each of these stands on this device, in order. Never waits for one: `onValues` says when one comes. */
   async readValues(refs: readonly ValueRef[]): Promise<ValueState[]> {
     const { values } = (await this.rpc({ method: 'wsValues', handle: this.handle, op: 'read', refs: [...refs] })) as WsValuesResult;
-    return values!.map((v) => (v.state === 'here' ? { state: v.state, bytes: base64ToBytes(v.b64), for: v.for } : v));
+    return values!.map((v) => (v.state === 'here' ? { state: v.state, bytes: base64ToBytes(v.b64), for: v.for, ...(v.old ? { old: true as const } : {}) } : v));
   }
 
   /** Erase values from every device, for good, with whatever they were sealed again as. From someone who edits their path. */

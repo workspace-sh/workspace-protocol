@@ -638,7 +638,7 @@ export class Values {
     for (const was of this.index.readingAs(now)) {
       const had = await this.blocksOf(was);
       const opened = had === null ? null : openValue(had, ring, selves, this.k0);
-      if (opened?.state === 'here') return opened;
+      if (opened?.state === 'here') return { ...opened, old: true };
     }
     return { state: 'waiting' };
   }

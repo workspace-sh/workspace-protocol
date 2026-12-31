@@ -127,7 +127,9 @@ once it has the new one. Otherwise the only copy could be lost with the one
 device that sealed it. From the moment the entry is read, the old one is no
 longer asked for, and its reference reads as the new one. A device that has
 only the old one goes on reading that until the new one comes: what it held
-doesn't vanish from a table for as long as it is on its way.
+doesn't vanish from a table for as long as it is on its way. (`readValues`
+says so of it: `old`. Whoever sealed it again has seen to it, so nobody else
+does.)
 
 A value that was put and never named by an entry (the process stopped between
 the two) is known to no one else, so nobody could ever erase it. A writer's
