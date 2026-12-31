@@ -154,6 +154,54 @@ fn id_of(e: &El) -> R<Option<String>> {
     Ok(Some(id))
 }
 
+/// The longest an `:aria-label` may be; the rest is cut.
+const SPOKEN_CHARS: usize = 80;
+
+/// What a part is called by a screen reader, when its text doesn't say: a
+/// square's row and column. Plain text, and only a part has one.
+fn spoken_of(e: &El) -> R<Option<String>> {
+    let Some(v) = e.attr("aria-label").filter(|v| **v != Value::Nil) else {
+        return Ok(None);
+    };
+    if id_of(e)?.is_none() {
+        return Err("an :aria-label is for a part, so its element needs an :id".into());
+    }
+    Ok(one_line(&plain_text(v), SPOKEN_CHARS))
+}
+
+/// `text` as one line of plain text, cut at `most` characters. `None` when
+/// nothing in it can be seen. What reorders the text around it is left out.
+pub fn one_line(text: &str, most: usize) -> Option<String> {
+    let kept: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut = match line.char_indices().nth(most) {
+        None => line,
+        Some(_) => {
+            let head: String = line.chars().take(most - 1).collect();
+            format!("{}…", head.trim_end())
+        }
+    };
+    (!cut.is_empty()).then_some(cut)
+}
+
+/// An element's `id` and what it's called, as HTML writes them, or nothing.
+fn name_of(e: &El) -> R<String> {
+    let mut out = String::new();
+    if let Some(id) = id_of(e)? {
+        out.push_str(&format!(" id=\"{id}\""));
+    }
+    if let Some(said) = spoken_of(e)? {
+        // A bar would end a Markdown table's cell, even here.
+        let said = html_text(&said).replace('|', "&#124;");
+        out.push_str(&format!(" aria-label=\"{said}\""));
+    }
+    Ok(out)
+}
+
 /// Every `:id` in `v` is well formed and used once, so a tap names one element.
 fn check_ids(v: &Value, seen: &mut std::collections::HashSet<String>) -> R<()> {
     match el(v) {
@@ -287,13 +335,12 @@ fn check_places(e: &El) -> R<()> {
 /// An element's own attributes, as HTML writes them. Nothing else it's given
 /// is written: no style, class or script.
 fn attributes(e: &El) -> R<String> {
-    let mut out = String::new();
+    let mut out = name_of(e)?;
     let mut put = |name: &str, v: Option<String>| {
         if let Some(v) = v {
             out.push_str(&format!(" {name}=\"{v}\""));
         }
     };
-    put("id", id_of(e)?);
     let cell = e.tag == "td" || e.tag == "th";
     if cell || e.tag == "div" || e.tag == "table" {
         put("width", size(e, "width")?);
@@ -350,17 +397,17 @@ fn html_text(s: &str) -> String {
         .collect()
 }
 
-/// `written`, named so a tap on it can be told from one beside it.
-fn named(id: Option<String>, written: String) -> String {
-    match id {
-        Some(id) => format!("<span id=\"{id}\">{written}</span>"),
-        None => written,
+/// `written`, with the name `name_of` gives, so a tap on it can be told from one beside it.
+fn named(name: &str, written: String) -> String {
+    match name {
+        "" => written,
+        name => format!("<span{name}>{written}</span>"),
     }
 }
 
 fn html_parts(v: &Value) -> R<String> {
-    let id = el(v)?.map(|e| id_of(&e)).transpose()?.flatten();
-    Ok(named(id, html_unnamed(v)?))
+    let name = el(v)?.map(|e| name_of(&e)).transpose()?;
+    Ok(named(&name.unwrap_or_default(), html_unnamed(v)?))
 }
 
 fn html_unnamed(v: &Value) -> R<String> {
@@ -491,16 +538,17 @@ fn edges(t: &str) -> (bool, &str, bool) {
 }
 
 fn inline_parts(v: &Value, at: At) -> R<String> {
-    let Some(id) = el(v)?.map(|e| id_of(&e)).transpose()?.flatten() else {
+    let name = el(v)?.map(|e| name_of(&e)).transpose()?.unwrap_or_default();
+    if name.is_empty() {
         return inline_unnamed(v, at);
-    };
+    }
     let t = inline_unnamed(v, At { first: false, ..at })?;
     let (l, core, r) = edges(&t);
     let gap = |on: bool| if on { " " } else { "" };
     Ok(format!(
         "{}{}{}",
         gap(l),
-        named(Some(id), core.to_string()),
+        named(&name, core.to_string()),
         gap(r)
     ))
 }
@@ -809,15 +857,15 @@ fn list(e: &El) -> R<String> {
         let (inner, below): (Vec<&Value>, Vec<&Value>) =
             kids.iter().copied().partition(|k| !is_block(k));
         let pad = " ".repeat(mark.len());
-        let id = item.as_ref().map(id_of).transpose()?.flatten();
+        let name = item.as_ref().map(name_of).transpose()?.unwrap_or_default();
         let mut text = line(
             &inner,
             At {
-                first: tick.is_empty() && id.is_none(),
+                first: tick.is_empty() && name.is_empty(),
                 one_line: false,
             },
         )?;
-        text = named(id, text);
+        text = named(&name, text);
         for b in below {
             if !text.is_empty() {
                 text.push('\n');
