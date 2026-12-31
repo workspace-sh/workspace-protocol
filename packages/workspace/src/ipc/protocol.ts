@@ -155,6 +155,8 @@ export interface StatusEvent {
    * while offline — see `WorkspaceStatus.accessRevokedAt`.
    */
   accessRevokedAt?: number;
+  /** Since when every member reached has refused this device, epoch ms: `WorkspaceStatus.refusedAt`. */
+  refusedAt?: number;
 }
 
 /** A join named by `joinId` reached `stage`. */

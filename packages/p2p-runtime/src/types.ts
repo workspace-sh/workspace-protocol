@@ -233,6 +233,19 @@ export interface P2PRuntime {
 
   /** Hear when `peerCount` changes. Returns an unsubscribe. Optional, as above. */
   onPeersChanged?(cb: (count: number) => void): () => void;
+  /**
+   * Since when every member reached has refused this device, epoch ms: the
+   * latest answer from each one since the runtime started, none of them
+   * having let it in. Null once any does, and while none has been reached.
+   *
+   * What was seen, not proof of anything: a member refuses whatever proof
+   * doesn't check, a removed device's among others. Only members are
+   * believed (their own proof has verified), so nobody outside the workspace
+   * can make a device think it was turned away.
+   */
+  refusedSince?(): number | null;
+  /** Hear when `refusedSince()` begins or ends. Returns an unsubscribe. */
+  onRefusedChanged?(cb: () => void): () => void;
 
   /**
    * Flush a log to its transport-form directory
@@ -317,7 +330,7 @@ export interface ConnectionAuth {
   /**
    * What to send a connection once this peer has admitted it: the workspace's
    * manifest and attestation, for a peer that joined from a link and holds
-   * neither. Null, or absent, sends nothing.
+   * neither. Null, or absent, tells it only that it was let in.
    */
   welcome?(): Uint8Array | null;
   /**
@@ -334,7 +347,8 @@ export interface ConnectionAuth {
    * its channel closes, one message each. The workspace sends the signed
    * revocations its chain runs through, so a revoked device learns it was
    * revoked even though it is cut off before that block replicates to it.
-   * Called after `verify` returns false. Absent, or empty, sends nothing.
+   * Called after `verify` returns false. Absent, or empty, tells it only
+   * that it was refused.
    */
   refusal?(remotePublicKey: Uint8Array): Uint8Array[];
   /**

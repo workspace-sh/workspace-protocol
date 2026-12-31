@@ -775,6 +775,9 @@ function acquireSwarm(
 
 /** Called by a runtime that has admitted `conn`, so it is no longer nobody's. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+/** What a refused peer is sent: the reasons, or an empty message where there's none to give. */
+const refusalOf = (why: Uint8Array[]): Uint8Array[] => (why.length > 0 ? why : [new Uint8Array(0)]);
+
 function noteAdmitted(shared: SharedSwarm | null, conn: any): void {
   if (shared === null) return;
   const timer = shared.pending.get(conn);
@@ -1222,6 +1225,10 @@ export class NodeRuntime implements P2PRuntime {
   private stopWatchingAdmitted: (() => void) | null = null;
   /** How to tell an admitted connection why it is being dropped. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  /** What each member reached since this started last answered, by its key: whether it let this device in. */
+  private readonly answers = new Map<string, boolean>();
+  private refusedAt: number | null = null;
+  private readonly refusedListeners = new Set<() => void>();
   private readonly tellRefused = new WeakMap<any, (why: Uint8Array) => void>();
 
   constructor(opts: CreateRuntimeOptions = {}) {
@@ -1416,6 +1423,14 @@ export class NodeRuntime implements P2PRuntime {
     // channel if the proof fails.
     let verified = false;
     let heldWelcome: Uint8Array | null = null;
+    // Whether the peer let this device in, held for the same reason: only a member's answer counts.
+    let heldAnswer: boolean | null = null;
+    const answered = (letIn: boolean) => {
+      if (verified) this.noteAnswer(conn, letIn);
+      else heldAnswer = letIn;
+    };
+    // This side's proof has been sent, or couldn't be.
+    let presented: Promise<void> = Promise.resolve();
     const deliverWelcome = (bytes: Uint8Array) => {
       try {
         auth.onWelcome?.(conn.remotePublicKey as Uint8Array, bytes);
@@ -1439,8 +1454,9 @@ export class NodeRuntime implements P2PRuntime {
               this.tellRefused.set(conn, (why) => refusedMessage.send(why));
               this.admit(conn);
               this.replicate(conn);
-              const welcome = auth.welcome?.() ?? null;
-              if (welcome !== null) welcomeMessage.send(welcome);
+              // Sent even with nothing to give: it's how the peer knows it was let in.
+              welcomeMessage.send(auth.welcome?.() ?? new Uint8Array(0));
+              if (heldAnswer !== null) this.noteAnswer(conn, heldAnswer);
               if (heldWelcome !== null) deliverWelcome(heldWelcome);
               heldWelcome = null;
             } else {
@@ -1448,8 +1464,12 @@ export class NodeRuntime implements P2PRuntime {
               // device, not to a workspace, and another one may be
               // replicating over it, so only the channel closes (#525).
               // Told why first: the messages go ahead of the close.
-              for (const why of auth.refusal?.(conn.remotePublicKey as Uint8Array) ?? []) refusedMessage.send(why);
-              closeChannel();
+              // After this side's own proof, too, which the peer checks before it believes the answer.
+              const why = auth.refusal?.(conn.remotePublicKey as Uint8Array) ?? [];
+              void presented.then(() => {
+                for (const bytes of refusalOf(why)) refusedMessage.send(bytes);
+                closeChannel();
+              });
             }
           })
           .catch(() => {
@@ -1463,6 +1483,8 @@ export class NodeRuntime implements P2PRuntime {
       encoding: c.raw,
       onmessage: (bytes: Uint8Array) => {
         if (bytes.length > MAX_WELCOME_BYTES) return;
+        answered(true);
+        if (bytes.length === 0) return;
         if (verified) deliverWelcome(bytes);
         else if (heldWelcome === null) heldWelcome = bytes;
       },
@@ -1473,6 +1495,8 @@ export class NodeRuntime implements P2PRuntime {
       encoding: c.raw,
       onmessage: (bytes: Uint8Array) => {
         if (bytes.length > MAX_WELCOME_BYTES) return;
+        answered(false);
+        if (bytes.length === 0) return;
         try {
           auth.onRefused?.(conn.remotePublicKey as Uint8Array, bytes);
         } catch {
@@ -1494,7 +1518,7 @@ export class NodeRuntime implements P2PRuntime {
     // refused at the gate, and the connection dropped before it could ask.
     if (!asking) {
       // A fresh invocation for this peer: it names it, and lives only long enough to be checked.
-      Promise.resolve(auth.present(conn.remotePublicKey as Uint8Array))
+      presented = Promise.resolve(auth.present(conn.remotePublicKey as Uint8Array))
         .then((proof) => message.send(proof))
         .catch(() => closeChannel());
     }
@@ -1599,6 +1623,25 @@ export class NodeRuntime implements P2PRuntime {
     if (typeof conn.once === 'function') conn.once('close', forget);
   }
 
+  /** A member answered this device's proof: it let it in, or refused it. The latest from each counts. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private noteAnswer(conn: any, letIn: boolean): void {
+    this.answers.set(hex(conn.remotePublicKey as Uint8Array), letIn);
+    const refused = [...this.answers.values()].every((yes) => !yes);
+    if (refused === (this.refusedAt !== null)) return;
+    this.refusedAt = refused ? Date.now() : null;
+    for (const cb of this.refusedListeners) cb();
+  }
+
+  refusedSince(): number | null {
+    return this.refusedAt;
+  }
+
+  onRefusedChanged(cb: () => void): () => void {
+    this.refusedListeners.add(cb);
+    return () => void this.refusedListeners.delete(cb);
+  }
+
   private notifyPeers(): void {
     const count = this.peers.size;
     for (const cb of this.peerListeners) cb(count);
@@ -1701,7 +1744,7 @@ export class NodeRuntime implements P2PRuntime {
       // reason still not arrive, the device's next connection is refused at
       // the gate, which tells it on a channel that stays open.
       const tell = this.tellRefused.get(conn);
-      for (const bytes of why) {
+      for (const bytes of refusalOf(why)) {
         try {
           tell?.(bytes);
         } catch {
