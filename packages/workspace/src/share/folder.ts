@@ -9,9 +9,10 @@
 // the workspace's watcher sees one finished change and saves it as this
 // device's edit.
 
-import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, writeFile } from 'fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rename, rm, stat } from 'fs/promises';
 import { dirname, join, sep } from 'path';
 
+import { writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
 import type { ShareFs } from './serve.ts';
 
 export function folderFs(folder: string): ShareFs {
@@ -99,9 +100,7 @@ export function folderFs(folder: string): ShareFs {
     },
     async writeBytes(path, bytes) {
       const full = await target(path);
-      const staging = `${full}.share-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`;
-      await writeFile(staging, bytes);
-      await rename(staging, full);
+      await writeWhole(full, bytes);
     },
     async mkdir(path) {
       const top = await root();

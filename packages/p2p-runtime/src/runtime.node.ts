@@ -20,7 +20,7 @@
 // hyperswarm call. The whole point of this package is that the consuming app
 // shouldn't care about Hypercore at all, only about logs and topics.
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -61,6 +61,7 @@ import type {
   ValuesStore,
 } from './types.ts';
 import { MAX_REQUEST_BYTES, REQUEST_TIMEOUT_MS } from './types.ts';
+import { writeWholeSync } from './whole-file.ts';
 import { didFromPublicKey } from './did.ts';
 import { sha256 } from './hash.ts';
 import { flushLogToDir, hydrateLogFromDir } from './transport-form.ts';
@@ -2115,7 +2116,7 @@ async function storeNameOf(store: { list(): AsyncIterable<unknown> }, storage: s
       name = '';
       break;
     }
-    writeFileSync(at, name);
+    writeWholeSync(at, name);
   }
   return String(readFileSync(at, 'utf8'));
 }

@@ -383,6 +383,12 @@ changes underneath them.
     `.tmp-<seq>` files if a sync engine catches one mid-rename:
     they are inert clutter, never a log entry.
 
+  - **Half a file.** Manifest, attestation and envelopes are each
+    written whole: beside their place under a `.tmp-` name, flushed
+    to the disk, and renamed over it. A reader, or an app that ended
+    part way, never leaves or finds one cut short. A `.tmp-` file
+    left behind is ignored, and cleared at the next write.
+
   - **Compression is not a hazard.** Transparent at the VFS layer:
     `st_blocks` changes, the bytes a read returns do not. Nothing
     to handle.

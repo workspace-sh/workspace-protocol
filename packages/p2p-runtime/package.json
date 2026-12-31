@@ -19,6 +19,10 @@
       "types": "./src/hash.ts",
       "default": "./src/hash.ts"
     },
+    "./whole-file": {
+      "types": "./src/whole-file.ts",
+      "default": "./src/whole-file.ts"
+    },
     "./did": {
       "types": "./src/did.ts",
       "default": "./src/did.ts"

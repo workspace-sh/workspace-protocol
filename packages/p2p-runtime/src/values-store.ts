@@ -27,7 +27,7 @@
 // it has carried out what the log then says to clear. A device that was away
 // while something was erased therefore erases it before it shares anything.
 
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'fs/promises';
+import { mkdir, open, readdir, readFile, rename, rm } from 'fs/promises';
 import { join } from 'path';
 
 import b4a from 'b4a';
@@ -120,11 +120,18 @@ async function names(dir: string): Promise<string[]> {
   }
 }
 
-/** Written whole and renamed into place, so nothing reads half a file. */
+/** Written whole and renamed into place, so nothing reads half a file. Not whole-file.ts's: one left unfinished is known by its value's own name, to be erased with it. */
 async function writeWhole(dir: string, name: string, bytes: Uint8Array): Promise<void> {
   const staging = join(dir, `.tmp-${name}`);
   try {
-    await writeFile(staging, bytes);
+    const file = await open(staging, 'w');
+    try {
+      for (let at = 0; at < bytes.byteLength; ) at += (await file.write(bytes, at, bytes.byteLength - at, at)).bytesWritten;
+      // On the disk before it has its name: one empty after a power cut would read as a value this device holds.
+      await file.sync();
+    } finally {
+      await file.close();
+    }
     await rename(staging, join(dir, name));
   } catch (error) {
     await rm(staging, { force: true }).catch(() => {});

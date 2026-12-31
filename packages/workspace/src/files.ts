@@ -41,10 +41,11 @@
 // deletion is a leftover. The record of what was let go tells them apart.
 
 import { tableOfAttachment } from './file-values.ts';
-import { mkdir, open, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from 'fs/promises';
+import { mkdir, open, readdir, readFile, rename, rmdir, stat, unlink } from 'fs/promises';
 
 import b4a from 'b4a';
 import { sha256Hex, sha256Stream } from '@workspace.sh/p2p-runtime';
+import { writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
 
 import { CHUNK_BYTES, MAX_BLOB_BYTES, type BlobRef } from './blobs.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from './files-types.ts';
@@ -392,11 +393,7 @@ function hashesOf(hashes: FilesHost['hashes'], paths: Iterable<string>): Record<
 
 async function saveState(memory: FileMemory, state: FileState, hashes: Record<string, FileHash>): Promise<void> {
   if (memory.path === null) return;
-  const dir = memory.path.slice(0, memory.path.lastIndexOf('/'));
-  await mkdir(dir, { recursive: true });
-  const temporary = `${memory.path}.tmp`;
-  await writeFile(temporary, JSON.stringify({ v: 1, ...asKept(state, hashes) }));
-  await rename(temporary, memory.path);
+  await writeWhole(memory.path, JSON.stringify({ v: 1, ...asKept(state, hashes) }), { folder: true });
 }
 
 /**
