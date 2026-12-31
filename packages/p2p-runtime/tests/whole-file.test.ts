@@ -3,11 +3,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { inTurnFor, UNFINISHED_PREFIX, writeWhole, writeWholeSync } from '../src/whole-file.ts';
+import { inTurnFor, keepOldIn, UNFINISHED_PREFIX, writeWhole, writeWholeSync } from '../src/whole-file.ts';
 
 function place(t: { after: (f: () => void) => void }): string {
   const dir = mkdtempSync(join(tmpdir(), 'whole-file-'));
@@ -90,6 +90,17 @@ test('written many times at once, the last asked for stands; read, changed and w
   assert.deepEqual(JSON.parse(readFileSync(at, 'utf8')), [1, 2, 3, 4]);
 });
 
+test('one that takes the place of another is read by whoever read that one', async (t) => {
+  const at = place(t);
+  writeFileSync(at, 'before');
+  chmodSync(at, 0o640);
+  await writeWhole(at, 'after');
+  assert.equal(statSync(at).mode & 0o777, 0o640);
+  chmodSync(at, 0o664);
+  writeWholeSync(at, 'again');
+  assert.deepEqual([statSync(at).mode & 0o777, readFileSync(at, 'utf8')], [0o664, 'again']);
+});
+
 test('a seed is made once, and for its owner alone', async (t) => {
   const at = place(t);
   writeWholeSync(at, new Uint8Array([1, 2]), { mode: 0o600, fresh: true });
@@ -99,4 +110,63 @@ test('a seed is made once, and for its owner alone', async (t) => {
   assert.deepEqual([...readFileSync(at)], [1, 2]);
   assert.equal(readdirSync(join(at, '..')).length, 1);
   await writeWhole(join(at, '..', 'in', 'a', 'folder.json'), '{}', { folder: true });
+});
+
+/** A file whose folder takes no other, as one let in by itself. */
+function alone(t: Parameters<typeof place>[0]) {
+  const root = mkdtempSync(join(tmpdir(), 'whole-file-'));
+  const shut = join(root, 'shut');
+  mkdirSync(shut);
+  const at = join(shut, 'record.json');
+  writeFileSync(at, record(0));
+  chmodSync(shut, 0o555);
+  t.after(() => {
+    chmodSync(shut, 0o755);
+    rmSync(root, { recursive: true, force: true });
+  });
+  return { at, shut, kept: join(root, 'kept') };
+}
+
+test('where nothing can be put beside it, it’s still saved, and nothing kept of the old one', async (t) => {
+  const { at, shut, kept } = alone(t);
+  keepOldIn(kept);
+  await writeWhole(at, 'longer than '.repeat(40_000));
+  assert.equal(readFileSync(at, 'utf8').length, 480_000);
+  writeWholeSync(at, 'short');
+  assert.equal(readFileSync(at, 'utf8'), 'short');
+  assert.deepEqual([readdirSync(shut), readdirSync(kept)], [['record.json'], []]);
+  chmodSync(at, 0o444);
+  await assert.rejects(writeWhole(at, 'no'), { code: 'EACCES' });
+  assert.equal(readFileSync(at, 'utf8'), 'short');
+});
+
+test('ended in the middle of that, over and over: whole again once it’s started again', async (t) => {
+  const { at, kept } = alone(t);
+  const isWhole = () => /^(?:\{"n":\d+,"filler":"x{200000}"\}|(.)\1*)$/.test(readFileSync(at, 'utf8'));
+  let cut = 0;
+  for (let i = 0; i < 15; i++) {
+    const { child, ended } = apart(`w.keepOldIn(process.env.KEPT); for (let n = 0; ; n++) w.writeWholeSync(process.env.AT, String.fromCharCode(97 + n % 26).repeat(2_000_000 + n % 3 * 500_000));`, { AT: at, KEPT: kept });
+    await new Promise((r) => setTimeout(r, 120 + i * 9));
+    child.kill('SIGKILL');
+    await ended;
+    if (!isWhole()) cut++;
+    keepOldIn(kept);
+    assert.ok(isWhole(), `ended ${i}`);
+    assert.deepEqual(existsSync(kept) ? readdirSync(kept) : [], []);
+  }
+  t.diagnostic(`${cut} of 15 were cut short until then`);
+});
+
+test('what was cut short is put back, and never what something else has written since', (t) => {
+  const { at, kept } = alone(t);
+  mkdirSync(kept);
+  const cut = (there: string) => {
+    for (const [end, text] of [['was', 'the old one'], ['now', 'THE NEW ONE, LONGER'], ['json', JSON.stringify({ path: at, by: 0 })]]) writeFileSync(join(kept, `a.${end}`), text!);
+    writeFileSync(at, there);
+    keepOldIn(kept);
+    return [readFileSync(at, 'utf8'), readdirSync(kept).length];
+  };
+  assert.deepEqual(cut('THE NEW one, LON'), ['the old one', 0]);
+  assert.deepEqual(cut('THE NEW ONE, LONGER'), ['THE NEW ONE, LONGER', 0]);
+  assert.deepEqual(cut('their own words'), ['their own words', 0]);
 });
