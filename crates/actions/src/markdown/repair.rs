@@ -120,14 +120,22 @@ fn pass(text: &str, earlier: &[&str]) -> Vec<Repair> {
         if !missing_any(&marked, &now.marked) && now.loose.is_empty() {
             continue;
         }
-        let map = Map::new(was, text);
-        let mut found = Vec::new();
-        for m in places(&marked) {
-            let Some(r) = put_back(was, &marked, &now, &map, m) else {
-                continue;
-            };
-            found.push(r);
+        let look = |was: &str, marked: &[Marked]| -> Vec<Option<Repair>> {
+            let map = Map::new(was, text);
+            let one = |m| put_back(was, marked, &now, &map, m);
+            places(marked).map(one).collect()
+        };
+        let mut found = look(was, &marked);
+        if let Some(was) = timed(was, text) {
+            // Whichever leaves less of a broken marker behind.
+            for (r, t) in found.iter_mut().zip(look(&was, &scan(&was).1)) {
+                let less = |t: &Repair| r.as_ref().is_none_or(|r| t.adds() < r.adds());
+                if t.as_ref().is_some_and(less) {
+                    *r = t;
+                }
+            }
         }
+        let found = found.into_iter().flatten().collect();
         out.extend(sure(&now, &out, found));
     }
     // An opening marker with nothing after it holds an empty value: that needs no earlier version.
@@ -155,6 +163,37 @@ pub fn repair(text: &str, earlier: &[&str], keys: &[&str]) -> String {
         .collect();
     edits.sort_by_key(|e| (e.0.start, e.0.end));
     apply(text, &edits)
+}
+
+/// Stands for the time in a marker of an earlier version whose action hadn't
+/// run. It's never in a repair.
+const NO_TIME: &str = " :at #inst \"0000-00-00T00:00:00Z\"";
+
+/// `was` with a time in each marker that has none, if `now` may have some: what's
+/// left of one that's broken is then known for a time.
+fn timed(was: &str, now: &str) -> Option<String> {
+    let ran = [":at", "#inst", "Z\"", "\"]--", "\" :check"];
+    if !ran.iter().any(|s| now.contains(s)) {
+        return None;
+    }
+    let mut out = String::with_capacity(was.len() + 256);
+    let mut i = 0;
+    for (from, _) in was.match_indices("<!--[kept") {
+        let Some(to) = was[from..].find("-->").map(|n| from + n + 3) else {
+            break;
+        };
+        let comment = &was[from..to];
+        if from < i || marker(comment).is_none() || comment.contains(" :at ") {
+            continue;
+        }
+        let end = comment.rfind(" :check ").or_else(|| comment.rfind(']'));
+        let end = from + end.unwrap_or(comment.len());
+        out.push_str(&was[i..end]);
+        out.push_str(NO_TIME);
+        i = end;
+    }
+    out.push_str(&was[i..]);
+    (out != was).then_some(out)
 }
 
 fn apply(text: &str, edits: &[(Range<usize>, String)]) -> String {
@@ -345,6 +384,9 @@ fn put_back(was: &str, were: &[Marked], now: &Now, map: &Map, m: &Marked) -> Opt
     if edits.is_empty() {
         return None;
     }
+    for (_, with) in &mut edits {
+        *with = with.replace(NO_TIME, "");
+    }
     // Its text is where it was and as it was. With part of its marker still there, it may have been typed in.
     let text = value.start + (was[value.clone()].len() - was[value.clone()].trim_start().len());
     let text = text..text + was[value.clone()].trim().len();
@@ -371,22 +413,13 @@ fn put_back(was: &str, were: &[Marked], now: &Now, map: &Map, m: &Marked) -> Opt
 
 /// Whether what `at` is in or runs into is a whole marker for the same action, of the same kind, as `comment`.
 fn is_there(now: &str, at: &Range<usize>, comment: &str) -> bool {
-    let id = |comment: &str| {
-        let body = comment.strip_prefix("<!--")?.strip_suffix("-->")?;
-        let (opens, inner) = match classify(body) {
-            Comment::Open(inner) => (true, inner),
-            Comment::LineStart(inner) => (false, inner),
-            _ => return None,
-        };
-        (!body.contains("<!--")).then_some((opens, Head::read(inner).ok()?.id))
-    };
     let Some(from) = now[..at.end].rfind("<!--") else {
         return false;
     };
     let to = now[from..].find("-->").map(|n| from + n + 3);
     to.is_some_and(|to| {
-        let its = id(&now[from..to]);
-        at.start < to && its.is_some() && its == id(comment)
+        let its = marker(&now[from..to]);
+        at.start < to && its.is_some() && its == marker(comment)
     })
 }
 
@@ -608,6 +641,12 @@ impl Repair {
         }
     }
 
+    /// How much longer it makes the text.
+    fn adds(&self) -> isize {
+        let one = |e: &(Range<usize>, String)| e.1.len() as isize - e.0.len() as isize;
+        self.edits.iter().map(one).sum()
+    }
+
     /// The two as one, by the name of the first.
     fn joined(&self, now: &Now, next: &Repair) -> Repair {
         let edits = self.edits.iter().chain(&next.edits).cloned().collect();
@@ -643,6 +682,41 @@ impl Repair {
 /// Whether none of these edits, in order, is in another.
 fn apart(edits: &[(Range<usize>, String)]) -> bool {
     edits.windows(2).all(|w| w[0].0.end <= w[1].0.start)
+}
+
+/// The action a whole marker is for, and whether it opens a value: not one that only ends it.
+fn marker(comment: &str) -> Option<(bool, String)> {
+    let body = comment.strip_prefix("<!--")?.strip_suffix("-->")?;
+    let (opens, inner) = match classify(body) {
+        Comment::Open(inner) => (true, inner),
+        Comment::LineStart(inner) => (false, inner),
+        _ => return None,
+    };
+    (!body.contains("<!--")).then_some((opens, Head::read(inner).ok()?.id))
+}
+
+/// Where each word of `at` starts, and where the last ends: letters and
+/// digits together, anything else by itself. With `whole`, a whole marker too.
+fn split(s: &str, at: &Range<usize>, whole: bool) -> Vec<usize> {
+    let mut out = vec![at.start];
+    let mut last = false;
+    let mut i = at.start;
+    while let Some(c) = s[i..at.end].chars().next() {
+        let comment = (whole && s[i..at.end].starts_with("<!--"))
+            .then(|| s[i..at.end].find("-->").map(|n| n + 3))
+            .flatten()
+            .filter(|n| s[i..i + n] == *CLOSE || marker(&s[i..i + n]).is_some());
+        let word = c.is_alphanumeric();
+        if i > at.start && !(word && last) {
+            out.push(i);
+        }
+        last = word;
+        i += comment.unwrap_or(c.len_utf8());
+    }
+    if at.end > at.start {
+        out.push(at.end);
+    }
+    out
 }
 
 /// Which bytes of one text are which of another's.
@@ -686,31 +760,46 @@ impl Map {
     }
 
     /// Line up a part of each, word by word. False when too much of it changed to.
+    ///
+    /// A whole marker is one word, the same as another for the same action:
+    /// what one says isn't what's written beside it. What's left of a broken
+    /// one is then looked for between what's the same.
     fn words(&mut self, a: &str, b: &str, x: Range<usize>, y: Range<usize>) -> bool {
-        let split = |s: &str, at: &Range<usize>| -> Vec<usize> {
-            let mut out = vec![at.start];
-            let mut last = false;
-            for (i, c) in s[at.clone()].char_indices() {
-                let word = c.is_alphanumeric();
-                if i > 0 && !(word && last) {
-                    out.push(at.start + i);
-                }
-                last = word;
-            }
-            if at.end > at.start {
-                out.push(at.end);
-            }
-            out
+        let (wa, wb) = (split(a, &x, true), split(b, &y, true));
+        let same = |i: usize, j: usize| {
+            let (a, b) = (&a[wa[i]..wa[i + 1]], &b[wb[j]..wb[j + 1]]);
+            a == b || marker(a).is_some_and(|m| marker(b) == Some(m))
         };
-        let (wa, wb) = (split(a, &x), split(b, &y));
-        let same = |i: usize, j: usize| a[wa[i]..wa[i + 1]] == b[wb[j]..wb[j + 1]];
         let Some(runs) = common(wa.len() - 1, wb.len() - 1, same, same) else {
             return false;
         };
-        for (i, j, n) in runs {
+        let (mut i, mut j) = (x.start, y.start);
+        for (p, q, n) in runs {
+            for k in 0..n {
+                let (at, to) = (wa[p + k]..wa[p + k + 1], wb[q + k]..wb[q + k + 1]);
+                self.letters(a, b, i..at.start, j..to.start);
+                (i, j) = (at.end, to.end);
+                if a[at.clone()] == b[to.clone()] {
+                    self.add(at.start, to.start, at.len());
+                } else {
+                    self.letters(a, b, at, to);
+                }
+            }
+        }
+        self.letters(a, b, i..x.end, j..y.end);
+        true
+    }
+
+    /// The same, with a marker as the words it's made of.
+    fn letters(&mut self, a: &str, b: &str, x: Range<usize>, y: Range<usize>) {
+        if x.is_empty() || y.is_empty() {
+            return;
+        }
+        let (wa, wb) = (split(a, &x, false), split(b, &y, false));
+        let same = |i: usize, j: usize| a[wa[i]..wa[i + 1]] == b[wb[j]..wb[j + 1]];
+        for (i, j, n) in common(wa.len() - 1, wb.len() - 1, same, same).unwrap_or_default() {
             self.add(wa[i], wb[j], wa[i + n] - wa[i]);
         }
-        true
     }
 
     fn add(&mut self, a: usize, b: usize, n: usize) {

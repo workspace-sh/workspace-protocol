@@ -220,8 +220,10 @@ fn document(d: &mut Dice) -> String {
         };
         let (a, v, b) = (some(d), some(d).replace("-->", "to"), some(d));
         let same = d.roll(3);
-        out.push_str(&match d.roll(7) {
+        out.push_str(&match d.roll(8) {
             0 => format!("{a} <!--[kept t/v{same} {{:n {i}}}]-->{v}{CLOSES} {b}\n\n"),
+            // It gives what it's given.
+            6 => format!("{a} <!--[kept t/n{same} {{:n {i}}}]-->{i}{CLOSES} {b}\n\n"),
             4 => format!("{a} <!--[kept t/v{same} :at #inst \"{RAN}\"]-->{v}{CLOSES} {b}\n\n"),
             5 => format!("{v}{} {b}\n\n", line_start_marker(&format!("t/l{same}"), "{}", Some(RAN), &v)),
             1 => format!("{a} <!--[kept t/v{same}]-->{v}{CLOSES}, <!--[kept t/w]-->{v}{CLOSES} {b}\n\n"),
@@ -265,11 +267,17 @@ fn any_damage_to_markers_alone_is_undone_or_left() {
             text.replace_range(from..to, "");
         }
         tried += 1;
-        // What it's repaired from had been run at another time.
-        let was = doc.replace(RAN, if n % 2 == 0 { RAN } else { HAD_RUN });
+        // What it's repaired from had been run at the same time, at another, or never.
+        let ran = |at: &str| format!(" :at #inst \"{at}\"");
+        let was = match n % 3 {
+            0 => doc.clone(),
+            1 => doc.replace(RAN, HAD_RUN),
+            _ => doc.replace(&ran(RAN), ""),
+        };
         let (found, out) = all(&text, &[&was]);
         let settled = repairs(&out, &[&was]).len();
-        let out = out.replace(HAD_RUN, RAN);
+        let timeless = |t: &str| t.replace(&ran(RAN), "").replace(&ran(HAD_RUN), "");
+        let (doc, out) = (timeless(&doc), timeless(&out));
         let bare = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let places = |t: &str| {
             let one = |p: &workspace_actions::place::Place| (p.action.clone(), print(&p.value));
@@ -301,10 +309,12 @@ fn any_damage_to_markers_alone_is_undone_or_left() {
             "{n}: repairing it settles it\n{text}\n---\n{out}"
         );
     }
-    println!("{tried} tried, {whole} as they were, {part} but for a mark, {lost} not");
     let said = format!("{tried} tried, {whole} as they were, {part} but for a mark, {lost} not");
-    // One letter left of a marker could be anyone's, and stays.
-    assert!(whole * 100 >= tried * 94 && lost * 100 <= tried, "{said}");
+    // One letter left of a marker could be anyone's, and stays. So does a part of one that says its value too.
+    assert!(
+        whole * 100 >= tried * 94 && lost * 100 <= tried * 2,
+        "{said}"
+    );
 }
 
 /// Its action ran again, or it was given something else, since the version it's
@@ -342,6 +352,52 @@ fn a_marker_written_again_since_is_repaired_as_it_is() {
         left[1].len(),
         "{left:#?}"
     );
+}
+
+/// `{:n 3}` can well give 3: the word in the marker isn't the one in the text.
+#[test]
+fn a_value_that_its_marker_says_too_goes_back() {
+    let one = |open: &str, v: &str| format!("A list.\n\nThird: {open}{v}{CLOSES}, already paid.\n");
+    for (open, v) in [
+        ("<!--[kept sum/three]-->", "three"),
+        ("<!--[kept sum/n {:n 3}]-->", "3"),
+        (
+            "<!--[kept sum/n {:n 3} :at #inst \"2026-12-31T15:55:13Z\"]-->",
+            "3",
+        ),
+        (
+            "<!--[kept sum/three {:of \"three\"} :form three]-->",
+            "three",
+        ),
+    ] {
+        let was = one(open, v);
+        let bare = was.replace(open, "").replace(CLOSES, "");
+        let (found, out) = all(&bare, &[&was]);
+        assert_eq!(out, was, "{found:#?}");
+        assert!(found.iter().all(|r| !r.half && r.value == v), "{found:#?}");
+        for part in [open, CLOSES] {
+            assert_eq!(
+                all(&was.replace(part, ""), &[&was]).1,
+                was,
+                "without {part}"
+            );
+        }
+    }
+}
+
+/// The version it's repaired from can be from before its action ever ran.
+#[test]
+fn a_marker_from_before_it_ever_ran_is_enough() {
+    let was = format!(
+        "# Ledger\n\nFirst: <!--[kept sum/one]-->one{CLOSES}, as agreed.\n\nSecond: <!--[kept sum/two]-->two{CLOSES}, to be paid.\n"
+    );
+    let ran = was.replace("]-->one", &format!(" :at #inst \"{RAN}\"]-->one"));
+    let ran = ran.replace("]-->two", &format!(" :at #inst \"{RAN}\"]-->two"));
+    let now = ran.replace("to be paid.", "to be paid in May.");
+    let cut = now.replace(&format!("two{CLOSES}"), "two");
+    assert_eq!(all(&cut, &[&was]).1, now);
+    let cut = ran.replace(&format!("two{CLOSES}"), "two");
+    assert_eq!(all(&cut, &[&was]).1, ran);
 }
 
 #[test]
