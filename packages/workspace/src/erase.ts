@@ -31,7 +31,7 @@ import { open, publicKeyFromDid, seal, type Did, type LogKey } from '@workspace.
 import { invocationContainer, invoke, principalFromSeed } from '@workspace.sh/ucan-boundary';
 
 import type { Membership, SystemRecord } from './base.ts';
-import { dayOf, ENTRY_ID, type FormsRecord, type Invoked } from './forms.ts';
+import { dayOf, ENTRY_ID, isHere, type FormsRecord, type Invoked } from './forms.ts';
 import { selfInvoked } from './groups.ts';
 import { isWorkspacePath, readKeyRef, scopeCovers, type KeyRef, type Keyring } from './keys.ts';
 import { answerIdOf } from './share/answer.ts';
@@ -127,11 +127,11 @@ export function checkAnswerDays(a: Invoked, rank: number, records: readonly Syst
 }
 
 /** The same, from the member who sent the answer it erases: whatever they may do in the workspace now, while they are in it. */
-export function checkEraseOwn(a: Invoked, state: Membership, records: readonly SystemRecord[]): EraseRecord | null {
+export function checkEraseOwn(a: Invoked, state: Membership, records: readonly SystemRecord[], rootDid: Did): EraseRecord | null {
   const { path, entry, at } = a.args;
   if (!isTablePath(path) || typeof entry !== 'string' || typeof at !== 'number' || !Number.isSafeInteger(at) || at !== dayOf(at)) return null;
   const member = state.via.get(a.issuer) ?? a.issuer;
-  if (!state.members.has(a.issuer) || state.removed.has(a.issuer) || state.removed.has(member)) return null;
+  if (!isHere(state, rootDid, a.issuer)) return null;
   const all = records as readonly (SystemRecord | FormsRecord | ErasureRecord)[];
   if (!all.some((r) => r.t === 'form-entry' && r.entry === entry && r.path === path && r.author === member)) return null;
   if (all.some((r) => r.t === 'erase' && r.entry === entry && r.path === path)) return null;

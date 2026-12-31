@@ -1105,7 +1105,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
             v.t === 'form'
               ? checkFormPublish(a, rankOn(a.args.path), records, RANK.manager)
               : v.t === 'form-entry'
-                ? checkFormEntry(a, state, records)
+                ? checkFormEntry(a, state, records, rootDid)
                 : checkFormTaken(a, rankOn(a.args.path), records, RANK.editor);
           if (r === null) continue;
           if (node.optimistic) await host.ackWriter(node.from);
@@ -1127,7 +1127,7 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
             if (a !== null) r = checkAnswerDays(a, owner ? OWNER_RANK : typeof path === 'string' ? pathRank(state, rootDid, a.issuer, path) : -1, records, RANK);
           } else if (v.own === true) {
             const a = await invoked(ERASE_OWN);
-            if (a !== null) r = checkEraseOwn(a, state, records);
+            if (a !== null) r = checkEraseOwn(a, state, records, rootDid);
           } else {
             const a = await invoked(ERASE);
             const path = a?.args.path;

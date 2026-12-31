@@ -4126,15 +4126,21 @@ export class Workspace {
     return out;
   }
 
+  /** Who an answer sent from here is from, as the log has it: this device, or the root on the Owner's own, which is no member. */
+  private sendsAs(): Did {
+    return this.root ? this.rootDid : this.did;
+  }
+
   /** The forms this device's member may send to, with how many it has sent to each. One whose questions haven't come is left out until they do ('change'). */
   async formsFor(): Promise<FormToSend[]> {
     await this.base.update();
     const records = await this.formRecords();
     const state = membership(records);
-    const me = state.via.get(this.did) ?? this.did;
+    const as = this.sendsAs();
+    const me = state.via.get(as) ?? as;
     const out: FormToSend[] = [];
     for (const r of formsIn(records).values()) {
-      if (r.t !== 'form' || !maySend(state, r.senders, this.did)) continue;
+      if (r.t !== 'form' || !maySend(state, r.senders, as, this.rootDid)) continue;
       const sent = (records as readonly FormsRecord[]).filter((e) => e.t === 'form-entry' && e.path === r.path && e.form === r.form && e.author === me).length;
       const definition = await this.asked(r);
       if (definition === null) continue;
@@ -4159,7 +4165,7 @@ export class Workspace {
     const records = await this.formRecords();
     const now = formsIn(records).get(formKey(input.path, input.form));
     if (now?.t !== 'form') throw new Error('that form isn’t open for entries');
-    if (!maySend(membership(records), now.senders, this.did)) throw new Error('this form doesn’t take entries from you');
+    if (!maySend(membership(records), now.senders, this.sendsAs(), this.rootDid)) throw new Error('this form doesn’t take entries from you');
     const actor = await this.actor();
     // Each answer a value of its own, in this device's values log: the record says where, and nothing of what.
     const refs = await this.putValues(entryValues(input.entry), { path: input.path, for: { to: [now.sealer.did] } });

@@ -105,6 +105,23 @@ test('a form is published by someone who manages its table, and not by an editor
   assert.equal(forms[0]!.by, did(seeds.manager));
 });
 
+test('a form for everyone is for the Owner too, who is no member; one for some people isn’t', async () => {
+  const { owner, device, signers } = await workspace();
+  const sealer = await publish(owner, signers.root, {});
+  await send(owner, signers.root, sealer.did);
+  await send(owner, signers.root, sealer.did, { entry: 'entry-from-the-owner-again' });
+  assert.deepEqual((await formRecords(owner)).entries.map((e) => e.author), [ROOT_DID], 'once, where it takes one each');
+  // Every device says the same.
+  const bob = await device('bob');
+  await bob.update();
+  assert.equal((await formRecords(bob)).entries.length, 1);
+
+  const other = await workspace();
+  const some = await publish(other.owner, other.signers.root, { senders: { members: [did(seeds.bob)] } });
+  await send(other.owner, other.signers.root, some.did);
+  assert.equal((await formRecords(other.owner)).entries.length, 0);
+});
+
 test('senders send, once each where the form takes one each, and nobody else does', async () => {
   const { owner, device, signers } = await workspace();
   const sealer = await publish(owner, signers.root, { senders: { members: [did(seeds.bob), did(seeds.cleo)] } });

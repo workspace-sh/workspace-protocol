@@ -95,4 +95,10 @@ test('members who can’t read a table send to its form, each entry opened by th
 
   await owner.entryTaken(TABLE, 'signup', 'bob-entry-000000001');
   assert.deepEqual((await owner.formEntries(TABLE)).map((e) => e.entry), ['cleo-entry-00000001'], 'a taken entry isn’t offered again');
+
+  // Everyone is the Owner too: it's offered to them, and theirs is in the log as anyone's is.
+  assert.equal((await owner.formsFor()).find((f) => f.form === 'signup')?.canSend, true);
+  await owner.sendFormEntry({ path: TABLE, form: 'signup', entry: entryFrom('owner-entry-0000001', 'Olive') });
+  assert.deepEqual((await owner.formsFor()).map((f) => [f.sent, f.canSend]), [[1, false]]);
+  assert.deepEqual((await owner.formEntries(TABLE)).map((e) => e.entry).sort(), ['cleo-entry-00000001', 'owner-entry-0000001']);
 });

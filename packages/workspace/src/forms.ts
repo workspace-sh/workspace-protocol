@@ -156,10 +156,15 @@ export const formKey = (path: string, form: string): string => `${form}\0${path}
 
 const memberOf = (state: Membership, did: Did): Did => state.via.get(did) ?? did;
 
-/** Whether `did` (a device) may send to a form with these senders, as the log stands. */
-export function maySend(state: Membership, senders: FormSenders, did: Did): boolean {
+/** Whether `did` (a device) is someone's in the workspace now: a member's, or the Owner's, who was never let in and so is no member. */
+export function isHere(state: Membership, rootDid: Did, did: Did): boolean {
+  return did === rootDid || (state.members.has(did) && !state.removed.has(did) && !state.removed.has(memberOf(state, did)));
+}
+
+/** Whether `did` (a device) may send to a form with these senders, as the log stands. Everyone is everyone: the Owner too. */
+export function maySend(state: Membership, senders: FormSenders, did: Did, rootDid: Did): boolean {
   const member = memberOf(state, did);
-  if (!state.members.has(did) || state.removed.has(did) || state.removed.has(member)) return false;
+  if (!isHere(state, rootDid, did)) return false;
   if ('all' in senders) return true;
   if ((senders.members ?? []).includes(member)) return true;
   return (senders.groups ?? []).some((g) => inGroup(state, g, did));
@@ -203,7 +208,7 @@ export function checkPublish(a: Invoked, rank: number, records: readonly SystemR
  * closes, the first under its id, and, where the form takes one per member,
  * the member's first. `values` says where what was answered is.
  */
-export function checkEntry(a: Invoked, state: Membership, records: readonly SystemRecord[]): FormEntryRecord | null {
+export function checkEntry(a: Invoked, state: Membership, records: readonly SystemRecord[], rootDid: Did): FormEntryRecord | null {
   const { path, form, entry, sealer, at } = a.args;
   if (typeof path !== 'string' || typeof form !== 'string' || typeof entry !== 'string' || !ENTRY_ID.test(entry)) return null;
   // The day and no closer, whatever the sender would say.
@@ -213,7 +218,7 @@ export function checkEntry(a: Invoked, state: Membership, records: readonly Syst
   if (refs.reduce((n, r) => n + r.count, 0) > MAX_ENTRY_BLOCKS) return null;
   const now = formsIn(records).get(formKey(path, form));
   if (now?.t !== 'form') return null;
-  if (!maySend(state, now.senders, a.issuer)) return null;
+  if (!maySend(state, now.senders, a.issuer, rootDid)) return null;
   if (now.closes !== undefined && at > now.closes) return null;
   const all = records as readonly (SystemRecord | FormsRecord)[];
   // Any sealer the form has had: a sender may have drawn it before it was published again.
