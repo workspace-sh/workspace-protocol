@@ -46,7 +46,9 @@ use crate::place::{Defined, Doc, Place, Problem, Update};
 use crate::size::{over, too_large, Budget, KEPT_BYTES};
 use crate::template::{self, At};
 
+mod repair;
 mod shown_edit;
+pub use repair::{repair, repairs, Repair};
 pub use shown_edit::unshown;
 
 const CLOSE: &str = "<!--[kept/end]-->";
