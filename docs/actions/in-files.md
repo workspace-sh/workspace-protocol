@@ -116,6 +116,13 @@ A TextPack is the TextBundle, zipped.
   stop updating.
 - **Between the forms,** the folder is renamed: `Trip.assets/` and a
   bundle's `assets/` hold the same things.
+- **A change that breaks a document is held** (beside a Markdown file
+  and in a TextBundle). An action file removed, or left unreadable, while
+  its document still has a marker for it is neither shared nor undone:
+  the device it happens on holds it until the person chooses to put it
+  back or to remove it for everyone. The same change arriving from
+  another device waits the same way, the file here untouched. When the
+  document stops naming the action, the change goes through.
 - **Not promised by others:** the [TextBundle
   specification](https://textbundle.org/spec/) has other apps keep what
   is in `info.json`, and says nothing of files in `assets/` the text

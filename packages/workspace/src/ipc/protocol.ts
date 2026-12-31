@@ -26,7 +26,7 @@ export type Response =
   | { id: number; ok: false; error: { message: string } };
 
 import type { FormAdded } from '../share/form-wire.ts';
-import type { SyncFilesInput, TrackedFile } from '../files-types.ts';
+import type { ConflictChoice, SyncFilesInput, TrackedFile } from '../files-types.ts';
 import type { Admission, AskStage, JoinStage, RequestEnded } from '../types.ts';
 
 // Re-exported because the per-platform clients speak this protocol and should
@@ -258,6 +258,8 @@ export type Method =
   | 'wsWatch'
   | 'wsList'
   | 'wsSyncFiles'
+  | 'wsFileConflicts'
+  | 'wsResolveFile'
   | 'wsWriteBlob'
   | 'wsReadBlob'
   | 'wsStatus'
@@ -484,6 +486,8 @@ export type Params =
   | { method: 'wsWatch'; handle: string; enabled: boolean; textExtensions?: string[] }
   | { method: 'wsList'; handle: string; extensions?: string[]; except?: string[] }
   | ({ method: 'wsSyncFiles'; handle: string } & SyncFilesInput)
+  | { method: 'wsFileConflicts'; handle: string }
+  | { method: 'wsResolveFile'; handle: string; path: string; choice: ConflictChoice }
   | { method: 'wsWriteBlob'; handle: string; bytesHex: string; paths?: string[] }
   | { method: 'wsReadBlob'; handle: string; ref: TrackedFile['ref'] }
   | { method: 'wsStatus'; handle: string }

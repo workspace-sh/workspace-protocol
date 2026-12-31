@@ -33,7 +33,7 @@ import sodiumModule from 'sodium-universal';
 const sodium = sodiumModule as any;
 
 import { readBlob, readBlobChunks, writeBlob, writeBlobChunks, type BlobRef } from './blobs.ts';
-import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult } from './files.ts';
+import { newFileMemory, syncWorkingFiles, type FileMemory, type SyncFilesInput, type SyncFilesResult, type ConflictChoice, type FileConflict, fileConflicts, resolveFileConflict } from './files.ts';
 import { appendKey, appendManaging, asFolder, boxedTo, keyRecords, signedOrSelf } from './base.ts';
 import { idOfLinkId, linkIdOf } from './link-id.ts';
 import {
@@ -4677,6 +4677,16 @@ export class Workspace {
       },
       input,
     );
+  }
+
+  /** Changes to named actions held for the person on this device. */
+  async fileConflicts(): Promise<FileConflict[]> {
+    return fileConflicts(this.folder, this.fileMemory, this.fileHashes);
+  }
+
+  /** Say what to do with a held change; the next `syncFiles` does it. */
+  async resolveFileConflict(path: string, choice: ConflictChoice): Promise<void> {
+    await resolveFileConflict(this.folder, this.fileMemory, this.fileHashes, path, choice);
   }
 
   /** Whether this workspace can store binary content. */

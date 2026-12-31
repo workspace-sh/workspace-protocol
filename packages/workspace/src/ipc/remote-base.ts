@@ -22,7 +22,7 @@
 // bundler, so it can keep coming from the barrel.
 import type { NameParts, Role } from '../base.ts';
 import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
-import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
+import type { ConflictChoice, FileConflict, SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
 import type { Transport } from '@workspace.sh/p2p-runtime/ipc/contract';
 import type { Did } from '@workspace.sh/p2p-runtime';
@@ -682,6 +682,16 @@ export class RemoteWorkspace {
   /** Bring the folder's images and other files level with the log. */
   async syncFiles(input: SyncFilesInput): Promise<SyncFilesResult> {
     return (await this.rpc({ method: 'wsSyncFiles', handle: this.handle, ...input })) as SyncFilesResult;
+  }
+
+  /** Changes to named actions held for the person on this device. */
+  async fileConflicts(): Promise<FileConflict[]> {
+    return ((await this.rpc({ method: 'wsFileConflicts', handle: this.handle })) as { conflicts: FileConflict[] }).conflicts;
+  }
+
+  /** Say what to do with a held change; the next `syncFiles` does it. */
+  async resolveFileConflict(path: string, choice: ConflictChoice): Promise<void> {
+    await this.rpc({ method: 'wsResolveFile', handle: this.handle, path, choice });
   }
 
   async writeBlobBytes(content: Uint8Array, paths?: readonly string[]): Promise<TrackedFile['ref']> {
