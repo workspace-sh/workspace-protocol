@@ -457,6 +457,15 @@ Forward-only is not the whole of it, and the rest is easy to miss:
   anyone already holding `K0_org`, which is why the two levers in this
   section are two.
 
+A member answers every proof it checks, yes or no, even when it has no
+reason to give. When every member a device has reached since it opened the
+workspace refused it, its status says since when (`refusedAt`). That is what
+the device saw, not proof that it was removed: only a signed revocation or
+removal is that, and then `accessRevokedAt` is given instead. It goes as soon
+as one member lets the device in, it is absent while none has been reached,
+and only members are believed, so nobody outside the workspace can make a
+device think it was turned away. It is kept in memory and written nowhere.
+
 A gate refusal is therefore "this device gets nothing further from me,
 from now on", and an interface that says "removed" while any of the
 above is true is claiming more than happened.
