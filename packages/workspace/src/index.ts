@@ -65,6 +65,7 @@ import {
   type PublishedForm,
 } from './forms.ts';
 import { ERASE, ERASE_DONE, ERASE_OWN, erasuresIn, MOST_DONE, sealErased, type ErasedThing, type EraseReason, type Erasure, type Said } from './erase.ts';
+import { erasureProgress, LastMet, type ErasureProgress } from './erase-progress.ts';
 export type { PathHolder } from './access.ts';
 import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
 import { scopeName } from './keys.ts';
@@ -191,6 +192,7 @@ import type { WsSyncResult } from './ipc/protocol.ts';
 export { REQUEST_EXPIRY_MS, MAX_PENDING } from './requests.ts';
 export { ENTRY_ID as FORM_ENTRY_ID, FORM_PUBLISH, FORM_SUBMIT, FORM_TAKE, type FormSenders, type FormToSend, type OpenedFormEntry, type PublishedForm } from './forms.ts';
 export { askToErase, ERASE, ERASE_DONE, ERASE_OWN, isKeptBack, MOST_ERASED, type ErasedThing, type EraseReason, type Erasure } from './erase.ts';
+export type { ErasureDevice, ErasureProgress } from './erase-progress.ts';
 export type { AskStage, PendingRequest, RequestEnded } from './requests.ts';
 
 /** A factory that builds a platform runtime — inject from the platform package. */
@@ -1131,6 +1133,7 @@ export class Workspace {
     this.k0 = args.k0;
     this.resource = args.resource;
     this.folder = args.folder;
+    this.met = new LastMet(args.storage === undefined ? null : `${args.storage}/files/${args.id}-met.json`);
     this.fileMemory = newFileMemory(args.storage === undefined ? null : `${args.storage}/files/${args.id}.json`);
     this.base = args.base;
     this.dataLog = baseDataLog(args.base);
@@ -1543,8 +1546,12 @@ export class Workspace {
     this.emitStatus();
   }
 
+  /** When this device last met each other one. */
+  private readonly met: LastMet;
+
   private emitStatus(): void {
     const status = this.status();
+    if (!this.closed) this.met.connected(status.peerKeys.map((key) => didFromPublicKey(b4a.from(key, 'hex'))));
     for (const cb of this.statusListeners) cb(status);
   }
 
@@ -4201,6 +4208,18 @@ export class Workspace {
     return now === stamp ? null : { stamp: now, erasures };
   }
 
+  /**
+   * How far each erasure has got, for whoever manages its table, whoever made it, and the member whose own answer it is.
+   * Read again as the log changes, and as devices come and go (`onStatus`).
+   */
+  async erasureProgress(): Promise<ErasureProgress[]> {
+    await this.met.ready();
+    const records = await this.formRecords();
+    const owner = [...records].reverse().find((r) => r.t === 'person' && r.key === this.base.key);
+    const self = this.root ? this.rootDid : this.did;
+    return erasureProgress(records, { root: this.rootDid, self, ...(owner?.t === 'person' ? { ownerDevice: owner.did } : {}), seen: this.met.seen });
+  }
+
   /** Say that this device has carried these out: refused while a value the log says is over is still in its stores or its folder. */
   async eraseDone(cids: readonly string[]): Promise<void> {
     if (this.values !== null && !(await this.values.clearedAll())) throw new Error('what was erased is still in this workspace’s folder, which can’t be written to');
@@ -5202,6 +5221,7 @@ export class Workspace {
     this.offWritable = null;
     this.listeners.clear();
     this.statusListeners.clear();
+    await this.met.close();
     this.revoked.stop();
     this.offPeers?.();
     this.offPeers = null;

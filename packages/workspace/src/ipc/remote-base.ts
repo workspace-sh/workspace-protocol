@@ -22,6 +22,7 @@
 // bundler, so it can keep coming from the barrel.
 import type { NameParts, Role } from '../base.ts';
 import type { ErasedThing, EraseReason, Erasure } from '../erase.ts';
+import type { ErasureProgress } from '../erase-progress.ts';
 import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from '../files-types.ts';
 import type { ValueReaders, ValueRef, ValuesChange, ValueState } from '../values-types.ts';
@@ -693,6 +694,11 @@ export class RemoteWorkspace {
   /** Say that this device has carried these out. */
   async eraseDone(cids: readonly string[]): Promise<void> {
     await this.rpc({ method: 'wsErase', handle: this.handle, op: 'done', ids: [...cids] });
+  }
+
+  /** How far each erasure this device's member may ask about has got. */
+  async erasureProgress(): Promise<ErasureProgress[]> {
+    return ((await this.rpc({ method: 'wsErase', handle: this.handle, op: 'progress' })) as WsEraseResult).progress ?? [];
   }
 
   /** The answers a member sent by name. */

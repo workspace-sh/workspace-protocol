@@ -125,3 +125,58 @@ test('a member erases an answer of their own, and nobody else’s', async (t) =>
   const [sent] = await owner.ws.sentValues([entry, 'another']);
   assert.deepEqual([sent!.path, sent!.entry, sent!.refs.length], [TABLE, entry, 2]);
 });
+
+test('how far an erasure has got: whoever could read the table then, and nobody let in since; for whoever made it, and whoever manages it', async (t) => {
+  const { owner, join: joinAs, reopen } = await team(t);
+  const mel = await joinAs('mel', 'manager');
+  const ed = await joinAs('ed', 'editor');
+  const vera = await joinAs('vera', 'viewer');
+  const nina = await joinAs('nina', 'viewer', 'Elsewhere/');
+  const rex = await joinAs('rex', 'viewer');
+  for (const d of [mel, ed, vera, nina, rex]) meet(owner, d);
+  await owner.ws.write(text('{}'), { paths: [TABLE] });
+  await owner.ws.revokeMember(rex.did);
+  await until('the manager to write', () => mel.ws.writable);
+  const cid = await mel.ws.erase({ path: TABLE, reason: 'chosen', what: [thing()] });
+  for (const d of [owner, ed, vera]) await until('it to arrive', async () => (await erasures(d)).length === 1);
+  const late = await joinAs('late', 'viewer');
+  meet(owner, late);
+  const progress = async (d: Device) => (await d.ws.erasureProgress())[0];
+  const names = new Map([[owner.did, 'owner'], [mel.did, 'mel'], [ed.did, 'ed'], [vera.did, 'vera']]);
+  const said = async (d: Device) => (await progress(d))!.devices.map((x) => `${names.get(x.did) ?? x.did}${x.done ? '+' : ''}`).sort().join();
+  assert.equal(await said(owner), 'ed,mel,owner,vera');
+  assert.deepEqual([await progress(ed), await progress(vera)], [undefined, undefined], 'nobody else is told');
+  assert.equal((await progress(owner))!.lost, 1, 'removed, with what they had');
+  for (const d of [owner, mel, vera]) await d.ws.eraseDone([cid]);
+  await until('they all to say so', async () => (await said(mel)) === 'ed,mel+,owner+,vera+');
+  assert.equal(await said(owner), 'ed,mel+,owner+,vera+');
+  // Its access taken away before it said so: not waited for, and not forgotten.
+  await owner.ws.revokeMember(ed.did);
+  assert.deepEqual([await said(owner), (await progress(owner))!.lost], ['mel+,owner+,vera+', 2]);
+
+  // When each was last met is this device's own to know, and to keep.
+  const met = (d: Device) => (d.ws as unknown as { met: { connected(dids: string[], at?: number): void } }).met;
+  const seen = async (d: Device) => (await progress(d))!.devices.find((x) => x.did === vera.did)!.seen;
+  assert.equal(await seen(owner), undefined);
+  met(owner).connected([vera.did], 1_000);
+  assert.equal(await seen(owner), 'now');
+  met(owner).connected([], 2_000);
+  assert.equal(await seen(owner), 2_000);
+  assert.equal(await seen(await reopen(owner)), 2_000);
+});
+
+test('a member whose own answer was erased is told of that one', async (t) => {
+  const { owner, join: joinAs } = await team(t);
+  const vera = await joinAs('vera', 'viewer');
+  meet(owner, vera);
+  await owner.ws.publishForm(SIGNUP);
+  await until('the form', async () => (await vera.ws.formsFor()).length === 1);
+  const entry = 'veras-answer-0000001';
+  await vera.ws.sendFormEntry({ path: TABLE, form: 'signup', entry: { id: entry, form: 'signup', at: '2026-12-20T10:04:05Z', values: { name: NAME } } });
+  await vera.ws.eraseSent(TABLE, entry);
+  await owner.ws.erase({ path: TABLE, reason: 'chosen', what: [thing()] });
+  await until('both', async () => (await erasures(vera)).length === 2);
+  assert.deepEqual((await vera.ws.erasureProgress()).map((p) => [p.reason, p.manages]), [['asked', false]]);
+  await until('the owner to have both', async () => (await owner.ws.erasureProgress()).length === 2);
+  assert.ok((await owner.ws.erasureProgress()).every((p) => p.manages));
+});

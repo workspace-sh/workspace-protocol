@@ -12,6 +12,7 @@
 
 import type { NameParts, Role } from '../base.ts';
 import type { ErasedThing, EraseReason, Erasure } from '../erase.ts';
+import type { ErasureProgress } from '../erase-progress.ts';
 import type { FormSenders, FormToSend, OpenedFormEntry, PublishedForm } from '../forms.ts';
 
 export type Hex = string;
@@ -466,12 +467,13 @@ export type Params =
    * Erasing from tables for good (../erase.ts): whether this device's member may on a path (`may`), erase (`erase`, with
    * the entry that ends the values it was in, as `wsWrite` takes one), erase an answer they sent (`own`), what has been
    * erased (`list`, with the `stamp` it was last answered with, which answers with no list where nothing changed), say
-   * that this device has carried some out (`done`), where the answers members sent are (`sent`), and which answers a member (`did`) sent by name (`by`).
+   * that this device has carried some out (`done`), where the answers members sent are (`sent`), and which answers a member (`did`) sent by name (`by`),
+   * and how far each erasure has got (`progress`).
    */
   | {
       method: 'wsErase';
       handle: string;
-      op: 'may' | 'erase' | 'own' | 'list' | 'done' | 'sent' | 'by';
+      op: 'may' | 'erase' | 'own' | 'list' | 'done' | 'sent' | 'by' | 'progress';
       did?: string;
       path?: string;
       reason?: EraseReason;
@@ -787,6 +789,7 @@ export interface WsEraseResult {
   erasures?: Erasure[];
   sent?: Array<{ path: string; entry: string; refs: ValueRef[] }>;
   by?: Array<{ path: string; form: string; entry: string }>;
+  progress?: ErasureProgress[];
 }
 
 type OmitEach<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
