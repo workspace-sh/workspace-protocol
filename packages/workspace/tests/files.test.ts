@@ -520,3 +520,28 @@ test('a moved or removed file takes the folders it emptied in an assets folder w
   assert.deepEqual([existsSync(at('Old.assets')), existsSync(at('Gone.textbundle'))], [false, false]);
   assert.deepEqual([existsSync(at('Kept.assets/actions')), existsSync(at('Kept.assets/photo.jpg')), existsSync(at('Folder'))], [false, true, true]);
 });
+
+test('one deleted elsewhere is the app’s to take away, where it does that; one moved or replaced isn’t', async () => {
+  const h = host(new Map([[refOf('new').id, bytes('new')]]));
+  const at = (path: string) => join(h.folder, path);
+  mkdirSync(at('A.assets'));
+  for (const [path, content] of [['A.assets/gone.jpg', 'gone'], ['old.jpg', 'moved'], ['twice.jpg', 'kept'], ['kept.jpg', 'kept'], ['replaced.jpg', 'old']] as const) writeFileSync(at(path), content);
+  const seen = {'A.assets/gone.jpg': [refOf('gone').id], 'old.jpg': [refOf('moved').id], 'new.jpg': [refOf('moved').id], 'twice.jpg': [refOf('kept').id], 'kept.jpg': [refOf('kept').id], 'replaced.jpg': [refOf('old').id, refOf('new').id]};
+  const input = {live: [{path: 'new.jpg', ref: refOf('moved')}, {path: 'kept.jpg', ref: refOf('kept')}, {path: 'replaced.jpg', ref: refOf('new')}], seen, textExtensions: TEXT, discards: true};
+  for (const turn of ['once', 'and again, until it is']) {
+    const r = await settle(h, input);
+    assert.deepEqual([r.toDiscard, r.added, r.deleted], [['A.assets/gone.jpg'], [], []], turn);
+    assert.equal(readFileSync(at('A.assets/gone.jpg'), 'utf8'), 'gone');
+  }
+  assert.deepEqual([existsSync(at('old.jpg')), readFileSync(at('new.jpg'), 'utf8'), existsSync(at('twice.jpg')), readFileSync(at('replaced.jpg'), 'utf8')], [false, 'moved', false, 'new']);
+  // Taken to the Trash, it's done with, and the folder it left empty goes.
+  const trashed = join(mkdtempSync(join(tmpdir(), 'trash-')), 'gone.jpg');
+  renameSync(at('A.assets/gone.jpg'), trashed);
+  assert.deepEqual((await settle(h, input)).toDiscard, []);
+  assert.equal(existsSync(at('A.assets')), false);
+  // Put back by the person, it's theirs, and shared again.
+  mkdirSync(at('A.assets'));
+  renameSync(trashed, at('A.assets/gone.jpg'));
+  const back = await syncWorkingFiles(h, input);
+  assert.deepEqual([back.toDiscard, back.added.map(f => f.path)], [[], ['A.assets/gone.jpg']]);
+});
