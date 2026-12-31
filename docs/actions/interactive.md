@@ -137,13 +137,14 @@ Open the document's Actions sheet. It lists anything broken, says what's wrong i
 | What's wrong | The fix |
 |---|---|
 | The action's file is missing | **Put It Back**, from the workspace's history |
-| Half of a marker is missing | **Repair**, showing the text before and after |
+| Half of a marker is missing | **Repair**, showing the text before and after, with ⟦ and ⟧ where a value starts and ends |
 | Someone typed over a value | **Update**, which replaces it with a fresh one |
 | The marker has gone altogether | **Restore**, from an earlier version of the document |
 
-- **Repair All** shows everything it will change, and does it once the person agrees. Then it runs each action so its data is current. One Undo takes all of it back.
+- **Repair All** shows everything it will change, and does it once the person agrees. Then it runs each action so its data is current. One Undo takes back everything it changed in the text.
 - **Nothing is repaired without being asked.** An automatic fix could undo something a person meant to do.
-- **A repair is an ordinary edit:** it syncs, and Undo takes it back.
+- **A repair is an ordinary edit:** it syncs, and Undo takes it back. An action's file that was put back stays: nothing in the document changed with it.
+- **A file is only put back where there is none.** One that's still arriving, or that can't be read, isn't missing, and nothing is ever written over it.
 - **Only the marker goes back.** An earlier version says what it was and where. Nothing anyone has written since is changed or taken away. If that can't be made sure of, no repair is offered.
 - **A value that was deleted stays deleted.** Only one whose text is still there can be restored, and that isn't called a problem: someone may have meant to keep the text by itself.
 - **What can't be fixed says so.** A file outside a workspace has no history to restore from.
@@ -154,7 +155,7 @@ Open the document's Actions sheet. It lists anything broken, says what's wrong i
 1. **Engine:** `:part`, `:state`, `:commands`, several triggers, `:clock`, and splitting text into letters. *Built, with Minesweeper and a daily word played through it as tests.*
 2. **Drawing:** cell sizes and alignment in layout tables on iPhone and Mac; layout tables at all on Linux, Android and the web; reading each element's `id`.
 3. **Apps:** telling an action which part was tapped, long press, keeping state on the device, saying who you are, and adding rows. On the Mac, showing a value without saving it.
-4. **Repair:** finding what's broken, and the fixes in the Actions sheet. *The engine finds broken and missing markers and puts them back; the sheet doesn't offer it yet.*
+4. **Repair:** finding what's broken, and the fixes in the Actions sheet. *Built: the engine finds broken and missing markers and puts them back, and the sheet offers it, along with an action whose file is gone. The command-line tool doesn't yet.*
 5. **Rows only certain members can open,** which the HR page waits for.
 
 ## Decided for now

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::{scan, Kind, Marked, CLOSE};
+use super::{classify, scan, Comment, Head, Kind, Marked, CLOSE};
 
 /// One thing that can be put back.
 #[derive(Debug, Clone, PartialEq)]
@@ -311,10 +311,17 @@ fn put_back(was: &str, were: &[Marked], now: &Now, map: &Map, m: &Marked) -> Opt
     for p in &parts {
         let comment = p.at.start + was[p.at.clone()].find("<!--")?;
         let comment = comment..comment + was[comment..].find("-->")? + 3;
+        let left = map.over(&comment);
+        // Its action ran again, or it was given other inputs: it's whole, and stays as it is.
+        if left
+            .as_ref()
+            .is_some_and(|l| is_there(now.text, l, &was[comment.clone()]))
+        {
+            kept += 1;
+            continue;
+        }
         // What's left of it, if it's enough to be of a marker and not of the words around it.
-        let left = map
-            .over(&comment)
-            .map(|l| rest_of(was, now.text, map, &comment, l));
+        let left = left.map(|l| rest_of(was, now.text, map, &comment, l));
         let left = left.filter(|l| {
             let (says, said) = (&now.text[l.clone()], &was[comment.clone()]);
             let end = said.starts_with(says) || said.ends_with(says);
@@ -327,7 +334,6 @@ fn put_back(was: &str, were: &[Marked], now: &Now, map: &Map, m: &Marked) -> Opt
             if now.text[left.clone()] == was[comment.clone()] {
                 continue;
             }
-            // Its action ran again, or it was given other inputs: it's whole, as another.
             if now.whole(&left, map, were) {
                 return None;
             }
@@ -363,6 +369,44 @@ fn put_back(was: &str, were: &[Marked], now: &Now, map: &Map, m: &Marked) -> Opt
     ))
 }
 
+/// Whether what `at` is in or runs into is a whole marker for the same action, of the same kind, as `comment`.
+fn is_there(now: &str, at: &Range<usize>, comment: &str) -> bool {
+    let id = |comment: &str| {
+        let body = comment.strip_prefix("<!--")?.strip_suffix("-->")?;
+        let (opens, inner) = match classify(body) {
+            Comment::Open(inner) => (true, inner),
+            Comment::LineStart(inner) => (false, inner),
+            _ => return None,
+        };
+        Some((opens, Head::read(inner).ok()?.id)).filter(|_| !body.contains("<!--"))
+    };
+    let Some(from) = now[..at.end].rfind("<!--") else {
+        return false;
+    };
+    let to = now[from..].find("-->").map(|n| from + n + 3);
+    to.is_some_and(|to| {
+        let its = id(&now[from..to]);
+        at.start < to && its.is_some() && its == id(comment)
+    })
+}
+
+/// What's written in a marker each time its action runs, in `comment`: its time, and its check.
+fn rewritten(comment: &str) -> [Range<usize>; 2] {
+    let part = |name: &str, ends: fn(char) -> bool| {
+        let from = comment
+            .rfind(name)
+            .map_or(comment.len(), |i| i + name.len());
+        let to = comment[from..]
+            .find(ends)
+            .map_or(comment.len(), |n| from + n);
+        from..to
+    };
+    [
+        part(" :at #inst \"", |c| c == '"'),
+        part(" :check ", |c| !c.is_ascii_lowercase()),
+    ]
+}
+
 /// `left`, what's left of `comment` by whole words, with the part of a word that's left at either end.
 fn rest_of(
     was: &str,
@@ -371,24 +415,51 @@ fn rest_of(
     comment: &Range<usize>,
     left: Range<usize>,
 ) -> Range<usize> {
-    let same = |a: &mut dyn Iterator<Item = (char, char)>| -> usize {
-        a.take_while(|(x, y)| x == y)
-            .map(|(x, _)| x.len_utf8())
+    let anew = rewritten(&was[comment.clone()]);
+    // The same letter; or another time's or check's, where one is written.
+    let alike = |i: usize, x: char, y: char| {
+        let other = (x.is_ascii_digit() && y.is_ascii_digit())
+            || (x.is_ascii_lowercase() && y.is_ascii_lowercase());
+        let i = i.checked_sub(comment.start);
+        x == y || (other && i.is_some_and(|i| anew.iter().any(|r| r.contains(&i))))
+    };
+    // How far `now` from `j` on, or back from it, is as `was` is from or before `i`.
+    let on = |i: usize, i_end: usize, j: &str| -> usize {
+        let a = was[i..i_end].char_indices().map(|(n, x)| (i + n, x));
+        a.zip(j.chars())
+            .take_while(|((i, x), y)| alike(*i, *x, *y))
+            .map(|(_, y)| y.len_utf8())
+            .sum()
+    };
+    let back = |i_start: usize, i: usize, j: &str| -> usize {
+        let a = was[i_start..i].char_indices().rev();
+        a.zip(j.chars().rev())
+            .take_while(|((n, x), y)| alike(i_start + n, *x, *y))
+            .map(|(_, y)| y.len_utf8())
             .sum()
     };
     let (Some(from), Some(to)) = (map.back(left.start), map.back(left.end - 1)) else {
         return left;
     };
-    let before = &was[comment.start.min(from)..from];
-    let after = &was[to + 1..comment.end.max(to + 1)];
-    let back = same(&mut before.chars().rev().zip(now[..left.start].chars().rev()));
-    let on = same(&mut after.chars().zip(now[left.end..].chars()));
-    let left = left.start - back..left.end + on;
+    let before = back(comment.start.min(from), from, &now[..left.start]);
+    let after = on(to + 1, comment.end.max(to + 1), &now[left.end..]);
+    let mut left = left.start - before..left.end + after;
+    // With one end of it whole, all that's right against that end and reads as it did.
+    if to + 1 + after == comment.end {
+        let whole = back(comment.start, comment.end, &now[..left.end]);
+        left.start = left.start.min(left.end - whole);
+    }
+    if from - before == comment.start {
+        let whole = on(comment.start, comment.end, &now[left.start..]);
+        left.end = left.end.max(left.start + whole);
+    }
     // Only what's its own, letter for letter: words can be right against it, or in it.
-    let (says, whole) = (&now[left.clone()], &was[comment.clone()]);
-    let start = same(&mut says.chars().zip(whole.chars()));
-    let end = same(&mut says.chars().rev().zip(whole.chars().rev()));
-    if whole.contains(says) || start + end >= says.len() {
+    let says = &now[left.clone()];
+    let start = on(comment.start, comment.end, says);
+    let end = back(comment.start, comment.end, says);
+    let inside = was[comment.clone()].contains(says)
+        || on(from - before, comment.end.max(from - before), says) == says.len();
+    if inside || start + end >= says.len() {
         left
     } else if start >= end {
         left.start..left.start + start

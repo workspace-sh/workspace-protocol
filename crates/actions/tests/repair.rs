@@ -1,7 +1,7 @@
 //! Repairing a document (`docs/actions/interactive.md`): a marker that lost a
 //! part, or both, goes back where it was, and nothing else changes.
 
-use workspace_actions::markdown::{read_doc, repair, repairs, Repair};
+use workspace_actions::markdown::{line_start_marker, read_doc, repair, repairs, Repair};
 use workspace_edn::print;
 
 const TRIP: &str = "# Trip
@@ -202,6 +202,10 @@ impl Dice {
     }
 }
 
+/// When its actions ran; and when they had, in the version before.
+const RAN: &str = "2027-01-02T08:45:30Z";
+const HAD_RUN: &str = "2026-12-31T15:55:13Z";
+
 fn document(d: &mut Dice) -> String {
     let words = [
         "the", "a", "café", "42", "- 7", "**bold**", "won’t", "日本", "x<y", "-->",
@@ -216,8 +220,10 @@ fn document(d: &mut Dice) -> String {
         };
         let (a, v, b) = (some(d), some(d).replace("-->", "to"), some(d));
         let same = d.roll(3);
-        out.push_str(&match d.roll(5) {
+        out.push_str(&match d.roll(7) {
             0 => format!("{a} <!--[kept t/v{same} {{:n {i}}}]-->{v}{CLOSES} {b}\n\n"),
+            4 => format!("{a} <!--[kept t/v{same} :at #inst \"{RAN}\"]-->{v}{CLOSES} {b}\n\n"),
+            5 => format!("{v}{} {b}\n\n", line_start_marker(&format!("t/l{same}"), "{}", Some(RAN), &v)),
             1 => format!("{a} <!--[kept t/v{same}]-->{v}{CLOSES}, <!--[kept t/w]-->{v}{CLOSES} {b}\n\n"),
             2 => format!("<!--[kept t/b{same}]-->\n{v}\n\n{v}\n{CLOSES}\n\n"),
             3 => format!("| N | V |\n| - | - |\n| a | {i} |\n| b | 2 |\n\n<!--[kept t/c{same} :column \"V\"]-->\n\n"),
@@ -259,7 +265,11 @@ fn any_damage_to_markers_alone_is_undone_or_left() {
             text.replace_range(from..to, "");
         }
         tried += 1;
-        let (found, out) = all(&text, &[&doc]);
+        // What it's repaired from had been run at another time.
+        let was = doc.replace(RAN, if n % 2 == 0 { RAN } else { HAD_RUN });
+        let (found, out) = all(&text, &[&was]);
+        let settled = repairs(&out, &[&was]).len();
+        let out = out.replace(HAD_RUN, RAN);
         let bare = |t: &str| t.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let places = |t: &str| {
             let one = |p: &workspace_actions::place::Place| (p.action.clone(), print(&p.value));
@@ -287,14 +297,51 @@ fn any_damage_to_markers_alone_is_undone_or_left() {
             "{n}: {found:#?}\n{text}\n---\n{out}"
         );
         assert_eq!(
-            repairs(&out, &[&doc]).len(),
-            0,
+            settled, 0,
             "{n}: repairing it settles it\n{text}\n---\n{out}"
         );
     }
+    println!("{tried} tried, {whole} as they were, {part} but for a mark, {lost} not");
     let said = format!("{tried} tried, {whole} as they were, {part} but for a mark, {lost} not");
     // One letter left of a marker could be anyone's, and stays.
     assert!(whole * 100 >= tried * 94 && lost * 100 <= tried, "{said}");
+}
+
+/// Its action ran again, or it was given something else, since the version it's
+/// repaired from: what's left of its marker is its own, and none of it is left over.
+#[test]
+fn a_marker_written_again_since_is_repaired_as_it_is() {
+    let doc = |at: &str| {
+        format!("Two: <!--[kept sum/two :at #inst \"{at}\"]-->two{CLOSES}, to be paid.\n\nMore.\n")
+    };
+    let (was, now) = (doc("2026-12-31T15:55:13Z"), doc("2027-01-02T08:45:30Z"));
+    let head = now[..now.find("-->").unwrap() + 3].len();
+    let start = "Two: ".len();
+    // Its end is gone: what's there stays as it is.
+    assert_eq!(all(&now.replacen(CLOSES, "", 1), &[&was]).1, now);
+    let given = |q: &str| format!("In <!--[kept geo/place {{:q \"{q}\"}}]-->53.3{CLOSES}, then.\n");
+    let other = given("Cork").replacen(CLOSES, "", 1);
+    assert_eq!(all(&other, &[&given("Dublin")]).1, given("Cork"));
+    // Any part of what opens it is gone: as sure as when nothing was written again.
+    let mut left = [Vec::new(), Vec::new()];
+    for (n, was) in [&now, &was].into_iter().enumerate() {
+        for from in start..head {
+            for to in from + 1..=head {
+                let text = format!("{}{}", &now[..from], &now[to..]);
+                let out = all(&text, &[was]).1;
+                if out != text && out != *was && out != now {
+                    left[n].push((text, out));
+                }
+            }
+        }
+    }
+    assert_eq!(left[0].len(), left[1].len(), "{left:#?}");
+    let few = |l: &&(String, String)| l.0.find("two").unwrap() - start <= 4;
+    assert_eq!(
+        left[1].iter().filter(few).count(),
+        left[1].len(),
+        "{left:#?}"
+    );
 }
 
 #[test]
