@@ -19,6 +19,11 @@ export interface SyncFilesInput {
    * left out has its attachments let be: neither taken in, fetched nor deleted.
    */
   unpacked?: Record<string, string>;
+  /**
+   * The app takes files away itself, to a Trash say: one that was deleted (not
+   * moved, or replaced) is left where it is, and given in `toDiscard`.
+   */
+  discards?: boolean;
 }
 
 export interface SyncFilesResult {
@@ -46,4 +51,6 @@ export interface SyncFilesResult {
   packedTables: string[];
   /** Single-file `.table`s whose unpacked folder this pass wrote in or removed from: pack each again. */
   changedTables: string[];
+  /** With `discards`: files the log has deleted that are still here, for the app to take away. Each pass gives those still there. */
+  toDiscard?: string[];
 }
