@@ -4064,25 +4064,28 @@ export class Workspace {
    * all of them. With `readers`, the entry is only added, never read back by
    * its writer: it is sealed under a key made for it and boxed to each reader
    * (a form's answer), and its writer needs only to add on its paths.
+   * `moved`: the tables it moves, and `made`: it makes the one it names. Both
+   * are in the open, so every device knows where a table that was at a path is.
    */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string } = {}): Promise<void> {
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string; moved?: ReadonlyArray<{ from: string; to: string }>; made?: boolean } = {}): Promise<void> {
     // What this device writes is in the next read, even the first.
     this.hasRead = true;
     const paths = opts.paths ?? [];
     if (!paths.every(isWorkspacePath)) throw new Error('a document entry names a path that isn’t one in a workspace');
+    const more = { ...(opts.moved?.length ? { moved: opts.moved.map(({ from, to }) => ({ from, to })) } : {}), ...(opts.made ? { made: true } : {}) };
     if (opts.group !== undefined) {
       // Sealed under the group's key (groups.ts): only its members read it.
       const { ref, key } = await this.groupKey(opts.group);
-      await this.dataLog.append(sealBlock(entry, ref, key, paths));
+      await this.dataLog.append(sealBlock(entry, ref, key, paths, more));
     } else if (opts.readers) {
-      await this.dataLog.append(sealBlockTo(entry, opts.readers, paths, randomBytesOf));
+      await this.dataLog.append(sealBlockTo(entry, opts.readers, paths, randomBytesOf, more));
     } else {
       // The narrowest key this device holds that covers every path (a file's, a folder's, else the root's),
       // at a new epoch first when a removal calls for one: K0 alone opens none.
       const current = await keyForWrite(await this.actor(), paths);
       this.ring = null;
       if (current === null) throw new Error(NO_CONTENT_KEY_YET);
-      await this.dataLog.append(sealBlock(entry, current.ref, current.key, paths));
+      await this.dataLog.append(sealBlock(entry, current.ref, current.key, paths, more));
     }
     this.scheduleFlush();
   }

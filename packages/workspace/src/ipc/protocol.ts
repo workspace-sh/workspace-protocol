@@ -453,8 +453,8 @@ export type Params =
    * names it, so a try made again with the same `entry` is the same answer from the same visitor.
    */
   | { method: 'formLink'; op: 'open' | 'add'; link: string; answerHex?: Hex; entry?: string; timeoutMs?: number }
-  /** `group`: sealed under that group's key, which only its members hold; the writer must be one. */
-  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string }
+  /** `group`: sealed under that group's key, which only its members hold; the writer must be one. `moved` and `made` as `Workspace.write` says. */
+  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string; moved?: Array<{ from: string; to: string }>; made?: true }
   | { method: 'wsEntries'; handle: string }
   | { method: 'wsEntriesSince'; handle: string; from: number; epoch?: string }
   /** Every entry with the writer key it came from, and this device's own writer key. */

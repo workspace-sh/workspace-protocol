@@ -142,6 +142,12 @@ export const writesFiles = (role: Role): boolean => role !== 'viewer';
 
 /** A record in the system view, and the system blocks that make them. */
 export type SystemRecord =
+  /**
+   * Tables a data block moved, all at once, as its open header says; or, `from` and `to` alike, one it made at a path
+   * another had left. Written by `apply` itself, never from a record somebody sends: it's how the log knows where what
+   * is written at an old path goes (`tableNow`).
+   */
+  | { t: 'table-moved'; moves: Array<{ from: string; to: string }> }
   /** `via` is the member that vouched for this device; absent when the admin admitted it. */
   /** `membership`: for a vouched device, the delegations its member gave it (a container, base64), so they can be revoked. */
   /** `invite`: the invite it claimed (its delegation's CID), when it was admitted on one. */
@@ -702,6 +708,8 @@ export function workspaceApply(baseKey: () => LogKey, rootDid: Did): BaseApply {
           // every device alike.
           const sealed = readBlock(body);
           if (sealed === null || !(await mayWriteBlock(node.from, sealed.header, baseKey(), rootDid, records, state))) continue;
+          const moves = tablesMovedIn(sealed.header, records);
+          if (moves.length > 0) await record({ t: 'table-moved', moves });
           await views.data.append(authored(node.from, body));
           continue;
         }
@@ -1259,6 +1267,34 @@ async function chainsAllow(chains: readonly (readonly Delegated[])[], holder: Di
   return false;
 }
 
+/** The table a path is, or is inside. */
+const tableOf = (path: string): string | null => /^.*?\.table(?=\/|$)/i.exec(path)?.[0] ?? null;
+
+/** Where the table that was at `path` is now, as blocks' headers have said: the same, for one that never moved. */
+export function tableNow(records: readonly SystemRecord[], path: string): string {
+  let at = path;
+  for (const r of records) {
+    if (r.t !== 'table-moved') continue;
+    // One made there since is another: what is written to `path` from then on is that one's.
+    if (r.moves.some((m) => m.from === m.to && m.to === path)) at = path;
+    else at = r.moves.find((m) => m.from === at)?.to ?? at;
+  }
+  return at;
+}
+
+/** What a block's header says of tables that move (`moved`), or of one made where another had been (`made`). */
+function tablesMovedIn(header: BlockHeader, records: readonly SystemRecord[]): Array<{ from: string; to: string }> {
+  const isTable = (p: unknown): p is string => typeof p === 'string' && tableOf(p) === p;
+  if (header.made === true) return header.paths.filter((p) => isTable(p) && tableNow(records, p) !== p).map((p) => ({ from: p, to: p }));
+  if (!Array.isArray(header.moved)) return [];
+  return (header.moved as Array<{ from?: unknown; to?: unknown } | null>).flatMap((m) => {
+    if (!isTable(m?.from) || !isTable(m?.to) || m.from === m.to || !header.paths.includes(m.from) || !header.paths.includes(m.to)) return [];
+    // Moved already, by somebody this writer hadn't heard from: that stands, and what goes on to be written at this one's place is that table's.
+    const now = tableNow(records, m.from);
+    return now === m.from ? [{ from: m.from, to: m.to }] : now === m.to ? [] : [{ from: m.to, to: now }];
+  });
+}
+
 /**
  * Whether the writer of log `from` may write a block with this header: the
  * root's own device (the base's creator) always; a member whose grants give
@@ -1266,6 +1302,10 @@ async function chainsAllow(chains: readonly (readonly Delegated[])[], holder: Di
  * `/workspace/files/edit/add`) on every path the block names, or on the
  * workspace as a whole when it names none. The block's key must cover every
  * path, so nothing is sealed under a key that wider readers hold.
+ *
+ * What is written where a table was is that table's, by a device that hadn't
+ * heard it was moved. So its writer must be able to edit where it is now too,
+ * or whoever could edit the old place could go on editing it from there.
  */
 async function mayWriteBlock(from: LogKey, header: BlockHeader, baseKey: LogKey, rootDid: Did, records: readonly SystemRecord[], state: Membership): Promise<boolean> {
   const sealedTo = 'sealedTo' in header.key;
@@ -1287,7 +1327,11 @@ async function mayWriteBlock(from: LogKey, header: BlockHeader, baseKey: LogKey,
   if (chains === null) return (!state.scoped.has(state.via.get(did) ?? did) && writesFiles(roleOf(state, did))) || groupWriteAllowed(state, did, header.paths);
   const cmd = sealedTo ? FILES_ADD : FILES_EDIT;
   if (header.paths.length === 0) return (await chainsAllow(chains, did, rootDid, cmd, {})) || groupWriteAllowed(state, did, []);
-  for (const path of header.paths) if (!(await chainsAllow(chains, did, rootDid, cmd, { path })) && !groupWriteAllowed(state, did, [path])) return false;
+  for (const path of header.paths) {
+    const table = tableOf(path);
+    const now = table === null ? path : tableNow(records, table) + path.slice(table.length);
+    for (const p of new Set([path, now])) if (!(await chainsAllow(chains, did, rootDid, cmd, { path: p })) && !groupWriteAllowed(state, did, [p])) return false;
+  }
   return true;
 }
 

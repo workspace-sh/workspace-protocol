@@ -327,7 +327,7 @@ export class RemoteWorkspace {
   }
 
   /** Append an entry to the workspace's data log (sealed under K0_org). */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[]; group?: string } = {}): Promise<void> {
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[]; group?: string; moved?: ReadonlyArray<{ from: string; to: string }>; made?: boolean } = {}): Promise<void> {
     await this.rpc({
       method: 'wsWrite',
       handle: this.handle,
@@ -335,6 +335,8 @@ export class RemoteWorkspace {
       ...(opts.paths ? { paths: [...opts.paths] } : {}),
       ...(opts.readers ? { readers: [...opts.readers] } : {}),
       ...(opts.group !== undefined ? { group: opts.group } : {}),
+      ...(opts.moved ? { moved: [...opts.moved] } : {}),
+      ...(opts.made ? { made: true as const } : {}),
     });
   }
 

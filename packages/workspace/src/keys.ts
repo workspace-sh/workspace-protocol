@@ -282,16 +282,16 @@ const SEALED = 0xb1;
 const MAX_HEADER_BYTES = 16 * 1024;
 
 /** A document entry sealed under `key`, with a header naming it. */
-export function sealBlock(entry: Uint8Array, ref: KeyRef, key: Uint8Array, paths: readonly string[] = []): Uint8Array {
-  return block({ paths: [...paths], key: ref }, seal(entry, key));
+export function sealBlock(entry: Uint8Array, ref: KeyRef, key: Uint8Array, paths: readonly string[] = [], more: Record<string, unknown> = {}): Uint8Array {
+  return block({ ...more, paths: [...paths], key: ref }, seal(entry, key));
 }
 
 /** A document entry sealed under a fresh key, boxed to each of `readers` alone. */
-export function sealBlockTo(entry: Uint8Array, readers: readonly Did[], paths: readonly string[], random: (n: number) => Uint8Array): Uint8Array {
+export function sealBlockTo(entry: Uint8Array, readers: readonly Did[], paths: readonly string[], random: (n: number) => Uint8Array, more: Record<string, unknown> = {}): Uint8Array {
   if (readers.length === 0 || readers.length > MAX_BOXES) throw new Error('an entry sealed to its readers needs between 1 and 256 of them');
   const key = random(KEY_BYTES);
   const sealedTo = readers.map((to) => ({ to, box: b4a.toString(wrap(key, publicKeyFromDid(to)), 'base64') }));
-  return block({ paths: [...paths], key: { sealedTo } }, seal(entry, key));
+  return block({ ...more, paths: [...paths], key: { sealedTo } }, seal(entry, key));
 }
 
 function block(head: BlockHeader, body: Uint8Array): Uint8Array {

@@ -960,6 +960,8 @@ export class WorkspaceChild {
           ...(params.paths ? { paths: params.paths } : {}),
           ...(params.readers ? { readers: params.readers as Did[] } : {}),
           ...(params.group !== undefined ? { group: params.group } : {}),
+          ...(params.moved ? { moved: params.moved } : {}),
+          ...(params.made ? { made: true } : {}),
         });
         return { ok: true } satisfies WsWriteResult;
       }

@@ -253,6 +253,13 @@ path's, or a group's.
   means the workspace as a whole) and the key it is sealed under, and may
   carry more: unknown header keys are kept and ignored. A block whose key a
   device doesn't hold is left out of what it reads, and counted.
+- **A table that moved.** What a device that hadn't heard goes on to write at a
+  `.table`'s old path is that table's, so `apply` asks for the right to edit it
+  where it is now too: without that, whoever could edit the old folder could go on
+  editing a table taken out of it. The header says so in the open: `moved`, a
+  list of `{from, to}` for the tables a block moves, and `made` for one that makes
+  a table where another had been, whose path is its own from then on. `apply`
+  keeps both in the system view, as a `table-moved` record that nobody sends.
 - **The path check (step 2 of #186).** `apply` keeps a writer's block only
   when its grants give `/workspace/files/edit` on every path in its header,
   or on the whole workspace when it names none, and its key's scope covers
