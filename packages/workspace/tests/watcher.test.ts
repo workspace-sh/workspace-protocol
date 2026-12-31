@@ -97,7 +97,8 @@ async function collect(
   } finally {
     stop();
   }
-  return seen;
+  // The last probe can be reported after it was forgotten, on a busy machine: it's never what a test asks about.
+  return seen.filter(c => c.path !== '__watch-probe.md');
 }
 
 /** Settle time for tests asserting that NOTHING is reported. */
