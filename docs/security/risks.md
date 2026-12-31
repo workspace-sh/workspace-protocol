@@ -637,7 +637,8 @@ What needs re-genesis vs. what doesn't:
 
 | Change type | Forces new pubkey? | Cost |
 |---|---|---|
-| Add a manifest field, new event type, new path namespace | no | trivial — backward-compatible |
+| New event type or path namespace that `apply` doesn't read | no | trivial — backward-compatible |
+| Add a manifest field, or change what `apply` writes or refuses | no | a new `formatVersion`, and new workspaces |
 | URI scheme v1 → v2 (different URL shape, e.g. new fields) | no | both schemes resolve to the same workspace pubkey |
 | New locator alphabet for a format | no | old URLs fail soft to document root (per the soft-fail clause in `uri-scheme.md`) |
 | Hypercore protocol upgrade (Holepunch) | no | log migrates in place |
@@ -646,20 +647,18 @@ What needs re-genesis vs. what doesn't:
 | Switching to a different DID method | yes | re-genesis or successor-chain |
 
 Most things on this list are projection-compatible. Only the bottom two
-force the question.
+force a new pubkey.
 
 #### Projection-compatible pattern (the common case)
 
-For changes that don't touch the pubkey:
+For changes that don't touch the pubkey, and that `apply` reads as it did:
+an entry the apps define, a new view of the same records. Older readers skip
+what they don't know.
 
-- The manifest carries a `formatVersion` field
-- Log entries are tagged with the version they were written under
-- Newer readers parse v1 and v2 entries side by side, projecting the
-  current state from the union
-- Older readers see v2 entries and skip them gracefully (or surface
-  "newer Workspace app required" UI for v2-only features)
-
-Standard append-only-log discipline. Cheap to design in from the start.
+A change to what `apply` writes or refuses isn't one of these. Two versions
+reading one log would build different views of it, so it takes a new
+`formatVersion` and new workspaces, and every device opens only its own
+([`multi-writer.md`](../sync/multi-writer.md#the-same-views-on-every-device)).
 
 #### Successor-chain attestation (the re-genesis case)
 
