@@ -181,6 +181,27 @@ export class InviteStore {
     return 'ok';
   }
 
+  /** A use spent on a claim that let nobody in, given back. */
+  giveBack(id: string): void {
+    const record = this.records.get(id);
+    if (record === undefined) return;
+    record.usesLeft += 1;
+    this.onChange();
+  }
+
+  /** One that couldn't be taken back after all. */
+  reinstate(id: string): void {
+    const record = this.records.get(id);
+    if (record === undefined) return;
+    record.revoked = false;
+    this.onChange();
+  }
+
+  /** An invite that wasn't made after all: nobody was given it. */
+  forget(id: string): void {
+    if (this.records.delete(id)) this.onChange();
+  }
+
   /**
    * Forget invites that have lapsed.
    *
