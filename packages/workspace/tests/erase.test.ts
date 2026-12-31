@@ -46,6 +46,9 @@ test('whoever manages a table erases from it, and the values go with the record,
   assert.notEqual(await vera.ws.erasures(stamp), null);
   assert.equal((await erasures(owner))[0]!.done, false);
   await until('the owner to hear', async () => ((await (owner.ws as unknown as { formRecords(): Promise<Array<{ t: string; of?: string[] }>> }).formRecords()).filter((r) => r.t === 'erase-done').flatMap((r) => r.of!)).join() === cid);
+  // And the owner for itself, whoever said so first.
+  await owner.ws.eraseDone([cid]);
+  assert.equal((await erasures(owner))[0]!.done, true);
   assert.equal((await erasures(await reopen(vera)))[0]!.done, true);
 });
 
@@ -93,6 +96,8 @@ test('whoever edits a table erases an answer that is past its day, or whose send
   await erase('asked', entry, { request: await askToErase(new Uint8Array(32).fill(8), root, entry) });
   await erase('asked', ROW, { request: await askToErase(seed, root, entry) });
   await erase('asked', entry, { request: await askToErase(seed, ed.did, entry) });
+  // Theirs, and for another answer than this one: whoever holds it can't use it for the rest of what they sent.
+  await erase('asked', entry, { request: await askToErase(seed, root, ROW) });
   assert.deepEqual((await erasures(ed)).map((e) => e.reason), ['expired'], 'none of the rest is its sender’s, for this answer, in this workspace');
 
   await erase('asked', entry, { request: await askToErase(seed, root, entry), waits: true });
