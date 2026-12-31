@@ -47,6 +47,7 @@ test("describe reads an action without running it", () => {
     const d = describe(b, `{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`);
     assert.deepEqual(d, { id: "t/x", hash: createHash("sha256").update(`{:id :t/x :on [:edit "isbn"] :needs {:read ["a.md"]} :fn (fn [r] {:keep 1})}`).digest("hex"), on: "edit", of: "isbn", triggers: [{ on: "edit", of: "isbn" }],
         commands: [],
+        title: null,
         fresh: null, needs: { fetch: [], read: ["a.md"], locate: false, ask: false, who: false, add: [] } });
 });
 

@@ -492,3 +492,69 @@ fn a_problem_says_which_marker_it_is_in() {
     let doc = read_doc("a <!--[kept t/x]-->1\n");
     assert_eq!(doc.problems[0].marker.as_deref(), Some("<!--[kept t/x]-->"));
 }
+
+#[test]
+fn a_part_says_what_its_called() {
+    // Wherever a part is written: in a line, a list, a block, a table of HTML and one of Markdown's.
+    for (template, wants) in [
+        (
+            r#"[:p [:span {:id :a :aria-label "Row 1, column 2"} "·"]]"#,
+            r#"<span id="a" aria-label="Row 1, column 2">·</span>"#,
+        ),
+        (
+            r#"[:ul [:li {:id :a :aria-label "First"} "x"]]"#,
+            r#"- <span id="a" aria-label="First">x</span>"#,
+        ),
+        (
+            r#"[:p {:id :a :aria-label "All of it"} "x"]"#,
+            r#"<div id="a" aria-label="All of it">"#,
+        ),
+        (
+            r#"[:table [:tr [:td {:id :a :aria-label (str "Row " 1)} "·"]]]"#,
+            r#"<td id="a" aria-label="Row 1">·</td>"#,
+        ),
+        (
+            r#"[:table [:tr [:td [:span {:id :a :aria-label "one | two"} "·"]]]]"#,
+            r#"| <span id="a" aria-label="one &#124; two">·</span> |"#,
+        ),
+        // Nothing to say is no name.
+        (
+            r#"[:p [:span {:id :a :aria-label nil} "x"]]"#,
+            r#"<span id="a">x</span>"#,
+        ),
+        (
+            r#"[:p [:span {:id :a :aria-label " "} "x"]]"#,
+            r#"<span id="a">x</span>"#,
+        ),
+    ] {
+        let out = block(template, "{}").unwrap();
+        assert!(out.contains(wants), "{template}\n{out}");
+    }
+}
+
+#[test]
+fn what_a_part_is_called_is_one_line_of_plain_text_and_cut() {
+    let said = |label: &str| {
+        let out = block(
+            &format!("[:p [:span {{:id :a :aria-label {label}}} \"x\"]]"),
+            "{}",
+        );
+        let out = out.unwrap();
+        let at = out.find("aria-label=\"").unwrap() + 12;
+        out[at..at + out[at..].find('"').unwrap()].to_string()
+    };
+    assert_eq!(said(r#""a\n\nb""#), "a b");
+    assert_eq!(
+        said(r#""\"><b role=\"x\">""#),
+        "&quot;&gt;&lt;b role=&quot;x&quot;&gt;"
+    );
+    assert_eq!(said("\"a\u{202e}b\""), "ab");
+    let long = said(&format!("{:?}", "a".repeat(500)));
+    assert_eq!(long, format!("{}…", "a".repeat(79)));
+}
+
+#[test]
+fn only_a_part_is_given_a_name() {
+    let e = block(r#"[:p [:span {:aria-label "x"} "x"]]"#, "{}").unwrap_err();
+    assert!(e.contains(":id"), "{e}");
+}

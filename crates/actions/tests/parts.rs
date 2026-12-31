@@ -99,6 +99,36 @@ fn commands_are_read_and_described() {
 }
 
 #[test]
+fn a_title_is_the_documents_words_on_one_line() {
+    let titled = |t: &str| {
+        let edn = format!("{{:id :t/a :on :tap {t} :fn (fn [r env ctx] 1)}}");
+        op("describe", json!({ "edn": edn }))["title"].clone()
+    };
+    assert_eq!(titled(""), json!(null));
+    assert_eq!(titled(":title \"Daily word\""), json!("Daily word"));
+    assert_eq!(titled(":title \" Daily\\n word \""), json!("Daily word"));
+    // What would turn the words round it about is left out.
+    assert_eq!(titled(":title \"Da\u{202e}ily\""), json!("Daily"));
+    let long = titled(&format!(":title \"{}\"", "a".repeat(200)));
+    assert_eq!(long, json!(format!("{}…", "a".repeat(39))));
+    for bad in [
+        ":title 3",
+        ":title :daily",
+        ":title \"\"",
+        ":title \" \\n\"",
+    ] {
+        let edn = format!("{{:id :t/a :on :tap {bad} :fn (fn [r env ctx] 1)}}");
+        assert!(parse_action(&edn).is_err(), "{bad}");
+    }
+    // It's part of what's allowed: other words are another action.
+    let hash = |t: &str| {
+        let edn = format!("{{:id :t/a :on :tap {t} :fn (fn [r env ctx] 1)}}");
+        op("describe", json!({ "edn": edn }))["hash"].clone()
+    };
+    assert_ne!(hash(":title \"One\""), hash(":title \"Two\""));
+}
+
+#[test]
 fn a_tap_runs_the_first_command_and_the_others_by_name() {
     let text = doc(GAME, LINES);
     let p = plan(&text, json!({ "tap": "m:0" }), json!([]));
