@@ -977,6 +977,7 @@ export class WorkspaceChild {
           length: since.length,
           final: since.final,
           entries: since.entries.map((e) => ({ i: e.i, b64: b4a.toString(e.bytes, 'base64'), ...(e.by ? { by: e.by } : {}) })),
+          writerKey: since.writerKey,
           ...(since.unreadable ? { unreadable: since.unreadable } : {}),
         } satisfies WsEntriesSinceResult;
       }

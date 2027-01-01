@@ -203,6 +203,8 @@ export interface EntriesSince {
   final: number;
   /** Each entry this device can open from `from` on, with its block. */
   entries: Array<{ i: number; bytes: Uint8Array; by?: LogKey }>;
+  /** This device's own writer key: an entry `by` it was written here. */
+  writerKey: LogKey;
   /** Entries from `from` on sealed under a key this device doesn't hold. */
   unreadable?: number;
 }
@@ -4248,7 +4250,7 @@ export class Workspace {
       if (read.bytes === null) unreadable++;
       else entries.push({ i, bytes: read.bytes, ...(read.by === undefined ? {} : { by: read.by }) });
     }
-    return { from: start, epoch: `${this.readInstance}:${this.readEpoch}`, length: held, final, entries, ...(unreadable > 0 ? { unreadable } : {}) };
+    return { from: start, epoch: `${this.readInstance}:${this.readEpoch}`, length: held, final, entries, writerKey: this.base.localWriterKey, ...(unreadable > 0 ? { unreadable } : {}) };
   }
 
   /** Decrypted entries by view block, as far as read: `bytes` null for one sealed under a key this device doesn't hold. */

@@ -754,6 +754,8 @@ export interface WsEntriesSinceResult {
   length: number;
   final: number;
   entries: Array<{ i: number; b64: string; by?: string }>;
+  /** This device's own. */
+  writerKey: string;
   unreadable?: number;
 }
 export interface WsAuthoredEntriesResult {

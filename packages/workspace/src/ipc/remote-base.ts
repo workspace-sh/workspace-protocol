@@ -350,7 +350,7 @@ export class RemoteWorkspace {
    * the reply may be lower than asked, where what the reader held was
    * rewritten, and the reader drops what it holds from there.
    */
-  async entriesSince(from: number, epoch?: string): Promise<{ from: number; epoch: string; length: number; final: number; entries: Array<{ i: number; bytes: Uint8Array; by?: string }>; unreadable?: number }> {
+  async entriesSince(from: number, epoch?: string): Promise<{ from: number; epoch: string; length: number; final: number; entries: Array<{ i: number; bytes: Uint8Array; by?: string }>; writerKey: string; unreadable?: number }> {
     const r = (await this.rpc({ method: 'wsEntriesSince', handle: this.handle, from, ...(epoch === undefined ? {} : { epoch }) })) as WsEntriesSinceResult;
     return {
       from: r.from,
@@ -358,6 +358,7 @@ export class RemoteWorkspace {
       length: r.length,
       final: r.final,
       entries: r.entries.map((e) => ({ i: e.i, bytes: base64ToBytes(e.b64), ...(e.by ? { by: e.by } : {}) })),
+      writerKey: r.writerKey,
       ...(r.unreadable ? { unreadable: r.unreadable } : {}),
     };
   }

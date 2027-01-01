@@ -135,6 +135,7 @@ test('a reader is given only what it doesn’t hold, and holds the log as entrie
 
     const again = await r.read();
     assert.equal(again.entries.length, 0, 'nothing new, nothing sent');
+    assert.equal(again.writerKey, (await owner.authoredEntries()).writerKey, 'and whose device this is');
     await owner.close();
   });
 });
