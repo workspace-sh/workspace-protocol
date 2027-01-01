@@ -15,16 +15,19 @@ export function encode(msg: unknown): string {
 }
 
 export class LineDecoder {
-  private buffer = '';
+  /** The line so far, in the pieces it came in: joined once, when its end arrives. */
+  private held: string[] = [];
 
   /** Feed a chunk; emit zero or more complete messages. */
   feed(chunk: string): unknown[] {
-    this.buffer += chunk;
     const out: unknown[] = [];
+    let from = 0;
     let nl: number;
-    while ((nl = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, nl);
-      this.buffer = this.buffer.slice(nl + 1);
+    while ((nl = chunk.indexOf('\n', from)) >= 0) {
+      this.held.push(chunk.slice(from, nl));
+      from = nl + 1;
+      const line = this.held.join('');
+      this.held = [];
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
@@ -37,6 +40,7 @@ export class LineDecoder {
         console.error('[ipc/framing] dropped malformed line:', JSON.stringify(trimmed));
       }
     }
+    if (from < chunk.length) this.held.push(chunk.slice(from));
     return out;
   }
 }

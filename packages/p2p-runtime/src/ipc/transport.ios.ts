@@ -35,6 +35,19 @@ export interface BareTransportOptions {
   filename?: string;
 }
 
+const NEWLINE = 10;
+
+function joined(parts: readonly Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0]!;
+  const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
 export class BareTransport implements Transport {
   private worklet: BareWorklet;
   private filename: string;
@@ -48,7 +61,12 @@ export class BareTransport implements Transport {
   // Same problem stdio has, and it gets the same fix — buffer until newline.
   // Getting this wrong yields JSON.parse failures only under load, which is
   // the worst way to find out.
-  private buffer = '';
+  //
+  // Held as the bytes that came, and read as text once the line is whole: a
+  // character can be split across two reads, and a long reply comes in
+  // hundreds, so going over what's held again at each would cost far more than
+  // the reply.
+  private held: Uint8Array[] = [];
 
   constructor(opts: BareTransportOptions) {
     this.worklet = opts.worklet;
@@ -64,10 +82,7 @@ export class BareTransport implements Transport {
    */
   async start(bundle: ArrayBuffer | Uint8Array | string | null): Promise<void> {
     this.worklet.IPC.on('data', (data: Uint8Array) => {
-      this.buffer += typeof data === 'string' ? data : this.decoder.decode(data);
-      const parts = this.buffer.split('\n');
-      this.buffer = parts.pop() ?? '';
-      for (const part of parts) {
+      for (const part of this.lines(typeof data === 'string' ? this.encoder.encode(data) : data)) {
         if (!part) continue;
         try {
           const msg: unknown = JSON.parse(part);
@@ -84,6 +99,21 @@ export class BareTransport implements Transport {
     });
 
     this.worklet.start(this.filename, bundle);
+  }
+
+  /** The lines this read finishes. What's after the last of them is held for the next. */
+  private lines(data: Uint8Array): string[] {
+    const out: string[] = [];
+    let from = 0;
+    let end: number;
+    while ((end = data.indexOf(NEWLINE, from)) >= 0) {
+      this.held.push(data.subarray(from, end));
+      from = end + 1;
+      out.push(this.decoder.decode(joined(this.held)));
+      this.held = [];
+    }
+    if (from < data.length) this.held.push(data.subarray(from));
+    return out;
   }
 
   private markClosed(code: number | null): void {
