@@ -27,6 +27,7 @@ import { encode } from '@workspace.sh/p2p-runtime/ipc/framing';
 import type { Transport } from '@workspace.sh/p2p-runtime/ipc/contract';
 import type { Did } from '@workspace.sh/p2p-runtime';
 import type { FormHost } from '../share/form-wire.ts';
+import { reasonFor } from '../share/reason.ts';
 import type { AskStage, JoinStage, RequestEnded } from '../types.ts';
 import type {
   AskCodeEvent,
@@ -772,7 +773,8 @@ export class RemoteWorkspace {
   /**
    * How this app saves what a live share's guest wrote: as its own edit, the
    * way it saves any, made to `basedOn` (null when the guest read nothing
-   * first). A rejection reaches the guest as a failed save.
+   * first). A rejection is logged by the child with its reason; the guest is
+   * told only that the save failed.
    */
   onShareSave(save: (path: string, bytes: Uint8Array, basedOn: Uint8Array | null) => Promise<void>): () => void {
     this.shareSaver = save;
@@ -787,7 +789,7 @@ export class RemoteWorkspace {
       if (!this.shareSaver) throw new Error('this app can’t save a guest’s edit yet');
       await this.shareSaver(evt.path, hexToBytes(evt.bytesHex), evt.basedOnHex === null ? null : hexToBytes(evt.basedOnHex));
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = reasonFor(e);
     }
     await this.rpc(error === undefined ? { method: 'wsShareSaved', saveId: evt.saveId } : { method: 'wsShareSaved', saveId: evt.saveId, error });
   }

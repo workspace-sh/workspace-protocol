@@ -31,6 +31,7 @@ import { didFromPublicKey } from '@workspace.sh/p2p-runtime/did';
 import { checkGuestRequest } from './grant.ts';
 
 import { ShareScope, SharePathError, cleanPath, isPrivateName } from './paths.ts';
+import { reasonFor } from './reason.ts';
 import { historyWith, isGiven, isListed, isTableFolder, isTableHistory } from './tables.ts';
 import { MAX_DOCUMENT_BYTES, assetsFolderOf, isMarkdownFile, isTextBundle, referencedPaths } from './resources.ts';
 import { CHUNK, MAX_WRITE_BYTES, SHARE_PROTOCOL, frame, unframe, type Access, type ClosedReason, type Header } from './wire.ts';
@@ -330,8 +331,11 @@ export function serveShare(opts: ServeShareOptions): ServedShare {
       const { result, data: out } = await answer(header, data);
       send({ t: 'res', n: header.n, result: result ?? null }, out ?? null);
     } catch (error) {
-      const text = error instanceof Refusal || error instanceof SharePathError ? error.message : 'the file could not be read or written';
-      send({ t: 'res', n: header.n, error: text });
+      const told = error instanceof Refusal || error instanceof SharePathError;
+      // The guest hears only that it failed: why can name a folder on this device.
+      // eslint-disable-next-line no-console
+      if (!told) console.warn(`[share] a guest’s ${String(header.op)} failed: ${reasonFor(error)}`);
+      send({ t: 'res', n: header.n, error: told ? error.message : 'the file could not be read or written' });
     }
   }
 

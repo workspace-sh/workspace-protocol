@@ -19,7 +19,7 @@ import { folderFs } from '../src/share/folder.ts';
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 
-test('a guest reads a large picture with spaces in its name, and adds one of its own', { timeout: 120_000 }, async () => {
+test('a guest reads a large picture with spaces in its name, and adds one of its own', { timeout: 120_000 }, async (t) => {
   const base = mkdtempSync(join(tmpdir(), 'ws-share-large-'));
   const folder = join(base, 'A.workspace'), storage = join(base, 'store');
   const seed = new Uint8Array(32).fill(61);
@@ -37,13 +37,15 @@ test('a guest reads a large picture with spaces in its name, and adds one of its
     const startSharing: StartSharing = async ({ seed, relay, folder, save }) => start({ seed, relay, fs: folderFs(folder), save, waitMs: 4_000 });
     const replies = new Map<number, { ok: boolean; result?: any; error?: { message: string } }>();
     let id = 0;
+    /** Why the app won't save, when it won't. */
+    let wont: string | undefined;
     const running: WorkspaceChild = new WorkspaceChild((line) => {
       for (const l of line.split('\n').filter(Boolean)) {
         const m = JSON.parse(l);
         if (typeof m.id === 'number') replies.set(m.id, m);
         else if (m.event === 'shareSave') {
-          writeFileSync(m.path, Buffer.from(m.bytesHex, 'hex'));
-          queueMicrotask(() => void running.feed(JSON.stringify({ id: ++id, params: { method: 'wsShareSaved', saveId: m.saveId } }) + '\n'));
+          if (wont === undefined) writeFileSync(m.path, Buffer.from(m.bytesHex, 'hex'));
+          queueMicrotask(() => void running.feed(JSON.stringify({ id: ++id, params: { method: 'wsShareSaved', saveId: m.saveId, ...(wont === undefined ? {} : { error: wont }) } }) + '\n'));
         }
       }
     }, { bootstrap: [], relays: [relay.url], startSharing });
@@ -72,6 +74,13 @@ test('a guest reads a large picture with spaces in its name, and adds one of its
     assert.ok(readFileSync(join(folder, 'Readme.assets', 'IMG_3465.png')).equals(mine), 'the guest’s picture is kept by the sharer');
     const back = await guest.fs.readBytes('Readme.assets/IMG_3465.png');
     assert.equal(back?.length, mine.length, 'and the guest can read it back');
+
+    // One the app won't save: its reason is logged here, and the guest hears only that it wasn't.
+    const logged: string[] = [];
+    t.mock.method(console, 'warn', (...said: unknown[]) => void logged.push(said.join(' ')));
+    wont = `${folder} can’t be written to`;
+    await assert.rejects(guest.fs.writeBytes('Readme.assets/IMG_3466.png', mine), { message: 'the file could not be read or written' });
+    assert.deepEqual(logged, [`[share] a guest’s write failed: ${folder} can’t be written to`]);
   } finally {
     for (const g of guests) g.close();
     await child?.closeAll();

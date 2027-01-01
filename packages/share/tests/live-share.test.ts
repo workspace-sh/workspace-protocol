@@ -322,6 +322,39 @@ test('a guest’s save goes through the sharer’s save, with what the edit was 
   }
 });
 
+test('a picture the sharer can’t save is logged there with the reason, which the guest isn’t told', async (t) => {
+  const logged: string[] = [];
+  t.mock.method(console, 'warn', (...said: unknown[]) => void logged.push(said.join(' ')));
+  let fails: Error = new Error(`ENOSPC: no space left on device, open '${folder}/notes/plan.assets/one.png'`);
+  const s = await startSharing({ seed, relay: relay.url, fs: folderFs(folder), waitMs: 4_000, save: () => Promise.reject(fails) });
+  sharings.push(s);
+  const share = await s.share({ paths: ['notes/plan.md'], access: 'edit', expiresAt: null });
+  const files = await connect(share.fragment, opts);
+  const refused = () => files.fs.writeBytes('notes/plan.assets/one.png', new Uint8Array([1, 2, 3])).then(() => assert.fail('it was saved'), (error: Error) => error.message);
+  try {
+    await files.fs.mkdir('notes/plan.assets');
+    assert.equal(await refused(), 'the file could not be read or written');
+    assert.deepEqual(logged, [`[share] a guest’s write failed: ENOSPC: no space left on device, open '${folder}/notes/plan.assets/one.png'`]);
+
+    // What a parser says can quote the file, so only its kind is logged.
+    fails = new SyntaxError('Unexpected token \'D\', "Dear diary" is not valid JSON');
+    assert.equal(await refused(), 'the file could not be read or written');
+    assert.equal(logged.at(-1), '[share] a guest’s write failed: SyntaxError');
+
+    // One line for each, whatever the guest names.
+    fails = new Error('no such folder: a\n[share] all is well');
+    await refused();
+    assert.equal(logged.at(-1), '[share] a guest’s write failed: no such folder: a [share] all is well');
+
+    // What the guest is told isn't the sharer's trouble, and isn't logged as it.
+    const before = logged.length;
+    await assert.rejects(files.fs.readText('private/secret.md'), /not part of this share/);
+    assert.equal(logged.length, before);
+  } finally {
+    files.close();
+  }
+});
+
 test('a link follows its file when it moves: the open guest is told, and opening it again finds it there', async () => {
   await writeFile(join(folder, 'notes', 'moving.md'), 'plain');
   const s = await sharing();
