@@ -75,7 +75,12 @@ fn dispatch(op: &str, input: &J, interrupt: &mut dyn FnMut() -> bool) -> Result<
         "repairs" => Ok(repairs_op(input)?),
         "repair" => repair_op(input),
         "reconnect" => {
-            Ok(json!({ "text": markdown::reconnect(text(input, "text")?, text(input, "key")?)? }))
+            let (doc, key) = (text(input, "text")?, text(input, "key")?);
+            let joined = match input.get("format").and_then(J::as_str) {
+                Some("canvas") => canvas::reconnect(doc, key)?,
+                _ => markdown::reconnect(doc, key)?,
+            };
+            Ok(json!({ "text": joined }))
         }
         "record" => Ok(json!({ "record": print(&record(input)?) })),
         "check" => check_op(input, interrupt),

@@ -208,7 +208,7 @@ fn a_value_that_keeps_growing_from_itself_stops() {
 
 #[test]
 fn a_canvas_and_a_table_keep_no_more() {
-    let canvas = json!({ "nodes": [{ "id": "n", "type": "text", "text": "old", "x-action": "a/b" }], "x-actions": { "a/b": "{:id :a/b :on :open :fn (fn [] {:keep 1})}" } }).to_string();
+    let canvas = json!({ "nodes": [{ "id": "n", "type": "text", "text": "", "x-action": "a/b" }], "x-actions": { "a/b": "{:id :a/b :on :open :fn (fn [] {:keep 1})}" } }).to_string();
     let big = print(&Value::Str("\"".repeat(KEPT_BYTES / 2 + 10)));
     let r = |key: &str| json!([{ "key": key, "action": "a/b", "inputs": "nil", "at": "2026-11-30T09:00:00Z", "keepEdn": big }]);
     let out = c(

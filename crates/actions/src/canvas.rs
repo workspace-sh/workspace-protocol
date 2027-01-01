@@ -5,7 +5,7 @@
 //! { "nodes": [
 //!     { "id": "total", "type": "text", "text": "Total: £19,263",
 //!       "x-action": "canvas/total",
-//!       "x-kept": { "action": "canvas/total", "at": "2026-11-25T09:00:00Z" } } ],
+//!       "x-kept": { "action": "canvas/total", "at": "2026-11-25T09:00:00Z", "check": "kvtqmx" } } ],
 //!   "x-actions": { "canvas/total": "{:id :canvas/total :on [:change \"budget.table\"] …}" } }
 //! ```
 //!
@@ -13,6 +13,10 @@
 //! `"x-action"` names an action in `"x-actions"`, or is the action's EDN
 //! itself. Inputs, when an action takes any, are `"from"` in `"x-kept"`.
 //! Writing a value changes that node's `text` and `x-kept` and no other byte.
+//!
+//! `"check"` is made from the text as it was written. When the text no longer
+//! matches, a person changed it: it's theirs, and isn't replaced until they
+//! connect it again (`reconnect`). Without one, only an empty card is filled.
 
 use serde_json::Value as J;
 use workspace_edn::{print, Value};
@@ -20,6 +24,7 @@ use workspace_edn::{print, Value};
 use crate::action::parse_action;
 use crate::json::{from_json, to_json};
 use crate::jsonspan::{apply_edits, items, members, set_member};
+use crate::markdown::{letters, whole, EMPTY};
 use crate::place::{Defined, Doc, Place, Problem, Update};
 use crate::size::{over, too_large, Budget, KEPT_BYTES};
 
@@ -40,10 +45,50 @@ pub fn apply(text: &str, updates: &[Update]) -> (String, Vec<String>) {
     (out, skipped)
 }
 
+/// Six letters from a card's text. All of the text is the value, so any change
+/// to it is an edit; how its lines end, and space around it, aren't.
+fn check(text: &str) -> String {
+    letters(text.replace("\r\n", "\n").trim())
+}
+
+/// `text` with the edited node at `key` connected to its action again: what it
+/// says now counts as its value, so the next run replaces it. Its time is
+/// dropped, as for one that hasn't run.
+pub fn reconnect(text: &str, key: &str) -> Result<String, String> {
+    let (_, nodes) = scan(text);
+    let node = nodes
+        .iter()
+        .find(|n| n.place.key == key && n.place.edited)
+        .ok_or_else(|| format!("{key} isn't a value that has stopped updating"))?;
+    let said = match &node.place.value {
+        Value::Str(s) => s.as_str(),
+        _ => "",
+    };
+    let kept = record(&node.place.action, None, &check(said), &node.place.inputs);
+    let edit = set_member(text, node.start, "x-kept", &kept)
+        .ok_or_else(|| format!("{key} can't be written"))?;
+    Ok(apply_edits(text, vec![edit]))
+}
+
+/// `"x-kept"`, as it's written.
+fn record(action: &str, at: Option<&str>, check: &str, inputs: &Value) -> String {
+    let mut kept = serde_json::Map::new();
+    kept.insert("action".into(), J::String(action.into()));
+    if let Some(at) = at {
+        kept.insert("at".into(), J::String(at.into()));
+    }
+    kept.insert("check".into(), J::String(check.into()));
+    if *inputs != Value::Nil {
+        kept.insert("from".into(), to_json(inputs));
+    }
+    J::Object(kept).to_string()
+}
+
 /// As `apply`, with the nodes whose value is too large to keep, and why. They
 /// are left as they were too.
 pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, Vec<Problem>) {
-    let (_, nodes) = scan(text);
+    let (doc, nodes) = scan(text);
+    let mut written: Vec<&str> = Vec::new();
     let mut skipped = Vec::new();
     let mut problems = Vec::new();
     let was =
@@ -54,40 +99,38 @@ pub fn apply_reporting(text: &str, updates: &[Update]) -> (String, Vec<String>, 
         let found = nodes
             .iter()
             .find(|n| n.place.key == u.key)
-            .filter(|n| n.place.action == u.action && print(&n.place.inputs) == print(&u.inputs));
+            .filter(|n| n.place.action == u.action && print(&n.place.inputs) == print(&u.inputs))
+            .filter(|n| !n.place.edited && !written.contains(&n.place.key.as_str()));
         let Some(node) = found else {
             skipped.push(u.key.clone());
             continue;
         };
-        let mut kept = serde_json::Map::new();
-        kept.insert("action".into(), J::String(u.action.clone()));
-        kept.insert("at".into(), J::String(u.at.clone()));
-        if u.inputs != Value::Nil {
-            kept.insert("from".into(), to_json(&u.inputs));
-        }
         let sized = if over(&u.keep, KEPT_BYTES) {
             Err(too_large("the value", KEPT_BYTES))
         } else {
-            let value = J::String(crate::markdown::plain_text(&u.keep));
-            let now = value.to_string().len();
-            if now > KEPT_BYTES {
-                Err(too_large("the value, as it's written,", KEPT_BYTES))
-            } else {
+            whole(&doc, &u.action, &u.keep).and_then(|value| {
+                let now = J::String(value.clone()).to_string().len();
+                if now > KEPT_BYTES {
+                    return Err(too_large("the value, as it's written,", KEPT_BYTES));
+                }
                 budget
                     .take(was(node), now + print(&u.inputs).len())
                     .map(|()| value)
-            }
+            })
         };
-        let text_json = match sized {
+        let value = match sized {
             Ok(v) => v,
             Err(message) => {
                 problems.push(Problem::new(u.key.clone(), message));
                 continue;
             }
         };
+        written.push(&node.place.key);
+        let kept = record(&u.action, Some(&u.at), &check(&value), &u.inputs);
+        let text_json = J::String(value).to_string();
         // Two edits to one object: the second is found in the text the first leaves.
-        let one = set_member(text, node.start, "text", &text_json.to_string());
-        let two = set_member(text, node.start, "x-kept", &J::Object(kept).to_string());
+        let one = set_member(text, node.start, "text", &text_json);
+        let two = set_member(text, node.start, "x-kept", &kept);
         match (one, two) {
             (Some(a), Some(b)) => {
                 edits.push(a);
@@ -196,6 +239,12 @@ fn scan(text: &str) -> (Doc, Vec<Node>) {
             ));
             continue;
         }
+        let said = node.get("text").and_then(J::as_str).unwrap_or("");
+        let edited = match kept.and_then(|k| k.get("check")).and_then(J::as_str) {
+            Some(checked) => check(said) != checked,
+            // Never run: only a card written as empty can be filled.
+            None => !["", EMPTY].contains(&said.trim()),
+        };
         nodes.push(Node {
             place: Place {
                 key: format!("n:{id}"),
@@ -209,7 +258,7 @@ fn scan(text: &str) -> (Doc, Vec<Node>) {
                     .map(str::to_string),
                 value: node.get("text").map_or(Value::Nil, from_json),
                 from: None,
-                edited: false,
+                edited,
                 apart: false,
                 row: false,
                 cell: None,

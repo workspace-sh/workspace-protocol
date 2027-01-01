@@ -10,7 +10,7 @@ const TOTAL: &str = r#"{:id :canvas/total :on [:change \"household-budget.table\
 fn canvas_text() -> String {
     // Laid out as Obsidian writes a canvas: tabs, one node to a line.
     format!(
-        "{{\n\t\"nodes\":[\n\t\t{{\"id\":\"src\",\"type\":\"file\",\"file\":\"household-budget.table\",\"x\":0,\"y\":0,\"width\":300,\"height\":200}},\n\t\t{{\"id\":\"total\",\"type\":\"text\",\"text\":\"Total: ?\",\"x\":400,\"y\":0,\"width\":250,\"height\":60,\"x-action\":\"canvas/total\"}}\n\t],\n\t\"edges\":[\n\t\t{{\"id\":\"e1\",\"fromNode\":\"src\",\"toNode\":\"total\"}}\n\t],\n\t\"x-actions\":{{\"canvas/total\":\"{TOTAL}\"}}\n}}"
+        "{{\n\t\"nodes\":[\n\t\t{{\"id\":\"src\",\"type\":\"file\",\"file\":\"household-budget.table\",\"x\":0,\"y\":0,\"width\":300,\"height\":200}},\n\t\t{{\"id\":\"total\",\"type\":\"text\",\"text\":\"—\",\"x\":400,\"y\":0,\"width\":250,\"height\":60,\"x-action\":\"canvas/total\"}}\n\t],\n\t\"edges\":[\n\t\t{{\"id\":\"e1\",\"fromNode\":\"src\",\"toNode\":\"total\"}}\n\t],\n\t\"x-actions\":{{\"canvas/total\":\"{TOTAL}\"}}\n}}"
     )
 }
 
@@ -21,7 +21,7 @@ fn a_canvas_node_is_a_place_and_its_text_the_value() {
     assert_eq!(doc.actions[0].id, "canvas/total");
     assert_eq!(doc.places.len(), 1);
     assert_eq!(doc.places[0].key, "n:total");
-    assert_eq!(doc.places[0].value, Value::Str("Total: ?".into()));
+    assert_eq!(doc.places[0].value, Value::Str("—".into()));
     assert_eq!(doc.places[0].at, None);
 }
 
@@ -42,8 +42,8 @@ fn writing_a_canvas_value_changes_only_that_nodes_text_and_record() {
     assert_eq!(
         after,
         before.replace(
-            r#""text":"Total: ?","x":400,"y":0,"width":250,"height":60,"x-action":"canvas/total"}"#,
-            r#""text":"Total: £19,263","x":400,"y":0,"width":250,"height":60,"x-action":"canvas/total","x-kept":{"action":"canvas/total","at":"2026-11-27T10:00:00Z"}}"#,
+            r#""text":"—","x":400,"y":0,"width":250,"height":60,"x-action":"canvas/total"}"#,
+            r#""text":"Total: £19,263","x":400,"y":0,"width":250,"height":60,"x-action":"canvas/total","x-kept":{"action":"canvas/total","at":"2026-11-27T10:00:00Z","check":"inwkuy"}}"#,
         )
     );
     let again = canvas::read_doc(&after);
