@@ -75,20 +75,18 @@ test('append events fire on the replicating peer', async (t) => {
   const logA = await a.createLog();
   const logB = await b.openLog(logA.key);
 
-  let appendCount = 0;
+  const told: number[] = [];
   logB.on('append', () => {
-    appendCount++;
+    told.push(logB.length);
   });
 
-  await logA.append(enc.encode('one'));
-  await logA.append(enc.encode('two'));
-  await logA.append(enc.encode('three'));
+  // Each once the one before has arrived: two sent close together can be one event.
+  for (const [i, word] of ['one', 'two', 'three'].entries()) {
+    await logA.append(enc.encode(word));
+    await waitFor(() => (told.at(-1) === i + 1 ? true : undefined), { label: `logB to be told of block ${i + 1}` });
+  }
 
-  await waitFor(() => (appendCount >= 3 ? true : undefined), {
-    label: 'three append events on logB',
-  });
-
-  assert.equal(appendCount, 3);
+  assert.deepEqual(told, [1, 2, 3]);
 });
 
 test('runtime DID is stable across operations and shaped as did:key:z…', async (t) => {
