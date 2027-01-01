@@ -19,7 +19,7 @@
 // send them to Bare's.
 
 import { closeSync, fchmodSync, fsyncSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'fs';
-import { link, mkdir, open, rename, unlink } from 'fs/promises';
+import { link, mkdir, open, readdir, rename, stat, unlink } from 'fs/promises';
 import b4a from 'b4a';
 
 export interface WholeOptions {
@@ -58,6 +58,31 @@ export function inTurnFor<T>(path: string, step: () => Promise<T>): Promise<T> {
     if (turns.get(path) === ended) turns.delete(path);
   });
   return done;
+}
+
+/** How often a folder that keeps changing is listed. */
+const LISTINGS = 5;
+
+/**
+ * Every name in the folder `dir`. One listing can leave out a file that is
+ * there, where another takes its place as the folder is being listed: seen on
+ * btrfs. So one counts only where the folder didn't change meanwhile, and of a
+ * folder that goes on changing it's what any of a few listings had, and is
+ * still there. Throws as `readdir` does.
+ */
+export async function namesIn(dir: string, host: { list(dir: string): Promise<string[]>; changedAt(path: string): Promise<number> } = { list: async (at) => (await readdir(at)) as string[], changedAt: async (at) => (await stat(at)).mtimeMs }): Promise<string[]> {
+  const all = new Set<string>();
+  let last: string[] = [];
+  for (let n = 0; n < LISTINGS; n++) {
+    const before = await host.changedAt(dir).catch(() => null);
+    last = await host.list(dir);
+    if (before !== null && (await host.changedAt(dir).catch(() => null)) === before) return last;
+    for (const name of last) all.add(name);
+  }
+  const sure = new Set(last);
+  const names: string[] = [];
+  for (const name of all) if (sure.has(name) || (await host.changedAt(`${dir}/${name}`).then(() => true, () => false))) names.push(name);
+  return names;
 }
 
 const writes = new Map<string, Promise<unknown>>();
