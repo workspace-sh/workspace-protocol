@@ -637,7 +637,7 @@ export class WorkspaceChild {
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.shareSaves.delete(saveId);
-        reject(new Error('the sharer couldn’t save it'));
+        reject(new Error(`the app didn’t say it was saved within ${SHARE_SAVE_MS / 1000} s`));
       }, SHARE_SAVE_MS);
       this.shareSaves.set(saveId, {
         resolve: () => {

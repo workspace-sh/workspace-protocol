@@ -182,6 +182,12 @@ member's devices. Without a `save`, as from the command line, the file is
 written to the folder. Every guest of the file is then told of the change,
 the writer too.
 
+A request refused by one of these checks is answered with the reason. One that
+fails on the device (the disk is full, the application won't save it) is
+answered only with "the file could not be read or written", as the reason can
+name a folder there. The sharing device logs it, without anything of the
+file's contents.
+
 ## When the shared file moves
 
 A share follows its file. When the sharing application renames or moves it,
