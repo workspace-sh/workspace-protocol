@@ -54,8 +54,8 @@ export class Child {
     this.createRuntime = createRuntime;
   }
 
-  /** Feed a chunk read from stdin. Dispatches each complete message. */
-  async feed(chunk: string): Promise<void> {
+  /** Feed a chunk as it was read, in bytes. Dispatches each complete message. */
+  async feed(chunk: Uint8Array | string): Promise<void> {
     const messages = this.decoder.feed(chunk);
     for (const m of messages) {
       await this.handle(m as Request);

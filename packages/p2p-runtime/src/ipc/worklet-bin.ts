@@ -22,10 +22,6 @@
 // UNPREFIXED and uses `b4a` rather than `Buffer`. It did neither before #229,
 // which is why this file had never successfully packed.
 
-// Bare provides no TextEncoder/TextDecoder globals, and this file runs inside
-// the Bare worklet on iOS/Android. b4a covers both hosts (#243).
-import b4a from 'b4a';
-
 import { createRuntime } from '../runtime.node.ts';
 import { Child } from './child.ts';
 
@@ -44,8 +40,7 @@ const child = new Child((s) => {
 }, createRuntime);
 
 BareKit.IPC.on('data', (data) => {
-  const chunk = typeof data === 'string' ? data : b4a.toString(data, 'utf8');
-  child.feed(chunk).catch((err: unknown) => {
+  child.feed(data).catch((err: unknown) => {
     // No stderr to inherit here — the host sees this through liblog, which is
     // where console output from a worklet goes.
     console.error(`[worklet] feed crashed: ${(err as Error).stack ?? String(err)}`);

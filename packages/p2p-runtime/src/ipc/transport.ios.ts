@@ -13,6 +13,7 @@
 // binding, so `runtime.android.ts` imports this module directly rather than
 // duplicating it under a second extension.
 
+import { LineDecoder } from './framing.ts';
 import type { Transport } from './transport-contract.ts';
 
 /** The slice of `react-native-bare-kit`'s Worklet we depend on. */
@@ -41,14 +42,13 @@ export class BareTransport implements Transport {
   private msgListeners = new Set<(msg: unknown) => void>();
   private exitListeners = new Set<(code: number | null) => void>();
   private _closed = false;
-  private decoder = new TextDecoder();
   private encoder = new TextEncoder();
   // Bare's IPC is a byte stream, not a message channel: a write on the worklet
   // side can arrive here split across reads, or several coalesced into one.
   // Same problem stdio has, and it gets the same fix — buffer until newline.
   // Getting this wrong yields JSON.parse failures only under load, which is
   // the worst way to find out.
-  private buffer = '';
+  private decoder = new LineDecoder();
 
   constructor(opts: BareTransportOptions) {
     this.worklet = opts.worklet;
@@ -64,17 +64,14 @@ export class BareTransport implements Transport {
    */
   async start(bundle: ArrayBuffer | Uint8Array | string | null): Promise<void> {
     this.worklet.IPC.on('data', (data: Uint8Array) => {
-      this.buffer += typeof data === 'string' ? data : this.decoder.decode(data);
-      const parts = this.buffer.split('\n');
-      this.buffer = parts.pop() ?? '';
-      for (const part of parts) {
-        if (!part) continue;
-        try {
-          const msg: unknown = JSON.parse(part);
-          for (const cb of this.msgListeners) cb(msg);
-        } catch {
-          // Malformed line — the worklet's console output goes to the system
-          // log, so diagnostics are there rather than in-band.
+      for (const msg of this.decoder.feed(data)) {
+        for (const cb of this.msgListeners) {
+          try {
+            cb(msg);
+          } catch (err: unknown) {
+            // One listener's failure never keeps the messages after it from being read.
+            console.error(`[ipc] a listener failed: ${(err as Error)?.message ?? String(err)}`);
+          }
         }
       }
     });

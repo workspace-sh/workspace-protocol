@@ -591,8 +591,8 @@ export class WorkspaceChild {
     await Promise.all(open.map((ws) => ws.close().catch(() => {})));
   }
 
-  /** Feed a chunk read from stdin. Dispatches each complete message. */
-  async feed(chunk: string): Promise<void> {
+  /** Feed a chunk as it was read, in bytes. Dispatches each complete message. */
+  async feed(chunk: Uint8Array | string): Promise<void> {
     const messages = this.decoder.feed(chunk);
     const opens: Promise<void>[] = [];
     for (const m of messages) {
@@ -1006,6 +1006,7 @@ export class WorkspaceChild {
           length: since.length,
           final: since.final,
           entries: since.entries.map((e) => ({ i: e.i, b64: b4a.toString(e.bytes, 'base64'), ...(e.by ? { by: e.by } : {}) })),
+          writerKey: since.writerKey,
           ...(since.unreadable ? { unreadable: since.unreadable } : {}),
         } satisfies WsEntriesSinceResult;
       }
