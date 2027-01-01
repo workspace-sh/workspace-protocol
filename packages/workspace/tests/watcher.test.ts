@@ -177,6 +177,59 @@ test('a folder renamed reports its files where they are now', async () => {
   });
 });
 
+test('a folder that went, came back and went again is reported each time, and so are the files in it', async () => {
+  await withFolder(async folder => {
+    const away = join(folder, '..', 'away');
+    await mkdir(join(folder, 'trip'));
+    await writeFile(join(folder, 'trip', 'a.md'), 'the same\n');
+    const went = (seen: WorkingTreeChange[]) => seen.filter(c => c.path === 'trip' && c.bytes === null).length;
+    const back = (seen: WorkingTreeChange[]) => seen.filter(c => c.path === 'trip/a.md' && c.bytes !== null).length;
+    const seen: WorkingTreeChange[] = [];
+    const step = async (from: string, to: string, done: () => boolean) => {
+      await rename(from, to);
+      for (const end = Date.now() + 5000; !done() && Date.now() < end; ) await new Promise(r => setTimeout(r, DEBOUNCE / 2));
+      assert.ok(done(), JSON.stringify(seen.map(c => [c.path, text(c.bytes)])));
+    };
+    await collect(folder, async () => {}, undefined);
+    const stop = watchWorkingTree(folder, c => seen.push(c), { debounceMs: DEBOUNCE, stableReads: 2 });
+    try {
+      await new Promise(r => setTimeout(r, QUIET_MS));
+      await step(join(folder, 'trip'), away, () => went(seen) === 1);
+      await step(away, join(folder, 'trip'), () => back(seen) === 1);
+      await step(join(folder, 'trip'), away, () => went(seen) === 2);
+      await step(away, join(folder, 'trip'), () => back(seen) === 2);
+    } finally {
+      stop();
+    }
+  });
+});
+
+test('nothing is reported gone while the workspace’s own folder is', async () => {
+  for (const leave of ['moved away', 'emptied, as an unmounted disk’s is'] as const) {
+    await withFolder(async folder => {
+      await mkdir(join(folder, 'trip'));
+      await writeFile(join(folder, 'trip', 'a.md'), 'kept\n');
+      await writeFile(join(folder, 'b.md'), 'kept\n');
+      const seen = await collect(folder, async () => {
+        if (leave === 'moved away') {
+          const away = `${folder}-away`;
+          await rename(folder, away);
+          // Still watched where it went: what happens there is no news of the files here.
+          await rename(join(away, 'trip'), join(away, 'journey'));
+          await writeFile(join(away, 'b.md'), 'edited\n');
+          await unlink(join(away, 'b.md'));
+        } else {
+          await rm(join(folder, '.workspace'), { recursive: true });
+          await rm(join(folder, 'trip'), { recursive: true });
+          await unlink(join(folder, 'b.md'));
+        }
+        await new Promise(r => setTimeout(r, QUIET_MS));
+      });
+      assert.deepEqual(seen.filter(c => c.bytes === null).map(c => c.path), [], leave);
+    });
+  }
+});
+
 test('a deleted file reports null bytes', async () => {
   await withFolder(async folder => {
     await writeFile(join(folder, 'gone.md'), 'here\n');

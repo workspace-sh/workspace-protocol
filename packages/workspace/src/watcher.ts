@@ -25,7 +25,7 @@
 // chokidar, no injected platform factory.
 
 import { stat, readFile, readdir } from 'fs/promises';
-import { lstatSync, readdirSync, watch } from 'fs';
+import { existsSync, lstatSync, readdirSync, watch } from 'fs';
 import { join, relative, sep } from 'path';
 
 import { sha256Hex } from '@workspace.sh/p2p-runtime';
@@ -213,6 +213,25 @@ export function watchWorkingTree(
     onChange(change);
   };
 
+  // The workspace itself: its own `.workspace/`, where it has one.
+  const own = existsSync(join(folder, META_DIR)) ? join(folder, META_DIR) : folder;
+  /**
+   * Report that a path isn't there any more, unless the workspace isn't either:
+   * its folder moved away or its disk unmounted says nothing of what's in it,
+   * and each report becomes a deletion on every device.
+   */
+  const reportGone = async (relPath: string): Promise<void> => {
+    try {
+      await stat(own);
+    } catch {
+      return;
+    }
+    if (stopped) return;
+    report({ path: relPath, bytes: null });
+    // A folder's files went with it, and are news if they come back as they were.
+    for (const path of lastDigest.keys()) if (path.startsWith(`${relPath}/`)) lastDigest.delete(path);
+  };
+
   const settle = async (relPath: string): Promise<void> => {
     timers.delete(relPath);
     if (stopped) return;
@@ -244,6 +263,8 @@ export function watchWorkingTree(
         if (st.isDirectory()) {
           // Not a document itself. One moved in whole is a single event, for
           // the folder: nothing else says there are files in it.
+          // It's there, so that it goes is news again.
+          lastDigest.delete(relPath);
           if (appeared) await scheduleWithin(relPath);
           return;
         }
@@ -253,7 +274,7 @@ export function watchWorkingTree(
         // Gone: a delete, or the temp half of an atomic save. The caller
         // decides what that means — and because it decides "deleted", only a
         // genuine ENOENT may say it.
-        if (meansGone(err)) report({ path: relPath, bytes: null });
+        if (meansGone(err)) await reportGone(relPath);
         return;
       }
       if (size === lastSize) {
@@ -278,7 +299,7 @@ export function watchWorkingTree(
       // A file that vanished between the stat loop and here is a real delete.
       // A file we merely could not read is not, and reporting it as one
       // deletes the document on every device.
-      if (!stopped && meansGone(err)) report({ path: relPath, bytes: null });
+      if (meansGone(err)) await reportGone(relPath);
     }
   };
 
