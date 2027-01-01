@@ -254,7 +254,7 @@ fn a_table_runs_only_the_rows_whose_watched_cell_changed() {
 
 #[test]
 fn a_change_to_a_file_runs_the_canvas_node_that_reads_it() {
-    let canvas = r#"{"nodes":[{"id":"total","type":"text","text":"Total: ?","x-action":"canvas/total"}],
+    let canvas = r#"{"nodes":[{"id":"total","type":"text","text":"—","x-action":"canvas/total"}],
 "x-actions":{"canvas/total":"{:id :canvas/total :on [:change \"household-budget.table\"] :needs {:read [\"household-budget.table\"]} :fn (fn [_ env ctx] (let [t (env/read \"household-budget.table\")] {:keep (str \"Total: \" (sum (map :amount (:rows t))))}))}"}}"#;
     let grants = by_hash(
         json!({ "format": "canvas", "text": canvas }),
@@ -280,7 +280,7 @@ fn a_change_to_a_file_runs_the_canvas_node_that_reads_it() {
         "apply",
         json!({ "format": "canvas", "text": canvas, "results": [{ "key": run["key"], "action": run["action"], "inputs": run["inputs"], "at": "2026-11-27T10:00:00Z", "keepEdn": out["keepEdn"] }] }),
     );
-    assert!(applied["text"].as_str().unwrap().contains(r#""text":"Total: 2150","x-action":"canvas/total","x-kept":{"action":"canvas/total","at":"2026-11-27T10:00:00Z"}"#), "{applied}");
+    assert!(applied["text"].as_str().unwrap().contains(r#""text":"Total: 2150","x-action":"canvas/total","x-kept":{"action":"canvas/total","at":"2026-11-27T10:00:00Z","check":"aqavcz"}"#), "{applied}");
 }
 
 #[test]

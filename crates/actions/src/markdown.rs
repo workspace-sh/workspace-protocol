@@ -326,6 +326,33 @@ fn edits(
     (edits, skipped, problems, sizes)
 }
 
+/// `keep` as the Markdown that fills a place of its own, for the action `id`:
+/// its template's, or the value as text. An empty one is a dash.
+pub(crate) fn whole(doc: &Doc, id: &str, keep: &Value) -> Result<String, String> {
+    let head = Head {
+        id: id.into(),
+        ..Head::default()
+    };
+    let v = shown(doc, &head, keep)?;
+    if template::counts(&v) {
+        return Err(":clock counts only in a value that's shown, not one that's kept".into());
+    }
+    let text = if needs_lines(&v) {
+        template::block(&v)?
+    } else {
+        let at = At {
+            first: true,
+            one_line: false,
+        };
+        template::inline(&v, at)?
+    };
+    Ok(if text.trim().is_empty() {
+        EMPTY.to_string()
+    } else {
+        text
+    })
+}
+
 /// What a place shows: the marker's `:as`, or its action's, given the value;
 /// or the value itself, as text.
 fn shown(doc: &Doc, head: &Head, keep: &Value) -> Result<Value, String> {
@@ -533,15 +560,20 @@ pub fn line_start_marker(action: &str, inputs: &str, at: Option<&str>, value: &s
 }
 
 /// What an empty value at the start of a line is written as.
-const EMPTY: &str = "\u{2014}";
+pub(crate) const EMPTY: &str = "\u{2014}";
 
 /// Six letters from a value as it's written in Markdown. It reads the words
 /// and not how they're formatted or wrapped, so an editor that writes `_x_`
 /// for `*x*`, or moves a line break, doesn't look like an edit. It catches
 /// accidents; it isn't a security check.
 pub fn check(written: &str) -> String {
+    letters(&words_of(written))
+}
+
+/// Six letters from `s`, to the last character.
+pub(crate) fn letters(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in words_of(written).bytes() {
+    for b in s.bytes() {
         h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     // FNV's low bits are its weakest, and the letters are taken from them.

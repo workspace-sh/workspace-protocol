@@ -159,7 +159,7 @@ action (many rows as one undo step).
 { "nodes": [
     { "id": "total", "type": "text", "text": "Total: £19,263",
       "x-action": "canvas/total",
-      "x-kept": { "action": "canvas/total", "at": "2026-11-25T09:00:00Z" } } ],
+      "x-kept": { "action": "canvas/total", "at": "2026-11-25T09:00:00Z", "check": "inwkuy" } } ],
   "x-actions": { "canvas/total": "{:id :canvas/total :on [:change \"household-budget.table\"] …}" } }
 ```
 
@@ -167,11 +167,24 @@ The kept value is a text node's own `text`, which every canvas app
 shows. The canvas holds its actions by id in `"x-actions"`, as a
 `.table` does, and a node names the one that fills it with `"x-action"`
 (or holds the action's EDN there itself). `"x-kept"` records the run:
-the action, when it ran, and its inputs as `"from"` when it takes any.
-Only a text node can keep a value. Writing one changes that node's
+the action, when it ran, a check of the text, and its inputs as `"from"`
+when it takes any. Only a text node can keep a value. Writing one changes that node's
 `text` and `x-kept` and no other byte, so the file stays laid out as
 the app that made it left it. Other canvas apps ignore unknown
 properties.
+
+- **`"check"`** is six letters made from the whole of the node's text. When
+  they no longer match, a person changed the text and it's theirs: the action
+  leaves it until they connect it again (`reconnect`, as for a line-start
+  value in Markdown). All of the text is the value, so bold is an edit too.
+  How its lines end, and space around it, aren't. Moving, resizing or
+  colouring the node isn't an edit of its text.
+- **Without one,** only a node whose text is empty or `—` is filled, as in
+  Markdown: there's no telling whether other text was typed there.
+- **A node that's duplicated** is a place of its own, kept or changed by itself.
+- **The text is Markdown,** so a value is written as one is there: escaped,
+  or by its action's [template](./templates.md), with lists, tables and the
+  rest when it asks for them. An empty value is a `—`.
 
 Still to place: what an edge carries (`"x-carries"`), a small dataflow
 between nodes.
