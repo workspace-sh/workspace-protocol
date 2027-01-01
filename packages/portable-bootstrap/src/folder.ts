@@ -21,7 +21,7 @@
 import { mkdir, readFile, readdir, unlink } from 'fs/promises';
 import { join } from 'path';
 
-import { inTurnFor, UNFINISHED_PREFIX, writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
+import { inTurnFor, namesIn, UNFINISHED_PREFIX, writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
 
 import {
   serialiseBundle,
@@ -114,7 +114,7 @@ export async function readBundleFolder(workspaceDir: string): Promise<Bundle> {
   // delivery log).
   let envelopeFiles: string[] = [];
   try {
-    envelopeFiles = (await readdir(envelopesDir))
+    envelopeFiles = (await namesIn(envelopesDir))
       .filter((f) => f.endsWith('.json'))
       .sort();
   } catch (err) {

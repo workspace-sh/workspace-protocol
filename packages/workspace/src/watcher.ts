@@ -29,6 +29,7 @@ import { existsSync, lstatSync, readdirSync, watch } from 'fs';
 import { join, relative, sep } from 'path';
 
 import { sha256Hex } from '@workspace.sh/p2p-runtime';
+import { namesIn } from '@workspace.sh/p2p-runtime/whole-file';
 
 // The path taxonomy lives in its own fs-free module so the desktop app can
 // apply the SAME rules to a native directory listing (#309). One copy.
@@ -413,7 +414,7 @@ export async function listWorkingTree(
   const walk = async (dir: string): Promise<void> => {
     let names: string[];
     try {
-      names = await readdir(dir);
+      names = await namesIn(dir);
     } catch {
       return; // unreadable directory — skip the subtree, keep the rest
     }

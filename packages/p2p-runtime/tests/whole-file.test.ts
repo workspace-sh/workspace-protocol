@@ -7,7 +7,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { clearKept, inTurnFor, keepOldIn, settleKept, UNFINISHED_PREFIX, writeWhole, writeWholeSync } from '../src/whole-file.ts';
+import { clearKept, inTurnFor, keepOldIn, namesIn, settleKept, UNFINISHED_PREFIX, writeWhole, writeWholeSync } from '../src/whole-file.ts';
 
 function place(t: { after: (f: () => void) => void }): string {
   const dir = mkdtempSync(join(tmpdir(), 'whole-file-'));
@@ -236,3 +236,29 @@ for (const [how, write] of [['writeWhole', writeWhole], ['writeWholeSync', async
     assert.deepEqual([readFileSync(at, 'utf8'), statSync(at).mode & 0o777], ['through it', 0o440]);
     assert.deepEqual([readdirSync(dir).sort(), existsSync(kept) ? readdirSync(kept) : []], [['elsewhere', 'kept', 'made.json', 'record.json', 'to none'], []]);
   });
+
+/** A folder whose listings are these, one after the other, and how often it has changed by each look. */
+const listing = (lists: string[][], changed: number[], gone: string[] = []) => ({
+  list: async () => lists.shift()!,
+  changedAt: async (path: string) => {
+    if (path === '/f') return changed.shift()!;
+    if (gone.some((name) => path === `/f/${name}`)) throw new Error('ENOENT');
+    return 0;
+  },
+});
+
+test('a listing that left out a file as another took its place isn’t believed', async () => {
+  assert.deepEqual(await namesIn('/f', listing([['a', 'b']], [1, 1])), ['a', 'b']);
+  assert.deepEqual(await namesIn('/f', listing([['a'], ['a', 'b']], [1, 2, 2, 2])), ['a', 'b']);
+  // One that was there and isn't any more isn't in it.
+  assert.deepEqual(await namesIn('/f', listing([['a', 'b'], ['a']], [1, 2, 2, 2])), ['a']);
+});
+
+test('of a folder that goes on changing, all that any listing had is there, but what has gone since', async () => {
+  const lists = [['a'], ['a', 'c'], ['b'], ['a'], ['a']];
+  assert.deepEqual((await namesIn('/f', listing(lists, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], ['c']))).sort(), ['a', 'b']);
+});
+
+test('a folder that isn’t there can’t be listed', async () => {
+  await assert.rejects(namesIn('/no/such/folder'), { code: 'ENOENT' });
+});

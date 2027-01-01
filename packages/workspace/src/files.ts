@@ -45,7 +45,7 @@ import { mkdir, open, readdir, readFile, rename, rmdir, stat, unlink } from 'fs/
 
 import b4a from 'b4a';
 import { sha256Hex, sha256Stream } from '@workspace.sh/p2p-runtime';
-import { writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
+import { namesIn, writeWhole } from '@workspace.sh/p2p-runtime/whole-file';
 
 import { CHUNK_BYTES, MAX_BLOB_BYTES, type BlobRef } from './blobs.ts';
 import type { SyncFilesInput, SyncFilesResult, TrackedFile } from './files-types.ts';
@@ -231,7 +231,7 @@ async function scanFolder(root: string, unpacked: Readonly<Record<string, string
   const walk = async (at: string): Promise<void> => {
     let names: string[];
     try {
-      names = await readdir(at === '' ? root : placeIn(root, scan.unpacked, at));
+      names = await namesIn(at === '' ? root : placeIn(root, scan.unpacked, at));
     } catch {
       if (at === '') scan.readable = false;
       else scan.unsure.add(at);
