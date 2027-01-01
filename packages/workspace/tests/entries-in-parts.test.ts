@@ -99,8 +99,11 @@ test('the parts are of the reply as it was made, each given once, to the one who
     assert.equal(after.length, length);
 
     const again = (await call({ method: 'wsEntriesSince', handle: b, from: 0 })).result;
+    const { partsLeft } = child as unknown as { partsLeft: Map<number, { handle: string }> };
+    const keptFor = (handle: string) => [...partsLeft.values()].filter((rest) => rest.handle === handle).length;
+    assert.equal(keptFor(b), 1);
     await call({ method: 'wsClose', handle: b });
-    assert.equal((child as unknown as { partsLeft: Map<number, unknown> }).partsLeft.size, 0, 'nothing kept for it');
+    assert.equal(keptFor(b), 0, 'nothing kept for it');
     assert.equal((await call({ method: 'wsEntriesMore', handle: b, more: again.more })).ok, false);
   } finally {
     await child.closeAll().catch(() => {});
