@@ -82,6 +82,11 @@ other's record. Both results are ordinary edits. The one later in the
 log's order stands, and the other is history. At most once per window is
 the aim, not a promise, without a node that's always on.
 
+**Not built yet.** Today the apps keep both results: the later run's
+document stands, and the other is put beside it as a conflict copy, even
+when the two values are the same. Where only what actions wrote differs,
+it's to leave no copy. A person's own words are always kept.
+
 ## Changes
 
 A run on a change can write a file that another action watches, and its
