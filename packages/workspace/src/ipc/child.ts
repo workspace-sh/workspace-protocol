@@ -593,8 +593,8 @@ export class WorkspaceChild {
     await Promise.all(open.map((ws) => ws.close().catch(() => {})));
   }
 
-  /** Feed a chunk read from stdin. Dispatches each complete message. */
-  async feed(chunk: string): Promise<void> {
+  /** Feed a chunk as it was read, in bytes. Dispatches each complete message. */
+  async feed(chunk: Uint8Array | string): Promise<void> {
     const messages = this.decoder.feed(chunk);
     const opens: Promise<void>[] = [];
     for (const m of messages) {

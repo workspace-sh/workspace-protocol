@@ -21,11 +21,8 @@
 // identical: this file is `child-bin.ts` with the lines that touch stdio
 // swapped for the ones that touch IPC.
 
-// Bare provides no TextEncoder/TextDecoder globals, and this file runs inside
-// the Bare worklet on iOS/Android. b4a covers both hosts (#243).
 // First: the web globals Bare leaves to modules (./bare-globals.ts).
 import './bare-globals.ts';
-import b4a from 'b4a';
 
 import { WorkspaceChild } from './child.ts';
 import { bareRelaySocket } from './bare-relay-socket.ts';
@@ -59,8 +56,7 @@ const child = new WorkspaceChild(
 suspendWithHost(Bare, { suspend: suspendRuntimes, resume: resumeRuntimes });
 
 BareKit.IPC.on('data', (data) => {
-  const chunk = typeof data === 'string' ? data : b4a.toString(data, 'utf8');
-  child.feed(chunk).catch((err: unknown) => {
+  child.feed(data).catch((err: unknown) => {
     // No stderr to inherit here — the host sees this through liblog, which is
     // where console output from a worklet goes.
     console.error(`[ws-worklet] feed crashed: ${(err as Error).stack ?? String(err)}`);

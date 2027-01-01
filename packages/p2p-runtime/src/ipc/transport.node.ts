@@ -48,8 +48,7 @@ export class NodeTransport implements Transport {
       { stdio: ['pipe', 'pipe', 'inherit'] },
     );
 
-    this.child.stdout!.setEncoding('utf8');
-    this.child.stdout!.on('data', (chunk: string) => {
+    this.child.stdout!.on('data', (chunk: Uint8Array) => {
       const msgs = this.decoder.feed(chunk);
       for (const msg of msgs) {
         for (const cb of this.msgListeners) cb(msg);
