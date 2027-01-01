@@ -19,8 +19,7 @@ const child = new Child((s) => {
   process.stdout.write(s);
 }, createRuntime);
 
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk: string) => {
+process.stdin.on('data', (chunk: Uint8Array) => {
   child.feed(chunk).catch((err) => {
     process.stderr.write(`[child] feed crashed: ${(err as Error).stack ?? err}\n`);
   });

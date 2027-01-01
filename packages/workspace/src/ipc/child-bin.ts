@@ -37,8 +37,7 @@ const child = new WorkspaceChild(
   { bootstrap, relays, startSharing },
 );
 
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk: string) => {
+process.stdin.on('data', (chunk: Uint8Array) => {
   child.feed(chunk).catch((err) => {
     process.stderr.write(`[ws-child] feed crashed: ${(err as Error).stack ?? err}\n`);
   });

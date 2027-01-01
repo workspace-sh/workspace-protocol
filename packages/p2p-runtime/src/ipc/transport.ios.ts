@@ -13,6 +13,7 @@
 // binding, so `runtime.android.ts` imports this module directly rather than
 // duplicating it under a second extension.
 
+import { LineDecoder } from './framing.ts';
 import type { Transport } from './transport-contract.ts';
 
 /** The slice of `react-native-bare-kit`'s Worklet we depend on. */
@@ -35,38 +36,19 @@ export interface BareTransportOptions {
   filename?: string;
 }
 
-const NEWLINE = 10;
-
-function joined(parts: readonly Uint8Array[]): Uint8Array {
-  if (parts.length === 1) return parts[0]!;
-  const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
-  let at = 0;
-  for (const part of parts) {
-    out.set(part, at);
-    at += part.length;
-  }
-  return out;
-}
-
 export class BareTransport implements Transport {
   private worklet: BareWorklet;
   private filename: string;
   private msgListeners = new Set<(msg: unknown) => void>();
   private exitListeners = new Set<(code: number | null) => void>();
   private _closed = false;
-  private decoder = new TextDecoder();
   private encoder = new TextEncoder();
   // Bare's IPC is a byte stream, not a message channel: a write on the worklet
   // side can arrive here split across reads, or several coalesced into one.
   // Same problem stdio has, and it gets the same fix — buffer until newline.
   // Getting this wrong yields JSON.parse failures only under load, which is
   // the worst way to find out.
-  //
-  // Held as the bytes that came, and read as text once the line is whole: a
-  // character can be split across two reads, and a long reply comes in
-  // hundreds, so going over what's held again at each would cost far more than
-  // the reply.
-  private held: Uint8Array[] = [];
+  private decoder = new LineDecoder();
 
   constructor(opts: BareTransportOptions) {
     this.worklet = opts.worklet;
@@ -82,14 +64,14 @@ export class BareTransport implements Transport {
    */
   async start(bundle: ArrayBuffer | Uint8Array | string | null): Promise<void> {
     this.worklet.IPC.on('data', (data: Uint8Array) => {
-      for (const part of this.lines(typeof data === 'string' ? this.encoder.encode(data) : data)) {
-        if (!part) continue;
-        try {
-          const msg: unknown = JSON.parse(part);
-          for (const cb of this.msgListeners) cb(msg);
-        } catch {
-          // Malformed line — the worklet's console output goes to the system
-          // log, so diagnostics are there rather than in-band.
+      for (const msg of this.decoder.feed(data)) {
+        for (const cb of this.msgListeners) {
+          try {
+            cb(msg);
+          } catch (err: unknown) {
+            // One listener's failure never keeps the messages after it from being read.
+            console.error(`[ipc] a listener failed: ${(err as Error)?.message ?? String(err)}`);
+          }
         }
       }
     });
@@ -99,21 +81,6 @@ export class BareTransport implements Transport {
     });
 
     this.worklet.start(this.filename, bundle);
-  }
-
-  /** The lines this read finishes. What's after the last of them is held for the next. */
-  private lines(data: Uint8Array): string[] {
-    const out: string[] = [];
-    let from = 0;
-    let end: number;
-    while ((end = data.indexOf(NEWLINE, from)) >= 0) {
-      this.held.push(data.subarray(from, end));
-      from = end + 1;
-      out.push(this.decoder.decode(joined(this.held)));
-      this.held = [];
-    }
-    if (from < data.length) this.held.push(data.subarray(from));
-    return out;
   }
 
   private markClosed(code: number | null): void {

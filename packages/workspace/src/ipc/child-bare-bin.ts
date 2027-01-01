@@ -11,7 +11,6 @@
 
 // First: the web globals Bare leaves to modules (./bare-globals.ts).
 import './bare-globals.ts';
-import b4a from 'b4a';
 import fs from 'fs';
 import Pipe from 'bare-pipe';
 import os from 'bare-os';
@@ -56,7 +55,7 @@ const child = new WorkspaceChild(
 );
 
 stdin.on('data', (chunk: unknown) => {
-  child.feed(b4a.toString(chunk as Uint8Array, 'utf8')).catch((err) => {
+  child.feed(chunk as Uint8Array).catch((err) => {
     log(`[ws-child] feed crashed: ${stackOf(err)}\n`);
   });
 });
