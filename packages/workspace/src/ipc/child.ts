@@ -15,7 +15,7 @@ import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 // drags node:child_process into the Bare worklet graph (#229).
 import { encode, LineDecoder } from '@workspace.sh/p2p-runtime/ipc/framing';
 import { decodeInvite } from '@workspace.sh/portable-bootstrap';
-import { Workspace, type RelaySocketFactory } from '../index.ts';
+import { Workspace, type EntriesSince, type RelaySocketFactory } from '../index.ts';
 import type { SerialisedEnvelope } from '@workspace.sh/portable-bootstrap';
 import type { AskStage, JoinStage } from '../types.ts';
 import type { Did } from '@workspace.sh/p2p-runtime';
@@ -42,6 +42,7 @@ import type {
   FormLinkResult,
   WsCloseResult,
   WsEntriesResult,
+  WsEntriesMoreResult,
   WsEntriesSinceResult,
   WsFlushResult,
   WsSyncResult,
@@ -193,6 +194,9 @@ const FORM_ANSWER_MS = 30_000;
 /** How often the workspace's record is looked at for links to serve. */
 const LOOK_MS = 15_000;
 
+/** About how many bytes of entries one message carries: a few milliseconds' work for a phone to turn back into bytes. */
+const PART_BYTES = 256 * 1024;
+
 /** The form links among a workspace's, each with all it takes to serve it. */
 function formsOf(links: readonly LinkShare[]): ChildForm[] {
   return links.flatMap((l) =>
@@ -219,6 +223,9 @@ export class WorkspaceChild {
   private subscriptions = new Map<string, Array<() => void>>();
   /** Active working-tree watchers, by handle. */
   private watchers = new Map<string, () => void>();
+  /** What's left of each log reply still being asked for in parts, by its `more`. */
+  private partsLeft = new Map<number, { handle: string; entries: EntriesSince['entries'] }>();
+  private nextPart = 1;
   private nextHandle = 1;
   private decoder = new LineDecoder();
   private write: (s: string) => void;
@@ -976,10 +983,17 @@ export class WorkspaceChild {
           epoch: since.epoch,
           length: since.length,
           final: since.final,
-          entries: since.entries.map((e) => ({ i: e.i, b64: b4a.toString(e.bytes, 'base64'), ...(e.by ? { by: e.by } : {}) })),
+          ...this.partOf(params.handle, since.entries),
           writerKey: since.writerKey,
           ...(since.unreadable ? { unreadable: since.unreadable } : {}),
         } satisfies WsEntriesSinceResult;
+      }
+      case 'wsEntriesMore': {
+        this.require(params.handle);
+        const rest = this.partsLeft.get(params.more);
+        if (rest === undefined || rest.handle !== params.handle) throw new Error('no such part of the log');
+        this.partsLeft.delete(params.more);
+        return this.partOf(params.handle, rest.entries) satisfies WsEntriesMoreResult;
       }
       case 'wsAuthoredEntries': {
         const ws = this.require(params.handle);
@@ -1302,6 +1316,7 @@ export class WorkspaceChild {
         this.stopMembersLinks(params.handle);
         this.stopForms(params.handle);
         this.openedWith.delete(params.handle);
+        for (const [more, rest] of this.partsLeft) if (rest.handle === params.handle) this.partsLeft.delete(more);
         const stopWatch = this.watchers.get(params.handle);
         if (stopWatch) {
           stopWatch();
@@ -1369,6 +1384,20 @@ export class WorkspaceChild {
       writable: ws.writable,
       length: ws.length,
     };
+  }
+
+  /** The first of `entries`, as many as one message should carry (always one at least), and `more` to ask for the rest by. */
+  private partOf(handle: string, entries: EntriesSince['entries']): WsEntriesMoreResult {
+    let n = 0;
+    for (let size = 0; n < entries.length; n++) {
+      size += entries[n]!.bytes.length;
+      if (size > PART_BYTES && n > 0) break;
+    }
+    const part = entries.slice(0, n).map((e) => ({ i: e.i, b64: b4a.toString(e.bytes, 'base64'), ...(e.by ? { by: e.by } : {}) }));
+    if (n === entries.length) return { entries: part };
+    const more = this.nextPart++;
+    this.partsLeft.set(more, { handle, entries: entries.slice(n) });
+    return { entries: part, more };
   }
 
   private require(handle: string): Workspace {

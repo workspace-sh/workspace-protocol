@@ -49,6 +49,7 @@ import type {
   Params,
   Request,
   WsEntriesResult,
+  WsEntriesMoreResult,
   WsEntriesSinceResult,
   WsInfoResult,
   WsListResult,
@@ -348,16 +349,24 @@ export class RemoteWorkspace {
    * The log from a reader's place on: only the entries it doesn't hold
    * (Workspace.entriesSince). Pass back the `epoch` this returned; `from` in
    * the reply may be lower than asked, where what the reader held was
-   * rewritten, and the reader drops what it holds from there.
+   * rewritten, and the reader drops what it holds from there. A long one
+   * travels in parts, each turned into bytes as it comes, so the thread is
+   * never held for all of it.
    */
   async entriesSince(from: number, epoch?: string): Promise<{ from: number; epoch: string; length: number; final: number; entries: Array<{ i: number; bytes: Uint8Array; by?: string }>; writerKey: string; unreadable?: number }> {
     const r = (await this.rpc({ method: 'wsEntriesSince', handle: this.handle, from, ...(epoch === undefined ? {} : { epoch }) })) as WsEntriesSinceResult;
+    const entries: Array<{ i: number; bytes: Uint8Array; by?: string }> = [];
+    for (let part: WsEntriesMoreResult = r; ; ) {
+      for (const e of part.entries) entries.push({ i: e.i, bytes: base64ToBytes(e.b64), ...(e.by ? { by: e.by } : {}) });
+      if (part.more === undefined) break;
+      part = (await this.rpc({ method: 'wsEntriesMore', handle: this.handle, more: part.more })) as WsEntriesMoreResult;
+    }
     return {
       from: r.from,
       epoch: r.epoch,
       length: r.length,
       final: r.final,
-      entries: r.entries.map((e) => ({ i: e.i, bytes: base64ToBytes(e.b64), ...(e.by ? { by: e.by } : {}) })),
+      entries,
       writerKey: r.writerKey,
       ...(r.unreadable ? { unreadable: r.unreadable } : {}),
     };

@@ -242,6 +242,7 @@ export type Method =
   | 'wsWrite'
   | 'wsEntries'
   | 'wsEntriesSince'
+  | 'wsEntriesMore'
   | 'wsAuthoredEntries'
   | 'wsDeviceNames'
   | 'wsSetDeviceName'
@@ -459,6 +460,8 @@ export type Params =
   | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string }
   | { method: 'wsEntries'; handle: string }
   | { method: 'wsEntriesSince'; handle: string; from: number; epoch?: string }
+  /** The next part of a `wsEntriesSince` reply: `more`, from the part before. */
+  | { method: 'wsEntriesMore'; handle: string; more: number }
   /** Every entry with the writer key it came from, and this device's own writer key. */
   | { method: 'wsAuthoredEntries'; handle: string }
   /** What each writer's device calls itself, by writer key. */
@@ -747,6 +750,12 @@ export interface WsEntriesResult {
  * The log from a reader's place on (Workspace.entriesSince): only what it
  * doesn't hold. Entries as base64, which crosses the bridge at 4/3 of their
  * size where hex took twice.
+ *
+ * A long log comes in parts: turning one reply of 30 MB back into bytes held
+ * up the thread that draws the app for seconds. `more` is there when there are
+ * further entries of this reply to ask for (`wsEntriesMore`). The reply is
+ * settled when it's made, all the rest of it in the first part, and its parts
+ * are only how it travels: nothing that changes meanwhile is in them.
  */
 export interface WsEntriesSinceResult {
   from: number;
@@ -757,6 +766,11 @@ export interface WsEntriesSinceResult {
   /** This device's own. */
   writerKey: string;
   unreadable?: number;
+  more?: number;
+}
+export interface WsEntriesMoreResult {
+  entries: WsEntriesSinceResult['entries'];
+  more?: number;
 }
 export interface WsAuthoredEntriesResult {
   entries: Array<{ hex: Hex; by?: string }>;
