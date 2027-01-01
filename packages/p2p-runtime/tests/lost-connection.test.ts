@@ -14,6 +14,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// @ts-expect-error hypercore has no type declarations
 import Hypercore from 'hypercore';
 
 interface Peer {
