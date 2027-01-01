@@ -82,6 +82,22 @@ test('the parts are of the reply as it was made, each given once, to the one who
     assert.equal(next.from, first.length);
     assert.deepEqual(numbers(next.entries.map(bytes)), [6]);
 
+    // What a reader holds is rewritten from block 3 while a reply travels: the reply is as it was made, whole, and the
+    // next read starts at the rewrite.
+    const ws = (child as unknown as { workspaces: Map<string, { rewritten(from: number): void }> }).workspaces.get(a)!;
+    let part = (await call({ method: 'wsEntriesSince', handle: a, from: 0 })).result;
+    const { epoch, length } = part;
+    const whole = [...part.entries];
+    ws.rewritten(3);
+    while (part.more !== undefined) {
+      part = (await call({ method: 'wsEntriesMore', handle: a, more: part.more })).result;
+      whole.push(...part.entries);
+    }
+    assert.deepEqual(numbers(whole.map(bytes)), [0, 1, 2, 3, 4, 5, 6]);
+    const after = (await call({ method: 'wsEntriesSince', handle: a, from: length, epoch })).result;
+    assert.equal(after.from, 3);
+    assert.equal(after.length, length);
+
     const again = (await call({ method: 'wsEntriesSince', handle: b, from: 0 })).result;
     await call({ method: 'wsClose', handle: b });
     assert.equal((child as unknown as { partsLeft: Map<number, unknown> }).partsLeft.size, 0, 'nothing kept for it');
