@@ -125,6 +125,32 @@ Any device can then make that merge again, and checks it against `prev`. What
 the writer hadn't seen goes in after. An entry that arrives late changes nothing
 in the end: the log is read again from its place, and comes to the same file.
 
+### A file made by another rule
+
+A device's file is what its own rule made of the log. A build without this
+rule, or a later one that places a card differently, finds a file that isn't
+what it would make. That isn't somebody's edit, and mustn't go into the log as
+one: an older version would take the other person's cards off the board for
+everyone.
+
+So a device notes what it last wrote to each file from the log, and for a merge
+the versions it was made of. As it opens a workspace:
+
+- a file that still says just that, or what one of those versions does, is only
+  behind, and gets what the log gives now;
+- unless the log no longer has all of it, as after a power cut. Then the file may
+  be the only copy, and is taken in;
+- any other text is an edit, made to what the device had.
+
+An undo or an earlier version put back in the app is an edit, and wins. So is one
+made in another app while this one is open. With it closed, putting back one
+person's version from just before a merge can't be told from what a build without
+the rule leaves. It's taken as behind, and the version stays in History.
+
+A change to the rule also changes what a listed merge (`prevOf`) comes to, so it
+no longer matches its `prev`, and saves made to merges before the change can
+leave two files by rule 9. Whoever changes the rule has to settle that with it.
+
 ### Somebody it's shared with later
 
 A file shared with someone after it was made is sealed under a new key from
