@@ -121,4 +121,6 @@ declare module 'hypercore/lib/messages.js' {
 }
 
 declare module 'autobase';
+declare module 'autobase/lib/apply-state.js';
+declare module 'autobase/lib/caps.js';
 declare module 'protomux-wakeup';
