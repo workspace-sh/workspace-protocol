@@ -273,7 +273,7 @@ test('a move that ended midway is listed until everyone who had it has it there'
     },
   });
   await assert.rejects(moveShared({ ...w.root, base: ending }, { from: 'A/', to: 'B/', ...w.sharer }), /ended/);
-  assert.deepEqual(await listed(), [{ path: 'A/', turn: 0, movedTo: 'B/' }, { path: 'B/', turn: 0, before: ['A/'] }]);
+  assert.deepEqual(await listed(), [{ path: 'B/', turn: 0, before: ['A/'], movedTo: 'B/' }]);
   await moveShared(w.root, { from: 'A/', to: 'B/', ...w.sharer });
   assert.deepEqual(await listed(), [{ path: 'B/', turn: 0, before: ['A/'] }]);
   assert.deepEqual((await shownAt(w.admin, 'B/a.md')).map(([did]) => did).sort(), [bob, dave].sort());

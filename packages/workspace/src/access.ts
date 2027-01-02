@@ -111,15 +111,43 @@ export async function pathGrantEnvelope(opts: {
   };
 }
 
-/** What's been said of each shared path, read once per list of records. */
+/** Somebody something is shared with: a person, by `did`, or a group, by `id`. */
+export type Holder = { did: Did; id?: undefined } | { id: string; did?: undefined };
+const nameOfHolder = (h: Holder): string => (h.did !== undefined ? `did ${h.did}` : `group ${h.id}`);
+
+/** Something said of what a holder has of a shared folder: a role, or null where it was taken back. */
+interface Said {
+  path: string;
+  role: Role | null;
+  by: Did;
+  /** How many times the folder had been renamed or moved by then. */
+  moves: number;
+}
+
+/**
+ * One folder, or file, that's shared, whatever it has been called. Renamed or
+ * moved (`moveShared`), its key is recorded at the new path: that's how it's
+ * known for the same. A new one by a name it had has a key of its own.
+ */
+interface SharedFolder {
+  /** Every path it has been at, the first one first. */
+  paths: string[];
+  /** Where it is now. */
+  now: string;
+  /** How many times it has been renamed or moved, and whether ever back to its first path. */
+  moves: number;
+  back: boolean;
+  /** What was said of each holder, in the log's order. Nobody removed from the workspace since, nor a group deleted. */
+  said: Map<string, { holder: Holder; all: Said[] }>;
+}
+
 interface Shares {
-  /** Where each one that was renamed or moved has gone. */
-  moved: Map<string, string>;
-  /** For each path whose folder isn't the first it has had: the first epoch of its keys that's this one's. */
-  since: Map<string, number>;
-  /** What each person, and each group, was last given there, or null where it was taken back. Nobody who was never given it, or was removed from the workspace since. */
-  people: Map<string, Map<Did, Role | null>>;
-  groups: Map<string, Map<string, Role | null>>;
+  /** The folder whose name each path is now: where it is, or was last. */
+  at: Map<string, SharedFolder>;
+  /** The folder each key is of. */
+  ofKey: Map<string, SharedFolder>;
+  /** What each holder has at each path as `apply` takes it, whichever folder that was given for. */
+  live: Map<string, Map<string, Role | null>>;
 }
 
 const sharesSeen = new WeakMap<readonly SystemRecord[], Shares>();
@@ -127,16 +155,21 @@ const sharesSeen = new WeakMap<readonly SystemRecord[], Shares>();
 function sharesOf(records: readonly SystemRecord[]): Shares {
   const seen = sharesSeen.get(records);
   if (seen !== undefined) return seen;
-  const out: Shares = { moved: new Map(), since: new Map(), people: new Map(), groups: new Map() };
-  /** Where each key was last recorded for the first time at a path. */
-  const at = new Map<string, string>();
-  const newest = new Map<string, { epoch: number; id: string }>();
-  const known = new Set<string>();
-  const of = <K>(all: Map<string, Map<K, Role | null>>, path: string) => {
-    let there = all.get(path);
-    if (there === undefined) all.set(path, (there = new Map()));
-    return there;
+  const at = new Map<string, SharedFolder>();
+  const ofKey = new Map<string, SharedFolder>();
+  const live: Shares['live'] = new Map();
+  /** Every folder that has been at each path, the last one last. */
+  const were = new Map<string, SharedFolder[]>();
+  /** Said of a path before anything there had a key: a share records its grant first. */
+  const early = new Map<string, SharedFolder['said']>();
+  const say = (said: SharedFolder['said'], holder: Holder, one: Said) => {
+    const name = nameOfHolder(holder);
+    const had = said.get(name);
+    if (had === undefined) said.set(name, { holder, all: [one] });
+    else had.all.push(one);
   };
+  const known = new Set<string>();
+  const all = new Set<SharedFolder>();
   for (const r of records) {
     if (r.t === 'key' && r.scope.kind === 'path') {
       const path = r.scope.path;
@@ -144,104 +177,158 @@ function sharesOf(records: readonly SystemRecord[]): Shares {
       // Boxes added to one already recorded say nothing of where it is.
       if (known.has(name)) continue;
       known.add(name);
-      const was = newest.get(path);
-      const before = at.get(r.id);
-      // Another folder is here from now on: one that moved here, or a new one where one moved from.
-      if (was !== undefined && ((before !== undefined && before !== path) || at.get(was.id) !== path)) {
-        out.since.set(path, r.epoch);
-        out.people.delete(path);
-        out.groups.delete(path);
+      const here = at.get(path);
+      let folder = ofKey.get(r.id);
+      if (folder === undefined) {
+        // The next key of what's here, or the first of something new.
+        if (here !== undefined && here.now === path) folder = here;
+        else {
+          folder = { paths: [], now: path, moves: 0, back: false, said: (here === undefined && early.get(path)) || new Map() };
+          all.add(folder);
+        }
+        ofKey.set(r.id, folder);
       }
-      at.set(r.id, path);
-      if (was === undefined || r.epoch > was.epoch) newest.set(path, { epoch: r.epoch, id: r.id });
-    } else if (r.t === 'grant') {
-      if (r.group !== undefined) of(out.groups, r.path).set(r.group, r.role);
-      else if (r.to !== undefined) {
-        // A person's grants on a path add up, until they're taken back.
-        const had = of(out.people, r.path).get(r.to) ?? null;
-        of(out.people, r.path).set(r.to, had !== null && RANK[had] > RANK[r.role] ? had : r.role);
+      early.delete(path);
+      if (folder.now !== path) {
+        folder.moves++;
+        if (folder.paths[0] === path) folder.back = true;
       }
-    } else if (r.t === 'ungrant') {
-      if (r.group !== undefined) of(out.groups, r.path).set(r.group, null);
-      else if (r.to !== undefined) of(out.people, r.path).set(r.to, null);
-    } else if (r.t === 'remove') for (const there of out.people.values()) there.delete(r.did);
-    else if (r.t === 'group' && r.op === 'delete') for (const there of out.groups.values()) there.delete(r.id);
+      folder.now = path;
+      if (!folder.paths.includes(path)) folder.paths.push(path);
+      if (here !== folder) were.set(path, [...(were.get(path) ?? []), folder]);
+      at.set(path, folder);
+    } else if (r.t === 'grant' || r.t === 'ungrant') {
+      const holder: Holder | null = r.group !== undefined ? { id: r.group } : r.to !== undefined ? { did: r.to } : null;
+      if (holder === null) continue;
+      const role = r.t === 'grant' ? r.role : null;
+      const name = nameOfHolder(holder);
+      const there = live.get(r.path) ?? new Map<string, Role | null>();
+      live.set(r.path, there);
+      // A person's grants on a path add up until they're taken back; a group has the last it was given.
+      const had = there.get(name) ?? null;
+      there.set(name, role !== null && had !== null && holder.did !== undefined && RANK[had] > RANK[role] ? had : role);
+      const one: Said = { path: r.path, role, by: r.by, moves: 0 };
+      // Taken back where another folder is by now, and never given that: it's of the one they had.
+      const folder = (role === null ? [...(were.get(r.path) ?? [])].reverse().find((f) => f.said.has(name)) : undefined) ?? at.get(r.path);
+      if (folder !== undefined) say(folder.said, holder, { ...one, moves: folder.moves });
+      else {
+        const said = early.get(r.path) ?? new Map();
+        early.set(r.path, said);
+        say(said, holder, one);
+      }
+    } else if (r.t === 'remove' || (r.t === 'group' && r.op === 'delete')) {
+      const name = nameOfHolder(r.t === 'remove' ? { did: r.did } : { id: r.id });
+      for (const folder of all) folder.said.delete(name);
+      for (const said of early.values()) said.delete(name);
+    }
   }
-  for (const [path, { id }] of newest) if (at.get(id) !== path) out.moved.set(path, at.get(id)!);
+  const out = { at, ofKey, live };
   sharesSeen.set(records, out);
   return out;
 }
 
+/** What `holder` has at `path` by the log, whichever folder there it was given for: null for nothing. */
+const liveAt = (records: readonly SystemRecord[], path: string, holder: Holder): Role | null => sharesOf(records).live.get(path)?.get(nameOfHolder(holder)) ?? null;
+
 /**
- * Where each shared folder or file that was renamed or moved is now
- * (`moveShared`): its key was recorded again at the new path, so the place a
- * key was last recorded for is where what it's for is. A path shared anew
- * since has a key of its own again, and isn't among them.
+ * What `holder` is to have of `folder`: what somebody last decided. Not what
+ * was last recorded, as a device that finishes a move records what it had
+ * heard, and may not have heard of a decision since.
+ *
+ * A role given is a decision where the folder first was, before it had been
+ * anywhere else: that's the name a device knows that hasn't heard of a move.
+ * Of a folder that has moved it's marked as one (`give`): a person's is
+ * recorded twice, and a group's straight after a take-back, as the log refuses
+ * a group what it has. One alone is a move's. Taking back is always a
+ * decision, but for a move's that gives a person a lower role straight after.
+ * Once the folder has been moved back to where it first was, one alone there
+ * may be either, and counts only if it's less.
+ */
+function decided(folder: SharedFolder, holder: Holder): Role | null {
+  const all = folder.said.get(nameOfHolder(holder))?.all ?? [];
+  const isPerson = holder.did !== undefined;
+  /** Whether `all[i]` is `role`, by whoever said `one`, and as they said that. */
+  const isWith = (one: Said, i: number, role: Role | null) => {
+    const other = all[i];
+    return other !== undefined && other.role === role && other.path === one.path && other.by === one.by && other.moves === one.moves;
+  };
+  let role: Role | null = null;
+  all.forEach((one, i) => {
+    const isFirst = one.path === folder.paths[0];
+    const mayBeEither = isFirst && one.moves > 0 && folder.back;
+    if (one.role !== null) {
+      if ((isFirst && !mayBeEither) || isWith(one, i - 1, isPerson ? one.role : null)) role = one.role;
+      else if (mayBeEither && role !== null && RANK[one.role] < RANK[role]) role = one.role;
+      return;
+    }
+    const next = all[i + 1];
+    const isLowered = isPerson && (!isFirst || mayBeEither) && next !== undefined && next.role !== null && isWith(one, i + 1, next.role) && !isWith(one, i + 2, next.role);
+    if (!isLowered) role = null;
+  });
+  return role;
+}
+
+/** What has to be recorded where `folder` is now, for each holder to have what was decided. */
+function unsettled(records: readonly SystemRecord[], state: Membership, folder: SharedFolder): Array<{ holder: Holder; role: Role | null }> {
+  const out: Array<{ holder: Holder; role: Role | null }> = [];
+  for (const { holder } of folder.said.values()) {
+    if (holder.did !== undefined ? !state.members.has(holder.did) || state.removed.has(holder.did) : state.groups.get(holder.id)?.deleted !== false) continue;
+    const role = decided(folder, holder);
+    if (role !== liveAt(records, folder.now, holder)) out.push({ holder, role });
+  }
+  return out;
+}
+
+/** Who has what's at `path` now: never somebody left with a grant from a folder that had its name before. */
+export function hasNow(records: readonly SystemRecord[], path: string, holder: Holder): boolean {
+  const folder = sharesOf(records).at.get(path);
+  // Nothing there has a key yet: a share being made.
+  if (folder === undefined) return liveAt(records, path, holder) !== null;
+  return folder.now === path && folder.said.has(nameOfHolder(holder)) && liveAt(records, path, holder) !== null;
+}
+
+/** Whether what was shared at `path` is somewhere else now, and nothing else has been shared by that name since. */
+export function hasMovedOn(records: readonly SystemRecord[], path: string): boolean {
+  const folder = sharesOf(records).at.get(path);
+  return folder !== undefined && folder.now !== path;
+}
+
+/** The keys `ring` holds of what's at `scope` now, the oldest epoch first: none of a folder that had its name before. */
+export function keysNow(records: readonly SystemRecord[], ring: Keyring, scope: KeyScope): Array<{ ref: KeyRef; key: Uint8Array }> {
+  if (scope.kind !== 'path') return ring.all(scope);
+  const { at, ofKey } = sharesOf(records);
+  return ring.all(scope).filter(({ ref }) => ofKey.get(ref.id) === at.get(scope.path));
+}
+
+/** The key new writes under `scope` use: of what's there now, the lowest id at the highest epoch `ring` holds. Two folders that came to one name unheard of each other can have keys at the same epoch. */
+export function currentKey(records: readonly SystemRecord[], ring: Keyring, scope: KeyScope): { ref: KeyRef; key: Uint8Array } | null {
+  const held = keysNow(records, ring, scope);
+  const epoch = Math.max(...held.map(({ ref }) => ref.epoch));
+  return held.filter(({ ref }) => ref.epoch === epoch).sort((a, b) => (a.ref.id < b.ref.id ? -1 : 1))[0] ?? null;
+}
+
+/**
+ * Where what was shared at `path` is now: there, unless it was renamed or
+ * moved (`moveShared`).
  *
  * The grants on the old path stay, so that what somebody was writing there as
  * it moved is still taken. Nothing new is sealed for them: whoever holds a key
  * from above it uses that one (`liveScopes`).
  */
-export const movedOn = (records: readonly SystemRecord[]): ReadonlyMap<string, string> => sharesOf(records).moved;
+export const whereNow = (records: readonly SystemRecord[], path: string): string => sharesOf(records).at.get(path)?.now ?? path;
 
-/** Who has what's at `path` now: never somebody left with a grant from a folder that had its name before. */
-const hasNow = (records: readonly SystemRecord[], path: string, did: Did): boolean => (sharesOf(records).people.get(path)?.get(did) ?? null) !== null;
-export const groupHasNow = (records: readonly SystemRecord[], path: string, id: string): boolean => (sharesOf(records).groups.get(path)?.get(id) ?? null) !== null;
-
-/** Whether anything was ever said of the group `id` at `path`: given it, or taken back. */
-export const groupWasGiven = (records: readonly SystemRecord[], path: string, id: string): boolean => sharesOf(records).groups.get(path)?.has(id) === true;
-
-/** The keys `ring` holds of what's at `scope` now, the oldest epoch first: none of a folder that had its name before. */
-export function keysNow(records: readonly SystemRecord[], ring: Keyring, scope: KeyScope): Array<{ ref: KeyRef; key: Uint8Array }> {
-  const since = scope.kind === 'path' ? (sharesOf(records).since.get(scope.path) ?? 0) : 0;
-  return ring.all(scope).filter(({ ref }) => ref.epoch >= since);
-}
-
-/**
- * What has to be recorded at `to` for everyone to have there what was last
- * said of them at `from`, where it was before: given, taken back, or given at
- * another role. Whoever said it may not have heard of the move, or whoever
- * moved it not have heard of that: the log takes both, and this settles them.
- */
-function unsettled(records: readonly SystemRecord[], state: Membership, from: string, to: string): { people: Array<{ did: Did; role: Role | null }>; groups: Array<{ id: string; role: Role | null }> } {
-  const { people, groups } = sharesOf(records);
-  return {
-    people: [...(people.get(from) ?? [])]
-      .filter(([did, role]) => state.members.has(did) && !state.removed.has(did) && (people.get(to)?.get(did) ?? null) !== role)
-      .map(([did, role]) => ({ did, role })),
-    groups: [...(groups.get(from) ?? [])].filter(([id, role]) => state.groups.get(id)?.deleted === false && (groups.get(to)?.get(id) ?? null) !== role).map(([id, role]) => ({ id, role })),
-  };
-}
-
-/** Where what was shared at `path` is now: there, unless it has moved on. */
-export function whereNow(records: readonly SystemRecord[], path: string): string {
-  const moved = movedOn(records);
-  const passed = new Set<string>();
-  let at = path;
-  for (let to = moved.get(at); to !== undefined && !passed.has(to); to = moved.get(at)) passed.add((at = to));
-  return at;
-}
-
-/** The paths that what's at `path` was shared at before, each renamed or moved since. */
+/** The paths that what's at `path` was shared at before, and that are no other folder's now. */
 export function pathsBefore(records: readonly SystemRecord[], path: string): string[] {
-  const moved = movedOn(records);
-  const out: string[] = [];
-  for (const from of moved.keys()) {
-    const passed = new Set<string>();
-    let at: string | undefined = from;
-    while (at !== undefined && at !== path && !passed.has(at)) at = moved.get((passed.add(at), at));
-    if (at === path && from !== path) out.push(from);
-  }
-  return out;
+  const folder = sharesOf(records).at.get(path);
+  return folder === undefined || folder.now !== path ? [] : folder.paths.filter((p) => p !== path && sharesOf(records).at.get(p) === folder);
 }
 
 /** The scopes this device seals new writes under: never one that has moved on, unless it holds nothing from above it. */
 export function liveScopes(records: readonly SystemRecord[], ring: Keyring): KeyScope[] {
-  const moved = movedOn(records);
   const all = ring.scopes();
-  if (moved.size === 0) return all;
-  const live = all.filter((s) => s.kind !== 'path' || !moved.has(s.path));
-  return all.filter((s) => s.kind !== 'path' || !moved.has(s.path) || (ring.current(ROOT_SCOPE) === null && !live.some((l) => l.kind === 'path' && l.path.endsWith('/') && pathUnder(s.path, l.path))));
+  const live = all.filter((s) => s.kind !== 'path' || !hasMovedOn(records, s.path));
+  if (live.length === all.length) return all;
+  return all.filter((s) => s.kind !== 'path' || !hasMovedOn(records, s.path) || (ring.current(ROOT_SCOPE) === null && !live.some((l) => l.kind === 'path' && l.path.endsWith('/') && pathUnder(s.path, l.path))));
 }
 
 /** The narrowest scope among `scopes` whose key may seal what touches every one of `paths`; the root's when none. */
@@ -262,7 +349,7 @@ export function parentKey(records: readonly SystemRecord[], ring: Keyring, path:
   let best: { ref: KeyRef; key: Uint8Array } | null = null;
   for (const scope of liveScopes(records, ring)) {
     if (scope.kind !== 'path' || !scope.path.endsWith('/') || scope.path === path || !pathUnder(path, scope.path) || except.has(scopeName(scope))) continue;
-    const current = ring.current(scope);
+    const current = currentKey(records, ring, scope);
     if (current && (best === null || (best.ref.scope.kind === 'path' && scope.path.length > best.ref.scope.path.length))) best = current;
   }
   return best ?? ring.current(ROOT_SCOPE);
@@ -271,7 +358,7 @@ export function parentKey(records: readonly SystemRecord[], ring: Keyring, path:
 /** The members a path was shared with directly, still in the workspace: who a key of that path's own goes `to`. */
 function directHolders(records: readonly SystemRecord[], state: Membership, path: string): Did[] {
   const out = new Set<Did>();
-  for (const g of state.grants) if (g.path === path && hasNow(records, path, g.to) && state.members.has(g.to) && !state.removed.has(g.to)) out.add(g.to);
+  for (const g of state.grants) if (g.path === path && hasNow(records, path, { did: g.to }) && state.members.has(g.to) && !state.removed.has(g.to)) out.add(g.to);
   return [...out];
 }
 
@@ -416,15 +503,15 @@ export async function keyForWrite(actor: Actor, paths: readonly string[], under?
   // What the view holds now: a write doesn't wait for, or announce, an update of its own.
   let { records, ring } = await stateOf(actor, false);
   // For whoever has what's shared at `under`, though it has moved on: to say where to.
-  if (under !== undefined) return ring.current(pathScope(under));
+  if (under !== undefined) return currentKey(records, ring, pathScope(under));
   const scope = narrowestScope(liveScopes(records, ring), paths);
   // One that has moved on gets no key of its own again, or it would be taken for another folder: only who has nothing
   // else there writes under it, what they were writing as it moved.
-  if (needsNewEpoch(records, scope) && !(scope.kind === 'path' && movedOn(records).has(scope.path))) {
+  if (needsNewEpoch(records, scope) && !(scope.kind === 'path' && hasMovedOn(records, scope.path))) {
     await rotate(actor, scope);
     ({ records, ring } = await stateOf(actor));
   }
-  return ring.current(scope);
+  return currentKey(records, ring, scope);
 }
 
 /**
@@ -442,20 +529,19 @@ export async function shareWithMember(
   let { records, state, ring } = await stateOf(actor);
   const scope = pathScope(opts.path);
   let isNew = false;
-  if (movedOn(records).has(opts.path)) {
+  if (hasMovedOn(records, opts.path)) {
     // What had this path's key has moved on with it, and what's here now is another folder, or file. Its key first, so
     // that no grant left here from that one is a grant on this.
     await mintFor(actor, records, ring, opts.path, null);
     ({ records, state, ring } = await stateOf(actor));
     isNew = true;
   }
-  // Where it was before, if they had it there: what was last said of them goes wherever it does (`unsettled`).
-  for (const path of [...pathsBefore(records, opts.path).filter((p) => sharesOf(records).people.get(p)?.has(opts.did)), opts.path]) await giveMember(actor, records, { ...opts, path });
+  await give(actor, records, opts.path, { did: opts.did }, opts.role, opts);
   ({ records, state, ring } = await stateOf(actor));
   if (!records.some((r) => r.t === 'grant' && r.to === opts.did && r.path === opts.path)) {
     throw new Error('the workspace didn’t take that share: this device may not share that path at that role');
   }
-  if (ring.current(scope) !== null) {
+  if (currentKey(records, ring, scope) !== null) {
     // Every key the path has had, not the newest alone: what was written there before someone was removed opens only with the earlier ones.
     for (const { ref, key } of keysNow(records, ring, scope)) {
       const has = boxedTo(records, state, actor.rootDid, ref, actor.signer.principal.did()).has(opts.did);
@@ -483,12 +569,76 @@ export async function mintFor(actor: Actor, records: readonly SystemRecord[], ri
   }
 }
 
-/** Record `role` as what the member `did` has at `path`. A person's grants add up, so a lower one takes the higher back first. */
-async function giveMember(actor: Actor, records: readonly SystemRecord[], opts: { path: string; did: Did; role: Role; k0: Uint8Array; resource: string; issuer: Principal; membership: Uint8Array | null }): Promise<void> {
-  const had = sharesOf(records).people.get(opts.path)?.get(opts.did) ?? null;
-  if (had !== null && RANK[had] > RANK[opts.role]) await recordUngrant(actor.base, actor.signer, actor.rootDid, opts);
-  const envelope = await pathGrantEnvelope({ ...opts, rootDid: actor.rootDid, to: opts.did });
-  await recordGrant(actor.base, actor.signer, actor.rootDid, { path: opts.path, did: opts.did, role: opts.role }, envelope);
+/** Whether nothing was said of `holder` for what's at `path` now: what they have here was left from a folder that had this name before. */
+const isLeftAt = (records: readonly SystemRecord[], path: string, holder: Holder): boolean => sharesOf(records).at.get(path)?.said.has(nameOfHolder(holder)) === false;
+
+/** What a grant to a person is made with. */
+type Sharer = { k0: Uint8Array; resource: string; issuer: Principal; membership: Uint8Array | null };
+
+/** Record that `holder` has `role` at `path`, or null for nothing. A person's grants add up, so a lower one takes the higher back first. */
+async function record(actor: Actor, records: readonly SystemRecord[], path: string, holder: Holder, role: Role | null, sharer: Sharer): Promise<void> {
+  const { base, signer, rootDid } = actor;
+  const had = liveAt(records, path, holder);
+  const isLeft = had !== null && isLeftAt(records, path, holder);
+  if (holder.id !== undefined) {
+    const { id } = holder;
+    if (role === null) return recordGroupUngrant(base, signer, rootDid, { path, id });
+    // The log refuses a group the role it has: another first, or this folder wouldn't be given at all.
+    if (isLeft && had === role) await recordGroupGrant(base, signer, rootDid, { path, id, role: role === 'viewer' ? 'editor' : 'viewer' });
+    return recordGroupGrant(base, signer, rootDid, { path, id, role });
+  }
+  const { did } = holder;
+  if (role === null) {
+    await recordUngrant(base, signer, rootDid, { path, did });
+    return;
+  }
+  const grant = async () => recordGrant(base, signer, rootDid, { path, did, role }, await pathGrantEnvelope({ ...sharer, rootDid, to: did, path, role }));
+  if (had !== null && RANK[had] > RANK[role]) {
+    // Given this folder first, or it would be the other one that's taken back.
+    if (isLeft) await grant();
+    await recordUngrant(base, signer, rootDid, { path, did });
+  }
+  await grant();
+}
+
+/** Record a decision (`decided`): that `holder` has `role` of what's at `path`. */
+export async function give(actor: Actor, records: readonly SystemRecord[], path: string, holder: Holder, role: Role, sharer: Sharer): Promise<void> {
+  const folder = sharesOf(records).at.get(path);
+  const hasMoved = folder !== undefined && folder.now === path && folder.moves > 0;
+  // By its old names they can still write, at the role they had.
+  const had = liveAt(records, path, holder);
+  if (had !== null && RANK[had] > RANK[role]) await endBefore(actor, records, path, holder);
+  if (!hasMoved) return record(actor, records, path, holder, role, sharer);
+  // Marked as a decision, and not what a device finishing a move records.
+  if (holder.did !== undefined) {
+    await record(actor, records, path, holder, role, sharer);
+    await record(actor, [], path, holder, role, sharer);
+    return;
+  }
+  if (had === null || isLeftAt(records, path, holder)) await record(actor, records, path, holder, role, sharer);
+  await record(actor, [], path, holder, null, sharer);
+  await record(actor, [], path, holder, role, sharer);
+}
+
+/** Record a decision (`decided`): that `holder` has nothing of what's at `path` any more, nor by its old names. */
+export async function takeBack(actor: Actor, records: readonly SystemRecord[], path: string, holder: Holder): Promise<void> {
+  const sharer: Sharer = { k0: new Uint8Array(32), resource: '', issuer: actor.signer.principal, membership: actor.signer.membership };
+  const folder = sharesOf(records).at.get(path);
+  const isEnded = await endBefore(actor, records, path, holder);
+  if (liveAt(records, path, holder) === null && !isEnded && folder !== undefined && decided(folder, holder) !== null) {
+    // Theirs, and not recorded here yet by a move that isn't finished: the log takes back only what it has given.
+    await record(actor, records, path, holder, 'viewer', sharer);
+  }
+  await record(actor, records, path, holder, null, sharer);
+}
+
+/** Take back what `holder` was given of what's at `path` by its old names, and nothing they were given there of another folder. Whether there was anything. */
+async function endBefore(actor: Actor, records: readonly SystemRecord[], path: string, holder: Holder): Promise<boolean> {
+  const sharer: Sharer = { k0: new Uint8Array(32), resource: '', issuer: actor.signer.principal, membership: actor.signer.membership };
+  const all = sharesOf(records).at.get(path)?.said.get(nameOfHolder(holder))?.all ?? [];
+  const before = pathsBefore(records, path).filter((p) => liveAt(records, p, holder) !== null && all.some((one) => one.path === p));
+  for (const p of before) await record(actor, records, p, holder, null, sharer);
+  return before.length > 0;
 }
 
 /** A folder or file with a key of its own that someone holds alone, and when it's this device's turn to say there what they can't open. */
@@ -496,7 +646,7 @@ export interface SharedPath {
   path: string;
   /** Where it was shared before, for one renamed or moved since. */
   before?: string[];
-  /** It has moved there, and what was last said of somebody here isn't so there yet: given, taken back, or at another role (`moveShared`). */
+  /** Its own path, when what was decided of somebody isn't so there yet: given, taken back, or at another role. `moveShared` from it to itself sees to that. */
   movedTo?: string;
   /** 0 for the device that shared it first. The others come after it, one by one, in case it's away. */
   turn: number;
@@ -510,27 +660,18 @@ export interface SharedPath {
  */
 export function sharedPaths(state: Membership, records: readonly SystemRecord[], ring: Keyring, me: Did, rootDid: Did): SharedPath[] {
   const given = new Set<string>();
-  for (const g of state.grants) if (state.members.has(g.to) && !state.removed.has(g.to) && hasNow(records, g.path, g.to)) given.add(g.path);
-  for (const g of state.groups.values()) if (!g.deleted) for (const path of g.paths.keys()) if (groupHasNow(records, path, g.id)) given.add(path);
-  // And one that moved on with something still to settle, though nobody may have it there any more.
-  for (const [path, to] of movedOn(records)) {
-    const owed = unsettled(records, state, path, to);
-    if (owed.people.length + owed.groups.length > 0) given.add(path);
-  }
+  for (const g of state.grants) if (state.members.has(g.to) && !state.removed.has(g.to) && hasNow(records, g.path, { did: g.to })) given.add(g.path);
+  for (const g of state.groups.values()) if (!g.deleted) for (const path of g.paths.keys()) if (hasNow(records, path, { id: g.id })) given.add(path);
+  // And one with something still to settle, though nobody may have it there.
+  const owed = new Set<string>();
+  for (const [path, folder] of sharesOf(records).at) if (folder.now === path && isUnfinished(records, state, path)) owed.add(path);
   const writes = (did: Did) => did === rootDid || (state.members.has(did) && !state.removed.has(state.via.get(did) ?? did) && !state.scoped.has(state.via.get(did) ?? did) && state.roles.get(state.via.get(did) ?? did) !== 'viewer');
-  const moved = movedOn(records);
-  const isOwed = (path: string, to: string) => {
-    const owed = unsettled(records, state, path, to);
-    return owed.people.length + owed.groups.length > 0;
-  };
   const whole = [rootDid, ...[...state.members].filter((d) => d !== rootDid).sort()].filter(writes);
   const out: SharedPath[] = [];
   for (const scope of ring.scopes()) {
-    if (scope.kind !== 'path' || !given.has(scope.path)) continue;
-    const movedTo = moved.get(scope.path);
-    if (movedTo !== undefined && !isOwed(scope.path, movedTo)) continue;
+    if (scope.kind !== 'path' || !(given.has(scope.path) || owed.has(scope.path))) continue;
     const before = pathsBefore(records, scope.path);
-    const more = { ...(before.length > 0 ? { before } : {}), ...(movedTo === undefined ? {} : { movedTo }) };
+    const more = { ...(before.length > 0 ? { before } : {}), ...(owed.has(scope.path) ? { movedTo: scope.path } : {}) };
     const first = records.find((r) => r.t === 'key' && scopeName(r.scope) === scopeName(scope)) as { by?: Did } | undefined;
     const place = whole.indexOf(me);
     if (first?.by === me) out.push({ path: scope.path, turn: 0, ...more });
@@ -541,10 +682,8 @@ export function sharedPaths(state: Membership, records: readonly SystemRecord[],
 
 /** Take `path` back from the member `did`: its grants on exactly that path, and where it was before, end, and the path's key is renewed at the next write under it. */
 export async function unshareWithMember(actor: Actor, opts: { path: string; did: Did }): Promise<void> {
-  // The earlier places first: what was last said of them there goes wherever it does (`unsettled`).
   const { records } = await stateOf(actor);
-  for (const path of pathsBefore(records, opts.path)) if (sharesOf(records).people.get(path)?.has(opts.did)) await recordUngrant(actor.base, actor.signer, actor.rootDid, { path, did: opts.did });
-  await recordUngrant(actor.base, actor.signer, actor.rootDid, opts);
+  await takeBack(actor, records, opts.path, { did: opts.did });
   const { state } = await stateOf(actor);
   if (state.grants.some((g) => g.to === opts.did && g.path === opts.path)) {
     throw new Error('the workspace didn’t take that back: this device may not, on that path');
@@ -554,8 +693,7 @@ export async function unshareWithMember(actor: Actor, opts: { path: string; did:
 /** Who holds `path` and at what role: members of the whole workspace, and those given it or a folder above it. The highest counts. */
 export function holdersOf(state: Membership, path: string, records: readonly SystemRecord[] = []): PathHolder[] {
   // A grant left where what it was on has moved on, or where another folder is now, gives nothing that's there.
-  const { moved } = sharesOf(records);
-  const isOfNow = (g: { path: string; to: Did }) => records.length === 0 || (!moved.has(g.path) && hasNow(records, g.path, g.to));
+  const isOfNow = (at: string, holder: Holder) => records.length === 0 || hasNow(records, at, holder);
   const out = new Map<Did, PathHolder>();
   const rank: Record<Role, number> = { viewer: 0, editor: 1, manager: 2, admin: 3 };
   const offer = (h: PathHolder) => {
@@ -567,10 +705,10 @@ export function holdersOf(state: Membership, path: string, records: readonly Sys
     offer({ did, role: state.roles.get(did) ?? 'editor', via: 'workspace' });
   }
   for (const g of state.grants) {
-    if (!state.members.has(g.to) || state.removed.has(g.to) || !pathUnder(path, g.path) || !isOfNow(g)) continue;
+    if (!state.members.has(g.to) || state.removed.has(g.to) || !pathUnder(path, g.path) || !isOfNow(g.path, { did: g.to })) continue;
     offer({ did: g.to, role: g.role, via: g.path });
   }
-  for (const h of groupHolders(state, path)) if (records.length === 0 || (!moved.has(h.via) && groupHasNow(records, h.via, h.group))) offer(h);
+  for (const h of groupHolders(state, path)) if (isOfNow(h.via, { id: h.group })) offer(h);
   return [...out.values()];
 }
 
@@ -591,51 +729,72 @@ export async function moveShared(
   if (!isWorkspacePath(opts.from) || !isWorkspacePath(opts.to) || opts.from.endsWith('/') !== opts.to.endsWith('/')) {
     throw new Error('a folder moves to a folder, a file to a file');
   }
+  // Where it is already: only who has it is left to see to.
+  if (opts.from === opts.to) {
+    await settle(actor, opts.to, opts);
+    await actor.base.update();
+    return;
+  }
   const { records, state, ring } = await stateOf(actor);
   const moved = (p: string) => p === opts.from || (opts.from.endsWith('/') && p.startsWith(opts.from));
   const renamed = (p: string) => opts.to + p.slice(opts.from.length);
-  const gone = movedOn(records);
-  // One that moved on by itself before, from in here, has gone elsewhere.
-  const movedScopes = ring.scopes().filter((s): s is Extract<KeyScope, { kind: 'path' }> => s.kind === 'path' && moved(s.path) && (!gone.has(s.path) || gone.get(s.path) === renamed(s.path)));
+  // One that has moved on from in here has gone elsewhere, or has gone there already.
+  const movedScopes = ring.scopes().filter((s): s is Extract<KeyScope, { kind: 'path' }> => s.kind === 'path' && moved(s.path) && whereNow(records, s.path) === s.path);
   // Shallowest first, so a folder's new key is in the ring before what is beneath it is sealed under it.
   movedScopes.sort((a, b) => a.path.length - b.path.length);
   const fresh = new Map<string, { ref: KeyRef; key: Uint8Array }>();
   const except = new Set(movedScopes.map(scopeName));
   for (const scope of movedScopes) {
-    const current = ring.current(scope)!;
+    const current = currentKey(records, ring, scope)!;
     const path = renamed(scope.path);
-    if (gone.get(scope.path) === path) {
-      fresh.set(path, ring.current(pathScope(path)) ?? current);
-      continue;
-    }
     // The same key, at the next epoch of its new path's scope (a path that had keys before keeps counting up).
     const ref: KeyRef = { scope: pathScope(path), epoch: epochOf(records, pathScope(path)) + 1, id: current.ref.id };
     let parent: { ref: KeyRef; key: Uint8Array } | null = null;
     for (const [p, k] of fresh) if (p !== path && p.endsWith('/') && pathUnder(path, p) && (parent === null || p.length > (parent.ref.scope as { path: string }).path.length)) parent = k;
     parent ??= parentKey(records, ring, path, except);
     if (parent === null) throw new Error('this device holds no key above the new place');
-    const holders = new Set(directHolders(records, state, scope.path));
-    await appendKey(actor.base, actor.signer, actor.rootDid, ref, [boxUnder(current.key, parent.ref, parent.key), ...[...holders].map((d) => boxTo(current.key, d))], true);
+    // Sealed to nobody yet: the log takes a key to somebody only once they're given the path (`settle`).
+    await appendKey(actor.base, actor.signer, actor.rootDid, ref, [boxUnder(current.key, parent.ref, parent.key)], true);
     fresh.set(path, { ref, key: current.key });
   }
-  for (const scope of movedScopes) {
-    const path = renamed(scope.path);
-    // As the log is now: its key has just been recorded there.
-    const now = await stateOf(actor);
-    const owed = unsettled(now.records, now.state, scope.path, path);
-    for (const { did, role } of owed.people) {
-      if (role === null) await recordUngrant(actor.base, actor.signer, actor.rootDid, { path, did });
-      else await giveMember(actor, now.records, { ...opts, path, did, role });
-    }
-    // And each group's (groups.ts).
-    for (const { id, role } of owed.groups) {
-      if (role === null) await recordGroupUngrant(actor.base, actor.signer, actor.rootDid, { path, id });
-      else await recordGroupGrant(actor.base, actor.signer, actor.rootDid, { path, id, role });
-    }
-  }
+  // Then who has each: of every one that's there now, this device's doing or another's.
+  const places = new Set([...movedScopes.map((s) => renamed(s.path)), ...ring.scopes().flatMap((s) => (s.kind === 'path' && moved(s.path) && whereNow(records, s.path) === renamed(s.path) ? [renamed(s.path)] : []))]);
+  for (const path of places) await settle(actor, path, opts);
   await actor.base.update();
 }
 
+
+/** Make what was decided of each holder so for what's at `path` (`unsettled`). */
+async function settle(actor: Actor, path: string, sharer: Sharer): Promise<void> {
+  const { records, state } = await stateOf(actor);
+  const folder = sharesOf(records).at.get(path);
+  if (folder === undefined || folder.now !== path) return;
+  for (const { holder, role } of unsettled(records, state, folder)) await record(actor, records, path, holder, role, sharer);
+  // And its keys, to each person who has it. A group's go under the group's (groups.ts `groupPathKeysToGive`).
+  const now = await stateOf(actor);
+  for (const { ref, key } of keysNow(now.records, now.ring, pathScope(path))) {
+    const to = unboxed(now.records, now.state, path, ref);
+    if (to.length > 0) await appendKey(actor.base, actor.signer, actor.rootDid, ref, to.map((did) => boxTo(key, did)), false);
+  }
+}
+
+/** The people who have what's at `path`, and haven't been sealed its key `ref` there. */
+function unboxed(records: readonly SystemRecord[], state: Membership, path: string, ref: KeyRef): Did[] {
+  const boxed = new Set<Did>();
+  for (const r of records) if (r.t === 'key' && r.id === ref.id && r.epoch === ref.epoch && scopeName(r.scope) === scopeName(ref.scope)) for (const b of r.sealedBy) if ('to' in b) boxed.add(b.to);
+  return directHolders(records, state, path).filter((did) => !boxed.has(did));
+}
+
+/** Whether what's at `path`, moved there, isn't everybody's yet that it was decided for. */
+function isUnfinished(records: readonly SystemRecord[], state: Membership, path: string): boolean {
+  const folder = sharesOf(records).at.get(path);
+  if (folder === undefined || folder.now !== path) return false;
+  if (unsettled(records, state, folder).length > 0) return true;
+  if (folder.moves === 0) return false;
+  const { ofKey } = sharesOf(records);
+  const newest = records.reduce<Extract<SystemRecord, { t: 'key' }> | null>((had, r) => (r.t === 'key' && r.scope.kind === 'path' && r.scope.path === path && ofKey.get(r.id) === folder && (had === null || r.epoch > had.epoch) ? r : had), null);
+  return newest !== null && unboxed(records, state, path, newest).length > 0;
+}
 
 /**
  * The boxes this device can add so that a member's linked devices hold the

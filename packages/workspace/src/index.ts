@@ -60,7 +60,7 @@ import {
   type PublishedForm,
 } from './forms.ts';
 export type { PathHolder, SharedPath } from './access.ts';
-import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, liveScopes, movedOn, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, sharedPaths as sharedPathsIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, whereNow, type Actor, type PathHolder, type SharedPath } from './access.ts';
+import { currentKey, holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, hasMovedOn, liveScopes, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, sharedPaths as sharedPathsIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, whereNow, type Actor, type PathHolder, type SharedPath } from './access.ts';
 import { scopeName } from './keys.ts';
 import { changeGroup, groupPathKeysToGive, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, shareWithGroup as shareWithGroupIn, unshareWithGroup as unshareWithGroupIn, GROUPS, type GroupInfo } from './groups.ts';
 import { boxTo, MAX_BOXES, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock, sealBlockTo, type KeyRef, type Keyring } from './keys.ts';
@@ -2685,8 +2685,7 @@ export class Workspace {
    */
   async moveShared(from: string, to: string): Promise<boolean> {
     // Its key is there already: what's left is who has it, whatever the folder has been called since.
-    const isBegun = movedOn(await systemRecords(this.base)).get(from) === to;
-    if (!isBegun && ((await this.isInFolder(from)) || !(await this.isInFolder(to)))) return false;
+    if (whereNow(await systemRecords(this.base), from) !== to && ((await this.isInFolder(from)) || !(await this.isInFolder(to)))) return false;
     await moveSharedIn(await this.actor(), { from, to, ...(await this.sharer()) });
     this.ring = null;
     return true;
@@ -2844,8 +2843,7 @@ export class Workspace {
   async listGroups(): Promise<GroupInfo[]> {
     await this.base.update();
     const records = await systemRecords(this.base);
-    const moved = movedOn(records);
-    return listGroups(membership(records)).map((g) => ({ ...g, paths: g.paths.filter((p) => !moved.has(p.path)) }));
+    return listGroups(membership(records)).map((g) => ({ ...g, paths: g.paths.filter((p) => !hasMovedOn(records, p.path)) }));
   }
 
   /** Check a group change as `apply` will (groups.ts), then record it. */
@@ -4661,7 +4659,7 @@ export class Workspace {
     const ring = await this.keyring();
     const scope = narrowestScope(liveScopes(await systemRecords(this.base), ring), [path]);
     if (needsNewEpoch(await systemRecords(this.base), scope)) return null;
-    const k = ring.current(scope)?.ref;
+    const k = currentKey(await systemRecords(this.base), ring, scope)?.ref;
     return k === undefined ? null : `${scopeName(k.scope)}@${k.epoch}:${k.id}`;
   }
 

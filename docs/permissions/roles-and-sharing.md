@@ -317,11 +317,15 @@ path's, or a group's.
     under that one, and the old name is listed as shared with nobody. Somebody
     who had the folder can still write by the old name, without being able to
     read what's there.
-  - **What's last said of somebody at the old path holds at the new one:**
-    given, taken back, or given at another role, for a person and for a group.
-    So access that ends stays ended, whoever finishes the move and whatever
-    they had heard. Sharing it or taking it back at the new path says so at the
-    old one first.
+  - **Each folder has one answer for each person and group,** whatever it has
+    been called: what somebody last decided, by any of its names. A device that
+    finishes a move records that at the new path, and nothing else, so it
+    doesn't matter which device does it, or what it had heard. A take-back is
+    always a decision. A role given on a folder that has moved is marked as
+    one, or a device finishing a move with old news could give it again: a
+    person's grant is recorded twice, a group's straight after a take-back.
+    Where a device hadn't heard everything, a role it gives may not count, and
+    can be given again. What it takes back, or makes less, holds.
   - **A new folder by the old name**, once shared, has a key of its own, minted
     before any grant on it. Grants and keys from before that are of the folder
     that moved.
