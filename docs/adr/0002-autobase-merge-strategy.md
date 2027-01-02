@@ -70,8 +70,10 @@ the **earlier** and the **later** by the log's order. Nobody is asked anything.
    with the change and its lines. Deleting it again is one press; getting it
    back may be impossible. Left alone in the other, it goes.
 6. **Lines:** each is its own thing. One drawn to a card the other person
-   deleted brings the card back. A card that goes takes its lines along, and no
-   line is left without an end. One moved to another card by both ends at the
+   deleted brings the card back. One drawn to the card that has the earlier
+   edit's words (4) goes where those words are, or else to the card both wrote
+   in. A card that goes takes its lines along, and no line is left without an
+   end. One moved to another card by both ends at the
    later. Two labels are both kept, in the one label.
 7. **Order, back to front:** the later edit's where it changed it, else the
    earlier's. New cards go after the card they followed, and where both added
