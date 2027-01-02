@@ -62,6 +62,7 @@ import { writeWholeSync } from './whole-file.ts';
 import { didFromPublicKey } from './did.ts';
 import { sha256 } from './hash.ts';
 import { flushLogToDir, hydrateLogFromDir } from './transport-form.ts';
+import './whole-commits.ts';
 import { routeOf, type PeerRoute } from './route.ts';
 import { meet, meetAt, type RelaySocket, type RelaySocketFactory } from './relay.ts';
 
