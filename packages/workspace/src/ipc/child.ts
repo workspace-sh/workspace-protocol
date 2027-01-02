@@ -60,6 +60,7 @@ import type {
   WsRevokeMemberResult,
   WsSetMemberRoleResult,
   WsHoldersOfResult,
+  WsSharedPathsResult,
   WsSetRelaysAllowedResult,
   WsGroupResult,
   WsListGroupsResult,
@@ -902,6 +903,10 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         return { holders: await ws.holdersOf(params.path) } satisfies WsHoldersOfResult;
       }
+      case 'wsSharedPaths': {
+        const ws = this.require(params.handle);
+        return { paths: await ws.sharedPaths() } satisfies WsSharedPathsResult;
+      }
       case 'wsSetMemberRole': {
         const ws = this.require(params.handle);
         await ws.setMemberRole(params.memberDid as Did, params.role);
@@ -984,6 +989,7 @@ export class WorkspaceChild {
           length: since.length,
           final: since.final,
           ...this.partOf(params.handle, since.entries),
+          whole: since.whole,
           writerKey: since.writerKey,
           ...(since.unreadable ? { unreadable: since.unreadable } : {}),
         } satisfies WsEntriesSinceResult;
@@ -1393,7 +1399,7 @@ export class WorkspaceChild {
       size += entries[n]!.bytes.length;
       if (size > PART_BYTES && n > 0) break;
     }
-    const part = entries.slice(0, n).map((e) => ({ i: e.i, b64: b4a.toString(e.bytes, 'base64'), ...(e.by ? { by: e.by } : {}) }));
+    const part = entries.slice(0, n).map((e) => ({ i: e.i, b64: b4a.toString(e.bytes, 'base64'), ...(e.by ? { by: e.by } : {}), ...(e.under === undefined ? {} : { under: e.under }) }));
     if (n === entries.length) return { entries: part };
     const more = this.nextPart++;
     this.partsLeft.set(more, { handle, entries: entries.slice(n) });

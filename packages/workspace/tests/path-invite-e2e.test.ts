@@ -80,11 +80,18 @@ test('a path invite admits to Projects/ alone, and a Manager given Projects/ inv
   await assert.rejects(manager.createInvite({ role: 'viewer' }));
   const second = await manager.createInvite({ role: 'viewer', path: 'Projects/' });
   await until('the Owner’s device to know the invite', () => owner.listInvites().some((i) => i.id === second.record.id && i.path === 'Projects/'));
+  const all = await owner.entriesSince(0);
+  assert.deepEqual([all.whole, all.entries.map((e) => e.under)], [true, [undefined, 'Projects/']]);
+  assert.deepEqual(await owner.sharedPaths(), [{ path: 'Projects/', turn: 0 }]);
   await owner.close();
 
   const viewer = await join_('Carol', CAROL_SEED, second.link);
   assert.equal(manager.listInvites().find((i) => i.id === second.record.id)?.usesLeft, 0);
   assert.equal((await manager.listMembers()).find((m) => m.did === carol)?.role, 'viewer');
+  // Each entry says which shared path's key it's under, and the reader whether it has the whole workspace.
+  const since = await manager.entriesSince(0);
+  assert.deepEqual([since.whole, since.entries.map((e) => e.under)], [false, ['Projects/']]);
+  assert.deepEqual(await manager.sharedPaths(), [], 'the one who shared it says what was there: nobody else here has it all');
   await until('the Viewer to read Projects/', async () => (await read(viewer)).includes('{"v":"plan"}'));
   assert.equal((await read(viewer)).includes('{"v":"notes"}'), false);
   assert.ok(((await viewer.authoredEntries()).unreadable ?? 0) >= 1, 'Notes/ stays sealed to it');

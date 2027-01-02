@@ -328,9 +328,39 @@ export async function shareWithMember(
   // Keys already minted beneath a newly keyed folder: sealed under it too.
   for (const below of ring.scopes()) {
     if (below.kind !== 'path' || below.path === opts.path || !pathUnder(below.path, opts.path)) continue;
-    const held = ring.current(below);
-    if (held) await appendKey(actor.base, actor.signer, actor.rootDid, held.ref, [boxUnder(held.key, ref, key)], false);
+    // Every key each has had: what was written there before it was renewed opens only with the earlier ones.
+    for (const held of ring.all(below)) await appendKey(actor.base, actor.signer, actor.rootDid, held.ref, [boxUnder(held.key, ref, key)], false);
   }
+}
+
+/** A folder or file with a key of its own that someone holds alone, and when it's this device's turn to say there what they can't open. */
+export interface SharedPath {
+  path: string;
+  /** 0 for the device that shared it first. The others come after it, one by one, in case it's away. */
+  turn: number;
+}
+
+/**
+ * The paths shared on their own, where this device may write. What was written
+ * in one before it had its key is sealed under the key above it, which whoever
+ * has the path alone doesn't hold: a device that does writes there what it
+ * says now. One is enough, so each has its turn.
+ */
+export function sharedPaths(state: Membership, records: readonly SystemRecord[], ring: Keyring, me: Did, rootDid: Did): SharedPath[] {
+  const given = new Set<string>();
+  for (const g of state.grants) if (state.members.has(g.to) && !state.removed.has(g.to)) given.add(g.path);
+  for (const g of state.groups.values()) if (!g.deleted) for (const path of g.paths.keys()) given.add(path);
+  const writes = (did: Did) => did === rootDid || (state.members.has(did) && !state.removed.has(state.via.get(did) ?? did) && !state.scoped.has(state.via.get(did) ?? did) && state.roles.get(state.via.get(did) ?? did) !== 'viewer');
+  const whole = [rootDid, ...[...state.members].filter((d) => d !== rootDid).sort()].filter(writes);
+  const out: SharedPath[] = [];
+  for (const scope of ring.scopes()) {
+    if (scope.kind !== 'path' || !given.has(scope.path)) continue;
+    const first = records.find((r) => r.t === 'key' && scopeName(r.scope) === scopeName(scope)) as { by?: Did } | undefined;
+    const place = whole.indexOf(me);
+    if (first?.by === me) out.push({ path: scope.path, turn: 0 });
+    else if (place >= 0) out.push({ path: scope.path, turn: place + 1 });
+  }
+  return out;
 }
 
 /** Take `path` back from the member `did`: its grants on exactly that path end, and the path's key is renewed at the next write under it. */
