@@ -62,7 +62,9 @@ the **earlier** and the **later** by the log's order. Nobody is asked anything.
    so are width and height, or the card could land where neither put it.
 3. **Text changed by both:** if they say the same, that's it. If not, the later
    text stays in the card, and the earlier goes in a card of its own just
-   below. The same for a file or a link. Texts aren't mixed word by word.
+   below, past any card that's there. If somebody who hadn't seen it puts a card
+   in that place, it goes below that too, so neither hides the other. The same
+   for a file or a link. Texts aren't mixed word by word.
 4. **Someone who goes on writing has one card,** not one for each save. What
    they save next goes wherever their words are: in the first card, or in the
    one below it.
