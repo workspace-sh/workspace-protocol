@@ -25,7 +25,7 @@ import b4a from 'b4a';
 import type { Did, LogKey } from '@workspace.sh/p2p-runtime';
 import { checkInvocation } from '@workspace.sh/ucan-boundary';
 
-import { parentKey } from './access.ts';
+import { currentKey, give, hasMovedOn, hasNow, keysNow, mintFor, takeBack, type Actor } from './access.ts';
 import { RANK, SHARE as SHARE_CMD, appendKey, appendManaging, isRole, keyRecords, membership, rankNow, reachOf, signed, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
 import { boxTo, boxUnder, isDid, isWorkspacePath, keyId, openKeyring, pathUnder, type KeyBox, type KeyRef, type KeyScope, type Keyring } from './keys.ts';
 
@@ -472,10 +472,10 @@ export function lackingGroupKey(state: Membership, rootDid: Did, g: Group, id: s
  * the group's devices (the group's members then add the box under the
  * group's key, `groupPathKeysToGive`).
  */
-export function groupPathBoxes(state: Membership, ring: Keyring, path: string, key: Uint8Array): KeyBox[] {
+export function groupPathBoxes(records: readonly SystemRecord[], state: Membership, ring: Keyring, path: string, key: Uint8Array): KeyBox[] {
   const out: KeyBox[] = [];
   for (const g of state.groups.values()) {
-    if (g.deleted || !g.paths.has(path)) continue;
+    if (g.deleted || !g.paths.has(path) || !hasNow(records, path, { id: g.id })) continue;
     const held = ring.current(groupScope(g.id));
     if (held !== null && held.ref.epoch === g.epoch && !g.needsEpoch) out.push(boxUnder(key, held.ref, held.key));
     else for (const did of groupDevices(state, g)) out.push(boxTo(key, did));
@@ -508,8 +508,10 @@ export function groupPathKeysToGive(state: Membership, records: readonly SystemR
     const group = ring.current(groupScope(g.id));
     if (group === null || group.ref.epoch !== g.epoch) continue;
     for (const path of g.paths.keys()) {
-      for (const held of ring.all({ kind: 'path', path })) {
-        const boxed = records.some((r) => r.t === 'key' && r.id === held.ref.id && r.sealedBy.some((b) => 'under' in b && b.under.id === group.ref.id));
+      if (!hasNow(records, path, { id: g.id })) continue;
+      for (const held of keysNow(records, ring, { kind: 'path', path })) {
+        // At this path: one that moved has the same key at each place it's been.
+        const boxed = records.some((r) => r.t === 'key' && r.id === held.ref.id && r.scope.kind === 'path' && r.scope.path === path && r.sealedBy.some((b) => 'under' in b && b.under.id === group.ref.id));
         if (!boxed) out.push({ ref: held.ref, box: boxUnder(held.key, group.ref, group.key) });
       }
     }
@@ -521,6 +523,16 @@ export function groupPathKeysToGive(state: Membership, records: readonly SystemR
 export async function recordGroupGrant(base: Parameters<typeof appendManaging>[0], signer: Signer, rootDid: Did, opts: { path: string; id: string; role: Role }): Promise<void> {
   const ucan = await signed(signer, rootDid, SHARE_CMD, { path: opts.path, group: opts.id, role: opts.role });
   await appendManaging(base, { t: 'grant', ucan });
+}
+
+/** Take `path` back from group `id`, and where it was before: its members lose what it gave them there, and the path's key is renewed at the next write under it. */
+export async function unshareWithGroup(actor: Actor, opts: { path: string; id: string }): Promise<void> {
+  const records = await systemRecords(actor.base);
+  await takeBack(actor, records, opts.path, { id: opts.id });
+  await actor.base.update();
+  if (membership(await systemRecords(actor.base)).groups.get(opts.id)?.paths.has(opts.path)) {
+    throw new Error('the workspace didn’t take that back: this device may not, on that path');
+  }
 }
 
 /**
@@ -535,34 +547,34 @@ export async function shareWithGroup(
 ): Promise<void> {
   if (!isWorkspacePath(opts.path)) throw new Error('that isn’t a path in a workspace');
   if (opts.role === 'admin') throw new Error('an Admin is given the whole workspace, never a path');
-  await recordGroupGrant(actor.base, actor.signer, actor.rootDid, opts);
-  await actor.base.update();
-  const records = await systemRecords(actor.base);
+  let records = await systemRecords(actor.base);
+  let ring = openKeyring(keyRecords(records), actor.selves);
+  const scope: KeyScope = { kind: 'path', path: opts.path };
+  const read = async () => {
+    await actor.base.update();
+    records = await systemRecords(actor.base);
+    ring = openKeyring(keyRecords(records), actor.selves);
+  };
+  if (hasMovedOn(records, opts.path)) {
+    // What's here now is another folder, or file, than what had this path's key: as for a member (access.ts).
+    await mintFor(actor, records, ring, opts.path, null);
+    await read();
+  }
+  // A group's grant has no delegation of its own: nothing to make one with.
+  await give(actor, records, opts.path, { id: opts.id }, opts.role, { k0: new Uint8Array(), resource: '', issuer: actor.signer.principal, membership: null });
+  await read();
   if (!records.some((r) => r.t === 'grant' && r.group === opts.id && r.path === opts.path && r.role === opts.role)) {
     throw new Error('the workspace didn’t take that share: this device may not share that path at that role');
   }
   const state = membership(records);
-  const ring = openKeyring(keyRecords(records), actor.selves);
-  const scope: KeyScope = { kind: 'path', path: opts.path };
-  const current = ring.current(scope);
-  if (current !== null) {
+  if (currentKey(records, ring, scope) !== null) {
     // Every key the path has had: what was written there before it was renewed opens only with the earlier ones.
-    for (const { ref, key } of ring.all(scope)) {
-      const boxes = groupPathBoxes(state, ring, opts.path, key);
+    for (const { ref, key } of keysNow(records, ring, scope)) {
+      const boxes = groupPathBoxes(records, state, ring, opts.path, key);
       if (boxes.length > 0) await appendKey(actor.base, actor.signer, actor.rootDid, ref, boxes, false);
     }
     return;
   }
   if (records.some((r) => r.t === 'key' && r.scope.kind === 'path' && r.scope.path === opts.path)) throw new Error('that path has a key this device doesn’t hold');
-  const parent = parentKey(ring, opts.path);
-  if (parent === null) throw new Error('this device holds no key to seal that path’s key under');
-  const key = actor.random(32);
-  const ref: KeyRef = { scope, epoch: 0, id: keyId(key) };
-  await appendKey(actor.base, actor.signer, actor.rootDid, ref, [boxUnder(key, parent.ref, parent.key), ...groupPathBoxes(state, ring, opts.path, key)], true);
-  if (!opts.path.endsWith('/')) return;
-  // Keys already minted beneath a newly keyed folder: sealed under it too.
-  for (const below of ring.scopes()) {
-    if (below.kind !== 'path' || below.path === opts.path || !pathUnder(below.path, opts.path)) continue;
-    for (const held of ring.all(below)) await appendKey(actor.base, actor.signer, actor.rootDid, held.ref, [boxUnder(held.key, ref, key)], false);
-  }
+  await mintFor(actor, records, ring, opts.path, null, (key) => groupPathBoxes(records, state, ring, opts.path, key));
 }

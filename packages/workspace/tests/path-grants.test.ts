@@ -13,7 +13,7 @@ import { decodeDelivery } from '@workspace.sh/portable-bootstrap';
 import { ROOT, ROOT_DID, asRoot, member } from './signers.ts';
 
 import { admitMember, appendKey, askToWrite, baseDataLog, keyRecords, membership, recordGrant, removeMember, setRole, systemRecords, unwrapData, workspaceApply, type Signer } from '../src/base.ts';
-import { holdersOf, keyForWrite, linkedKeysToGive, moveShared, pathGrantEnvelope, shareWithMember, type Actor } from '../src/access.ts';
+import { holdersOf, keyForWrite, linkedKeysToGive, moveShared, pathGrantEnvelope, sharedPaths, shareWithMember, unshareWithMember, type Actor } from '../src/access.ts';
 import { boxTo, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock } from '../src/keys.ts';
 import { principalFromSeed } from '@workspace.sh/ucan-boundary';
 import { fakeBases } from './fake-base.ts';
@@ -196,6 +196,87 @@ test('a shared folder that moves keeps its holders reading, and its grants follo
   assert.ok(state.grants.some((g) => g.to === bob && g.path === 'Archive/Projects/'));
   const header = readBlock(unwrapData(await w.admin.get(1)).bytes)!.header;
   assert.deepEqual((header.key as { scope: unknown }).scope, { kind: 'path', path: 'Archive/Projects/' });
+});
+
+/** Who has `path`, as the Share screen says, and where. */
+const shownAt = async (base: MultiLog, path: string) => {
+  const records = await systemRecords(base);
+  return holdersOf(membership(records), path, records).filter((h) => h.via !== 'workspace').map((h) => [h.did, h.role, h.via]);
+};
+
+test('a shared folder renamed: the old name is nobody’s, and nothing new there is sealed for who had it', async () => {
+  const w = await workspace();
+  await w.scoped(BOB, 'Projects/', 'editor');
+  await w.whole(CAROL);
+  await write(w.root, 'plan', ['Projects/a.md']);
+  await moveShared(w.root, { from: 'Projects/', to: 'Plans/', ...w.sharer });
+  assert.deepEqual([await shownAt(w.admin, 'Projects/a.md'), await shownAt(w.admin, 'Plans/a.md')], [[], [[bob, 'editor', 'Plans/']]]);
+  await write(w.root, 'another by that name', ['Projects/a.md']);
+  await write(w.root, 'plan, changed', ['Plans/a.md']);
+  assert.deepEqual(await reads(w.admin, BOB), ['plan', null, 'plan, changed']);
+  // What he was writing as it moved is still taken, and read by the others.
+  const there = await w.open('bob');
+  const his: Actor = { base: there, signer: await grantSigner(there, BOB), rootDid: ROOT_DID, selves: [self(BOB)], random };
+  assert.equal(await askToWrite(there, his.signer, ROOT_DID, undefined), true);
+  await w.admin.update();
+  await write(his, 'as it moved', ['Projects/a.md']);
+  assert.ok((await reads(w.admin, CAROL)).includes('as it moved'));
+
+  // Shared anew, with a key of its own: he has that one no more than before.
+  await w.scoped(DAVE, 'Projects/', 'viewer');
+  await write(w.root, 'for Dave', ['Projects/a.md']);
+  assert.ok(!(await reads(w.admin, BOB)).includes('for Dave'));
+  const daves = await reads(w.admin, DAVE);
+  assert.ok(daves.includes('for Dave') && !daves.includes('plan'));
+  assert.deepEqual(await shownAt(w.admin, 'Projects/a.md'), [[dave, 'viewer', 'Projects/']]);
+  assert.deepEqual(await shownAt(w.admin, 'Plans/a.md'), [[bob, 'editor', 'Plans/']]);
+});
+
+test('renamed again and again, and back: always with who had it; and taken back, it’s taken back everywhere it was', async () => {
+  const w = await workspace();
+  await w.scoped(BOB, 'A/', 'editor');
+  await w.scoped(DAVE, 'A/Deep/', 'viewer');
+  const places = ['A/', 'B/', 'C/', 'A/', 'Top/B/'];
+  for (let i = 1; i < places.length; i++) {
+    await moveShared(w.root, { from: places[i - 1]!, to: places[i]!, ...w.sharer });
+    // And once more, as by another device, or one that ended midway: nothing is done twice.
+    const records = (await systemRecords(w.admin)).length;
+    await moveShared(w.root, { from: places[i - 1]!, to: places[i]!, ...w.sharer });
+    assert.equal((await systemRecords(w.admin)).length, records);
+    await write(w.root, `at ${places[i]}`, [`${places[i]}a.md`]);
+    await write(w.root, `deep at ${places[i]}`, [`${places[i]}Deep/a.md`]);
+    assert.ok((await reads(w.admin, BOB)).includes(`at ${places[i]}`) && (await reads(w.admin, BOB)).includes(`deep at ${places[i]}`));
+    assert.ok((await reads(w.admin, DAVE)).includes(`deep at ${places[i]}`) && !(await reads(w.admin, DAVE)).includes(`at ${places[i]}`));
+    for (const other of ['A/', 'B/', 'C/', 'Top/B/']) assert.equal((await shownAt(w.admin, `${other}a.md`)).length, other === places[i] ? 1 : 0, `${other} as it’s ${places[i]}`);
+  }
+  await unshareWithMember(w.root, { path: 'Top/B/', did: bob });
+  assert.deepEqual(membership(await systemRecords(w.admin)).grants.filter((g) => g.to === bob), []);
+  await write(w.root, 'after', ['Top/B/a.md']);
+  assert.ok(!(await reads(w.admin, BOB)).includes('after'));
+});
+
+test('a move that ended midway is listed until everyone who had it has it there', async () => {
+  const w = await workspace();
+  await w.scoped(BOB, 'A/', 'editor');
+  await w.scoped(DAVE, 'A/', 'viewer');
+  const listed = async () => {
+    const records = await systemRecords(w.admin);
+    return sharedPaths(membership(records), records, openKeyring(keyRecords(records), [self(ROOT)]), ROOT_DID, ROOT_DID);
+  };
+  // It ends once the key is there, and one grant.
+  let appends = 0;
+  const ending = new Proxy(w.admin, {
+    get: (base, prop) => {
+      const value = Reflect.get(base, prop, base) as unknown;
+      if (prop === 'append') return async (...args: unknown[]) => (++appends > 2 ? Promise.reject(new Error('ended')) : ((value as (...a: unknown[]) => unknown).apply(base, args) as Promise<unknown>));
+      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(base) : value;
+    },
+  });
+  await assert.rejects(moveShared({ ...w.root, base: ending }, { from: 'A/', to: 'B/', ...w.sharer }), /ended/);
+  assert.deepEqual(await listed(), [{ path: 'B/', turn: 0, before: ['A/'], movedTo: 'B/' }]);
+  await moveShared(w.root, { from: 'A/', to: 'B/', ...w.sharer });
+  assert.deepEqual(await listed(), [{ path: 'B/', turn: 0, before: ['A/'] }]);
+  assert.deepEqual((await shownAt(w.admin, 'B/a.md')).map(([did]) => did).sort(), [bob, dave].sort());
 });
 
 test('the log refuses a path grant that gives more than its maker holds, or more than it says', async () => {

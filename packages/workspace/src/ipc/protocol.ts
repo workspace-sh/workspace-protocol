@@ -231,6 +231,7 @@ export type Method =
   | 'wsShareWithMember'
   | 'wsHoldersOf'
   | 'wsSharedPaths'
+  | 'wsMoveShared'
   | 'wsUnshareWithMember'
   | 'wsShareWithGroup'
   | 'wsUnshareWithGroup'
@@ -416,6 +417,8 @@ export type Params =
   | { method: 'wsHoldersOf'; handle: string; path: string }
   /** The folders and files shared on their own, and this device's turn there. See `Workspace.sharedPaths`. */
   | { method: 'wsSharedPaths'; handle: string }
+  /** What's shared at `from` is at `to` now: whoever has it goes on having it. See `Workspace.moveShared`. */
+  | { method: 'wsMoveShared'; handle: string; from: string; to: string }
   | { method: 'wsUnshareWithMember'; handle: string; path: string; memberDid: string }
   /** Give a folder (ending `/`) or a file to a group, at a role: its members hold it, and its key is sealed under the group's. */
   | { method: 'wsShareWithGroup'; handle: string; path: string; group: string; role: Exclude<Role, 'admin'> }
@@ -460,7 +463,7 @@ export type Params =
    */
   | { method: 'formLink'; op: 'open' | 'add'; link: string; answerHex?: Hex; entry?: string; timeoutMs?: number }
   /** `group`: sealed under that group's key, which only its members hold; the writer must be one. */
-  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string }
+  | { method: 'wsWrite'; handle: string; entryHex: Hex; paths?: string[]; readers?: string[]; group?: string; under?: string }
   | { method: 'wsEntries'; handle: string }
   | { method: 'wsEntriesSince'; handle: string; from: number; epoch?: string }
   /** The next part of a `wsEntriesSince` reply: `more`, from the part before. */
@@ -663,6 +666,9 @@ export interface WsRevokeInviteResult {
   revoked: boolean;
 }
 /** Who holds a path (#186 step 3), as `Workspace.holdersOf` says. */
+export interface WsMoveSharedResult {
+  moved: boolean;
+}
 export interface WsSharedPathsResult {
   paths: import('../access.ts').SharedPath[];
 }

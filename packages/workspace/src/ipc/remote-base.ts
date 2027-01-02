@@ -63,6 +63,7 @@ import type {
   WsGroupResult,
   WsListGroupsResult,
   WsSharedPathsResult,
+  WsMoveSharedResult,
   WsFormResult,
   WireGroup,
   WsAuthoredEntriesResult,
@@ -330,7 +331,7 @@ export class RemoteWorkspace {
   }
 
   /** Append an entry to the workspace's data log (sealed under K0_org). */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[]; group?: string } = {}): Promise<void> {
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly string[]; group?: string; under?: string } = {}): Promise<void> {
     await this.rpc({
       method: 'wsWrite',
       handle: this.handle,
@@ -338,6 +339,7 @@ export class RemoteWorkspace {
       ...(opts.paths ? { paths: [...opts.paths] } : {}),
       ...(opts.readers ? { readers: [...opts.readers] } : {}),
       ...(opts.group !== undefined ? { group: opts.group } : {}),
+      ...(opts.under !== undefined ? { under: opts.under } : {}),
     });
   }
 
@@ -537,8 +539,13 @@ export class RemoteWorkspace {
   }
 
   /** The folders and files shared on their own, and this device's turn to write there what whoever has one alone can't open (Workspace.sharedPaths). */
-  async sharedPaths(): Promise<Array<{ path: string; turn: number }>> {
+  async sharedPaths(): Promise<WsSharedPathsResult['paths']> {
     return ((await this.rpc({ method: 'wsSharedPaths', handle: this.handle })) as WsSharedPathsResult).paths;
+  }
+
+  /** What's shared at `from` is at `to` now: whoever has it goes on having it. False where this device's folder doesn't say so (Workspace.moveShared). */
+  async moveShared(from: string, to: string): Promise<boolean> {
+    return ((await this.rpc({ method: 'wsMoveShared', handle: this.handle, from, to })) as WsMoveSharedResult).moved;
   }
 
   /** Allow or refuse relays for this workspace. Admin-only. Every member's device follows it once it has synced. */

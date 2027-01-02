@@ -311,6 +311,30 @@ path's, or a group's.
   new path (the same key, sealed under the key now above it and to its direct
   holders) and each grant given again there; what was written stays under the
   old path's key, which its holders keep.
+  - **The old path's grants stay.** Without them the log would drop what
+    somebody was writing there as it moved. They give nothing that's there
+    now: a device that has a key from above seals what's new by the old name
+    under that one, and the old name is listed as shared with nobody. Somebody
+    who had the folder can still write by the old name, without being able to
+    read what's there.
+  - **Each folder has one answer for each person and group,** whatever it has
+    been called: what somebody last decided, by any of its names. A device that
+    finishes a move records that at the new path, and nothing else, so it
+    doesn't matter which device does it, or what it had heard. A take-back is
+    always a decision. A role given on a folder that has moved is marked as
+    one, or a device finishing a move with old news could give it again: a
+    person's grant is recorded twice, a group's straight after a take-back.
+    Where a device hadn't heard everything, a role it gives may not count, and
+    can be given again. What it takes back, or makes less, holds.
+  - **A new folder by the old name**, once shared, has a key of its own, minted
+    before any grant on it. Grants and keys from before that are of the folder
+    that moved.
+  - **Whoever has the path alone** is told of the move in an entry sealed
+    under the key they have, naming only the path they had.
+  - **A device moves it** only once its own folder shows the move: nothing by
+    the old name and something by the new. Everything put into another folder
+    isn't the folder moved, and doesn't share that one.
+  - **An invite made before** the move is to the same folder, where it is now.
 - **Where keys travel.** With each grant: every `deliver` record is followed
   by a box for the member's device, and a device a member links gets one from
   that member. Each path key a member holds is boxed to the devices it
