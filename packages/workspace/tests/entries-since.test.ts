@@ -161,6 +161,34 @@ test('a reorder below a reader’s place sends it from the first block rewritten
   });
 });
 
+test('a log rewritten while it is being read is read as it is after', async () => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const made = await Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT });
+    const written = ['a', 'b', 'c', 'd', 'e', 'f'].map((v) => `{"v":"${v}"}`);
+    for (const w of written) await made.write(text(w));
+    await made.close();
+    const ws = await Workspace.open({ createRuntime: net.createRuntime, folder, identitySeed: ROOT });
+    const { base } = ws as unknown as { base: { length: number; get(i: number): Promise<Uint8Array> } };
+    const last = base.length - 1;
+    const get = base.get.bind(base);
+    // As the last block is read, two long since read change places.
+    base.get = async (i) => {
+      if (i === last) {
+        base.get = get;
+        await swapBlocks(last - 3, last - 2);
+      }
+      return get(i);
+    };
+    const read = words(await ws.entries());
+    await ws.close();
+    const again = await Workspace.open({ createRuntime: net.createRuntime, folder, identitySeed: ROOT });
+    assert.deepEqual(read, words(await again.entries()), 'as it reads when opened now');
+    assert.notDeepEqual(read, written, 'and that is in another order');
+    await again.close();
+  });
+});
+
 test('a reader from before this engine started is trusted only up to what can’t have changed', async () => {
   await inFolder(async (folder) => {
     const net = runtimes();

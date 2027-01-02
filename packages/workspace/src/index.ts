@@ -4332,8 +4332,17 @@ export class Workspace {
       }
     }
     this.readRing = ring;
-    for (let i = this.readCache.length; i < readable; i++) {
-      const { bytes: sealed, by } = unwrapData(await this.base.get(i));
+    // The view can be rewritten while a block is read, which takes blocks off the cache: reading goes on from where
+    // that left it, to where the view ends now. Going on from the old place left out the blocks between, and held
+    // others twice, until the workspace was next opened.
+    for (let end = readable; this.readCache.length < end; ) {
+      const epoch = this.readEpoch;
+      const block = await this.base.get(this.readCache.length);
+      if (this.readEpoch !== epoch) {
+        end = this.dataLog.length;
+        continue;
+      }
+      const { bytes: sealed, by } = unwrapData(block);
       this.readCache.push({ sealed, bytes: openBlock(sealed, ring, selves), ...(by === undefined ? {} : { by }) });
     }
   }
