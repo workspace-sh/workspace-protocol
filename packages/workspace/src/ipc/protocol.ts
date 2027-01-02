@@ -230,6 +230,7 @@ export type Method =
   | 'wsSetMemberRole'
   | 'wsShareWithMember'
   | 'wsHoldersOf'
+  | 'wsSharedPaths'
   | 'wsUnshareWithMember'
   | 'wsShareWithGroup'
   | 'wsUnshareWithGroup'
@@ -413,6 +414,8 @@ export type Params =
   | { method: 'wsSetMemberRole'; handle: string; memberDid: string; role: Role }
   | { method: 'wsShareWithMember'; handle: string; path: string; memberDid: string; role: Exclude<Role, 'admin'> }
   | { method: 'wsHoldersOf'; handle: string; path: string }
+  /** The folders and files shared on their own, and this device's turn there. See `Workspace.sharedPaths`. */
+  | { method: 'wsSharedPaths'; handle: string }
   | { method: 'wsUnshareWithMember'; handle: string; path: string; memberDid: string }
   /** Give a folder (ending `/`) or a file to a group, at a role: its members hold it, and its key is sealed under the group's. */
   | { method: 'wsShareWithGroup'; handle: string; path: string; group: string; role: Exclude<Role, 'admin'> }
@@ -660,6 +663,9 @@ export interface WsRevokeInviteResult {
   revoked: boolean;
 }
 /** Who holds a path (#186 step 3), as `Workspace.holdersOf` says. */
+export interface WsSharedPathsResult {
+  paths: import('../access.ts').SharedPath[];
+}
 export interface WsHoldersOfResult {
   /** `group`: the group that gave it, when a group did. */
   holders: Array<{ did: string; role: Role; via: string; group?: string }>;
@@ -762,7 +768,8 @@ export interface WsEntriesSinceResult {
   epoch: string;
   length: number;
   final: number;
-  entries: Array<{ i: number; b64: string; by?: string }>;
+  entries: Array<{ i: number; b64: string; by?: string; under?: string }>;
+  whole: boolean;
   /** This device's own. */
   writerKey: string;
   unreadable?: number;

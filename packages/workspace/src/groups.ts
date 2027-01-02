@@ -498,8 +498,8 @@ export function groupHolders(state: Membership, path: string): Array<{ did: Did;
 
 /**
  * The boxes this device can add so that a group's key opens each path the
- * group holds: for each path key it holds at that path's current epoch, one
- * under the group's current key, where the log has none yet.
+ * group holds: for each key that path has had, one under the group's current
+ * key, where the log has none yet.
  */
 export function groupPathKeysToGive(state: Membership, records: readonly SystemRecord[], ring: Keyring): Array<{ ref: KeyRef; box: KeyBox }> {
   const out: Array<{ ref: KeyRef; box: KeyBox }> = [];
@@ -508,10 +508,10 @@ export function groupPathKeysToGive(state: Membership, records: readonly SystemR
     const group = ring.current(groupScope(g.id));
     if (group === null || group.ref.epoch !== g.epoch) continue;
     for (const path of g.paths.keys()) {
-      const held = ring.current({ kind: 'path', path });
-      if (held === null) continue;
-      const boxed = records.some((r) => r.t === 'key' && r.id === held.ref.id && r.sealedBy.some((b) => 'under' in b && b.under.id === group.ref.id));
-      if (!boxed) out.push({ ref: held.ref, box: boxUnder(held.key, group.ref, group.key) });
+      for (const held of ring.all({ kind: 'path', path })) {
+        const boxed = records.some((r) => r.t === 'key' && r.id === held.ref.id && r.sealedBy.some((b) => 'under' in b && b.under.id === group.ref.id));
+        if (!boxed) out.push({ ref: held.ref, box: boxUnder(held.key, group.ref, group.key) });
+      }
     }
   }
   return out;
@@ -546,8 +546,11 @@ export async function shareWithGroup(
   const scope: KeyScope = { kind: 'path', path: opts.path };
   const current = ring.current(scope);
   if (current !== null) {
-    const boxes = groupPathBoxes(state, ring, opts.path, current.key);
-    if (boxes.length > 0) await appendKey(actor.base, actor.signer, actor.rootDid, current.ref, boxes, false);
+    // Every key the path has had: what was written there before it was renewed opens only with the earlier ones.
+    for (const { ref, key } of ring.all(scope)) {
+      const boxes = groupPathBoxes(state, ring, opts.path, key);
+      if (boxes.length > 0) await appendKey(actor.base, actor.signer, actor.rootDid, ref, boxes, false);
+    }
     return;
   }
   if (records.some((r) => r.t === 'key' && r.scope.kind === 'path' && r.scope.path === opts.path)) throw new Error('that path has a key this device doesn’t hold');
@@ -560,7 +563,6 @@ export async function shareWithGroup(
   // Keys already minted beneath a newly keyed folder: sealed under it too.
   for (const below of ring.scopes()) {
     if (below.kind !== 'path' || below.path === opts.path || !pathUnder(below.path, opts.path)) continue;
-    const held = ring.current(below);
-    if (held) await appendKey(actor.base, actor.signer, actor.rootDid, held.ref, [boxUnder(held.key, ref, key)], false);
+    for (const held of ring.all(below)) await appendKey(actor.base, actor.signer, actor.rootDid, held.ref, [boxUnder(held.key, ref, key)], false);
   }
 }

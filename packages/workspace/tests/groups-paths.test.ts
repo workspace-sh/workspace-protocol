@@ -11,9 +11,9 @@ import { principalFromSeed } from '@workspace.sh/ucan-boundary';
 
 import { ROOT, ROOT_DID, asRoot, member } from './signers.ts';
 
-import { admitMember, appendKey, askToWrite, baseDataLog, keyRecords, membership, systemRecords, unwrapData, workspaceApply } from '../src/base.ts';
-import { holdersOf, keyForWrite, shareWithMember, type Actor } from '../src/access.ts';
-import { changeGroup, groupScope, shareWithGroup } from '../src/groups.ts';
+import { admitMember, appendKey, askToWrite, baseDataLog, keyRecords, membership, removeMember, systemRecords, unwrapData, workspaceApply } from '../src/base.ts';
+import { holdersOf, keyForWrite, shareWithMember, sharedPaths, type Actor } from '../src/access.ts';
+import { changeGroup, groupPathKeysToGive, groupScope, shareWithGroup } from '../src/groups.ts';
 import { boxTo, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock } from '../src/keys.ts';
 import { fakeBases } from './fake-base.ts';
 
@@ -217,4 +217,42 @@ test('only someone who reaches what a group holds on a path takes it back', asyn
   await admitMember(admin, await asRoot(), ROOT_DID, didFromSeed(seedOf(8)), 'viewer');
   await recordGroupUngrant(admin, await member(seedOf(8), 'editor'), ROOT_DID, { path: 'Projects/', id: 'team' });
   assert.deepEqual([...membership(await systemRecords(admin)).groups.get('team')!.paths], [['Projects/', 'editor']], 'a Viewer reaches no Collaborator');
+});
+
+test('a group given a folder whose key was renewed reads what was written there before', async () => {
+  const { admin, root, rootSigner } = await workspace();
+  // Elsewhere/ is Erin's and Dave's. She is removed, and its next write renews its key.
+  await write(root, 'before', ['Elsewhere/a.md']);
+  await removeMember(admin, rootSigner, ROOT_DID, erin);
+  await write(root, 'after', ['Elsewhere/a.md']);
+  await shareWithGroup(root, { path: 'Elsewhere/', id: 'team', role: 'viewer' });
+  const team = async () => {
+    const records = await systemRecords(admin);
+    const state = membership(records);
+    const ring = openKeyring(keyRecords(records), [self(ROOT)]);
+    const under = ring.current(groupScope('team'))!;
+    return { toGive: groupPathKeysToGive(state, records, ring), given: keyRecords(records).filter((r) => r.scope.kind === 'path' && r.scope.path === 'Elsewhere/' && r.sealedBy.some((b) => 'under' in b && b.under.id === under.ref.id)).map((r) => r.epoch) };
+  };
+  assert.deepEqual(await team(), { toGive: [], given: [0, 1] }, 'both keys, under the group’s');
+});
+
+test('a folder above one whose key was renewed: whoever has it reads all of both', async () => {
+  const { admin, root, rootSigner } = await workspace();
+  await shareWithMember(root, { path: 'Top/Deep/', did: erin, role: 'viewer', k0: K0, resource: RESOURCE, issuer: await principalFromSeed(ROOT), membership: null });
+  await write(root, 'before', ['Top/Deep/a.md']);
+  await removeMember(admin, rootSigner, ROOT_DID, erin);
+  await write(root, 'after', ['Top/Deep/a.md']);
+  await shareWithMember(root, { path: 'Top/', did: dave, role: 'viewer', k0: K0, resource: RESOURCE, issuer: await principalFromSeed(ROOT), membership: null });
+  assert.deepEqual(await reads(admin, DAVE), ['before', 'after']);
+  await shareWithGroup(root, { path: 'Top/', id: 'team', role: 'viewer' });
+});
+
+test('the paths shared on their own, and whose turn it is to write there what they can’t open', async () => {
+  const { admin } = await workspace();
+  const records = await systemRecords(admin);
+  const turns = (seed: Uint8Array) => sharedPaths(membership(records), records, openKeyring(keyRecords(records), [self(seed)]), didFromSeed(seed), ROOT_DID);
+  assert.deepEqual(turns(ROOT), [{ path: 'Elsewhere/', turn: 0 }, { path: 'Projects/', turn: 0 }], 'the device that shared them, at once');
+  assert.deepEqual(turns(MAX).map((p) => [p.path, p.turn > 0]), [['Elsewhere/', true], ['Projects/', true]], 'another that has it all, after it');
+  assert.deepEqual(turns(BOB), [], 'never a Viewer');
+  assert.deepEqual(turns(DAVE), [], 'nor someone who has the folder alone, and has no more of it to say');
 });

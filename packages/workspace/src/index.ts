@@ -59,8 +59,8 @@ import {
   type OpenedFormEntry,
   type PublishedForm,
 } from './forms.ts';
-export type { PathHolder } from './access.ts';
-import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder } from './access.ts';
+export type { PathHolder, SharedPath } from './access.ts';
+import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, sharedPaths as sharedPathsIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder, type SharedPath } from './access.ts';
 import { scopeName } from './keys.ts';
 import { changeGroup, groupPathKeysToGive, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, recordGroupUngrant, shareWithGroup as shareWithGroupIn, GROUPS, type GroupInfo } from './groups.ts';
 import { boxTo, MAX_BOXES, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock, sealBlockTo, type KeyRef, type Keyring } from './keys.ts';
@@ -201,12 +201,20 @@ export interface EntriesSince {
   length: number;
   /** Below this nothing can change: a place a reader may keep across restarts. */
   final: number;
-  /** Each entry this device can open from `from` on, with its block. */
-  entries: Array<{ i: number; bytes: Uint8Array; by?: LogKey }>;
+  /** Each entry this device can open from `from` on, with its block. `under`: the shared folder or file whose key it's sealed under, where it has one of its own. */
+  entries: Array<{ i: number; bytes: Uint8Array; by?: LogKey; under?: string }>;
+  /** This device holds the whole workspace, not only what's been shared with it. */
+  whole: boolean;
   /** This device's own writer key: an entry `by` it was written here. */
   writerKey: LogKey;
   /** Entries from `from` on sealed under a key this device doesn't hold. */
   unreadable?: number;
+}
+
+/** The shared path whose key a block is sealed under: nothing for the workspace's own. */
+function underOf(sealed: Uint8Array): { under?: string } {
+  const key = readBlock(sealed)?.header.key;
+  return key !== undefined && 'scope' in key && key.scope.kind === 'path' ? { under: key.scope.path } : {};
 }
 
 type Bootstrap = Array<{ host: string; port: number }>;
@@ -2661,6 +2669,12 @@ export class Workspace {
     return holdersOfIn(membership(await systemRecords(this.base)), path);
   }
 
+  /** The folders and files shared on their own, and this device's turn to write there what whoever has one alone can't open (access.ts). */
+  async sharedPaths(): Promise<SharedPath[]> {
+    const records = await systemRecords(this.base);
+    return sharedPathsIn(membership(records), records, await this.keyring(), this.root ? this.rootDid : this.did, this.rootDid);
+  }
+
   /** A shared folder or file moved: its keys and grants follow it to `to` (see access.ts `moveShared`). */
   async moveShared(from: string, to: string): Promise<void> {
     await moveSharedIn(await this.actor(), { from, to, ...(await this.sharer()) });
@@ -4253,9 +4267,9 @@ export class Workspace {
     for (let i = start; i < held; i++) {
       const read = this.readCache[i]!;
       if (read.bytes === null) unreadable++;
-      else entries.push({ i, bytes: read.bytes, ...(read.by === undefined ? {} : { by: read.by }) });
+      else entries.push({ i, bytes: read.bytes, ...(read.by === undefined ? {} : { by: read.by }), ...underOf(read.sealed) });
     }
-    return { from: start, epoch: `${this.readInstance}:${this.readEpoch}`, length: held, final, entries, writerKey: this.base.localWriterKey, ...(unreadable > 0 ? { unreadable } : {}) };
+    return { from: start, epoch: `${this.readInstance}:${this.readEpoch}`, length: held, final, entries, whole: (await this.keyring()).current(ROOT_SCOPE) !== null, writerKey: this.base.localWriterKey, ...(unreadable > 0 ? { unreadable } : {}) };
   }
 
   /** Decrypted entries by view block, as far as read: `bytes` null for one sealed under a key this device doesn't hold. */

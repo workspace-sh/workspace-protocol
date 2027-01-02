@@ -62,6 +62,7 @@ import type {
   WsListMembersResult,
   WsGroupResult,
   WsListGroupsResult,
+  WsSharedPathsResult,
   WsFormResult,
   WireGroup,
   WsAuthoredEntriesResult,
@@ -354,11 +355,11 @@ export class RemoteWorkspace {
    * travels in parts, each turned into bytes as it comes, so the thread is
    * never held for all of it.
    */
-  async entriesSince(from: number, epoch?: string): Promise<{ from: number; epoch: string; length: number; final: number; entries: Array<{ i: number; bytes: Uint8Array; by?: string }>; writerKey: string; unreadable?: number }> {
+  async entriesSince(from: number, epoch?: string): Promise<{ from: number; epoch: string; length: number; final: number; entries: Array<{ i: number; bytes: Uint8Array; by?: string; under?: string }>; whole: boolean; writerKey: string; unreadable?: number }> {
     const r = (await this.rpc({ method: 'wsEntriesSince', handle: this.handle, from, ...(epoch === undefined ? {} : { epoch }) })) as WsEntriesSinceResult;
-    const entries: Array<{ i: number; bytes: Uint8Array; by?: string }> = [];
+    const entries: Array<{ i: number; bytes: Uint8Array; by?: string; under?: string }> = [];
     for (let part: WsEntriesMoreResult = r; ; ) {
-      for (const e of part.entries) entries.push({ i: e.i, bytes: base64ToBytes(e.b64), ...(e.by ? { by: e.by } : {}) });
+      for (const e of part.entries) entries.push({ i: e.i, bytes: base64ToBytes(e.b64), ...(e.by ? { by: e.by } : {}), ...(e.under === undefined ? {} : { under: e.under }) });
       if (part.more === undefined) break;
       part = (await this.rpc({ method: 'wsEntriesMore', handle: this.handle, more: part.more })) as WsEntriesMoreResult;
     }
@@ -368,6 +369,7 @@ export class RemoteWorkspace {
       length: r.length,
       final: r.final,
       entries,
+      whole: r.whole,
       writerKey: r.writerKey,
       ...(r.unreadable ? { unreadable: r.unreadable } : {}),
     };
@@ -532,6 +534,11 @@ export class RemoteWorkspace {
   /** Who holds a path, at what role, and through what: `workspace`, or the path of the grant that gives it. */
   async holdersOf(path: string): Promise<Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string; group?: string }>> {
     return ((await this.rpc({ method: 'wsHoldersOf', handle: this.handle, path })) as { holders: Array<{ did: string; role: 'admin' | 'manager' | 'editor' | 'viewer'; via: string; group?: string }> }).holders;
+  }
+
+  /** The folders and files shared on their own, and this device's turn to write there what whoever has one alone can't open (Workspace.sharedPaths). */
+  async sharedPaths(): Promise<Array<{ path: string; turn: number }>> {
+    return ((await this.rpc({ method: 'wsSharedPaths', handle: this.handle })) as WsSharedPathsResult).paths;
   }
 
   /** Allow or refuse relays for this workspace. Admin-only. Every member's device follows it once it has synced. */
