@@ -5,6 +5,7 @@
 //! - [`trigger`]: read `:on`, and work out a schedule's runs.
 //! - [`window`]: one run per window, so a workspace's devices don't each run
 //!   the same action for the same moment.
+//! - [`choices`]: what a question's choices are, and what each looks like.
 //! - [`chain`] and [`totals`]: how far one may go. What led to a change, and
 //!   what an action uses over an hour and a day.
 //!
@@ -16,6 +17,7 @@ pub mod api;
 pub mod assets;
 pub mod canvas;
 pub mod chain;
+pub mod choices;
 pub mod json;
 pub mod jsonspan;
 pub mod markdown;

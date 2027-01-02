@@ -199,24 +199,88 @@ In Markdown it's HTML's own `aria-label`, on the element that holds the
 
 `env/ask` puts a question on screen, in the app's own way, for a choice
 that's only known during the run. One known beforehand is a command.
-Decided 21 Dec 2026. Asking is built on Linux; the limit to a tap or
-a command isn't built yet.
+Decided 21 Dec 2026. Asking is built on iOS, macOS and Linux. The web runs
+no actions, so it asks nothing. The limit to a tap or a command isn't built
+yet.
 
 - **Only a person may start a run that asks:** a tap or a command. A run
   that opening the document, a clock, an edit or a change started is
   refused (`:denied`). A device with no screen refuses every ask.
-- **It says who's asking:** the document's name and the action's, so a
-  question can't pass as the app's own. It offers buttons only, never a
-  field to type in.
+- **It's put where the value is,** in a popover that points at it, under
+  the document's own words, so it can't pass as the app's own. Its choices
+  are its buttons, and there's never a field to type in.
 - **With no choices it's a confirmation,** answered `true`. **With
-  choices,** a vector of strings or of `{:label "…" :value v}`, the answer
-  is the chosen string or `v`.
+  choices,** the answer is the one the person took, exactly as the action
+  wrote it.
 - **Dismissing it** fails the request as `:cancelled`: the run ends, and
   the kept value stays as it was.
 - **One question at a time** in a document. Waiting for an answer doesn't
   count towards the run's timeout. Closing the document dismisses it.
 - The question and its answer go into the run's record, so the run can be
   replayed like any other.
+
+### What a choice looks like
+
+A choice is a word or a number, or a map. Only `:value` is needed. Decided
+2 Jan 2027.
+
+```clojure
+(env/ask "Which colour, or where?"
+  [{:value "sunset" :label "Sunset" :color "#ff8800"}
+   {:value "leaf" :label "Leaf" :color :green :icon "leaf"}
+   {:value "office" :label "The office" :icon "building"}
+   {:value "lake" :label "By the lake" :image "pictures/lake.jpg"}
+   "Somewhere else"])
+```
+
+| Key | Is | When it's wrong or unknown |
+| --- | --- | --- |
+| `:value` | The answer the action is given: any value. Needed | The run fails, and says which choice |
+| `:label` | What it's called, as one line of plain text, cut at 60 characters. All that's read out. Left out, the value as text | The value as text. The run fails when that says nothing either |
+| `:color` | One of `gray`, `brown`, `red`, `orange`, `yellow`, `lime`, `green`, `mint`, `teal`, `cyan`, `blue`, `indigo`, `purple` and `pink`, as a word or a keyword, or `"#rgb"` or `"#rrggbb"` | Gray |
+| `:icon` | An emoji, or a name from the list below, as a word or a keyword | No icon |
+| `:image` | A picture in the workspace, by its path from the document | No picture |
+
+- **One thing is shown:** the picture, or else the icon, or else a dot of
+  the colour. An icon with a colour is drawn in it.
+- **At most 50 choices.** With more, the run fails.
+- **A choice that can't be used is named by its place** in the list, from
+  1: `choice 3 has no :value, the answer it gives`.
+- **A word alone** may still be shown with what it says: the name of a
+  colour, among others that are, or an emoji at its front.
+- **The words are `.table`'s,** where a field's choices have the same
+  `value`, `label`, `color`, `icon` and `image`. A hex is allowed here and
+  not there, where the colour is behind words that have to stay readable.
+
+**The names an icon may have** belong to the format. They name things,
+never one platform's symbols, and each app draws every one in its own. The
+list is closed, and kept in one file that the engine and the apps both read
+([`icons.ts`](../../packages/actions/src/icons.ts)). Adding a name breaks
+nothing. Renaming one does.
+
+| | |
+| --- | --- |
+| People and places | `person` `people` `home` `building` `place` `flag` `globe` |
+| Time | `calendar` `clock` `sun` `moon` |
+| Things | `book` `file` `folder` `link` `mail` `phone` `camera` `image` `music` `key` `lock` `tag` `gift` `money` `cart` `tool` `bell` |
+| Getting about | `walk` `bike` `car` `bus` `train` `plane` `boat` |
+| Food and nature | `food` `drink` `leaf` `animal` `cloud` `rain` |
+| Marks | `star` `heart` `check` `close` `question` `warning` `info` |
+
+Commands still have no icons, so that none can look built in
+([Commands](#commands)).
+
+**A picture is a file in the workspace.** Its path can't leave the
+workspace or name anything hidden, and is never a web address: opening a
+question would tell that website someone had. It's read as a value's
+`[:img {:src …}]` is, and within the same limits
+([Running](./running.md#totals)). The action only names it and never sees
+it, so it needs no `:read`.
+
+**The value it fills in** has the same look beside it, where the action's
+choices are written in it. The document keeps only the answer. `describe`
+gives an app those choices, as `asks`. Choices that are worked out as the
+action runs can't be read that way, and the value then has no look.
 
 ## Randomness
 

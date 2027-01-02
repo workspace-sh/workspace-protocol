@@ -173,7 +173,7 @@ fn describe(edn: &str) -> Result<J, String> {
         .collect();
     Ok(json!({
         "id": a.id, "hash": content_hash(edn), "on": on, "of": of, "triggers": triggers, "commands": commands, "title": a.title,
-        "fresh": a.fresh, "needs": needs_json(&a.needs),
+        "fresh": a.fresh, "needs": needs_json(&a.needs), "asks": a.asks(),
     }))
 }
 
@@ -796,7 +796,8 @@ fn answer_op(input: &J) -> Result<J, String> {
             value(Value::Str(text.to_string()))
         }
     } else if let Some(v) = input.get("value") {
-        value(from_json(v))
+        let chosen = get(&request, "choices").and_then(|all| crate::choices::chosen(all, v));
+        value(chosen.unwrap_or_else(|| from_json(v)))
     } else {
         return Err("an answer has failed, status and body, text, table, or value".into());
     };

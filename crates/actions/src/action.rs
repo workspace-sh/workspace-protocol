@@ -326,6 +326,13 @@ pub struct Action {
     body: Vec<Value>,
 }
 
+impl Action {
+    /// The choices of each question it asks, where they're written in it.
+    pub fn asks(&self) -> Vec<serde_json::Value> {
+        crate::choices::written(&self.body)
+    }
+}
+
 /// Read an action's EDN: a map with `:id` (a keyword) and `:fn`, `(fn [request env ctx] …)`.
 pub fn parse_action(text: &str) -> Result<Action, Error> {
     let fail = |m: String| Error {
@@ -1909,8 +1916,11 @@ impl<'a> Machine<'a> {
                     );
                 }
                 let mut r = vec![(kw("op"), kw("ask")), (kw("question"), question.clone())];
-                if let Some(choices) = rest.first() {
-                    r.push((kw("choices"), choices.clone()));
+                let choices = rest.first().map_or(Ok(None), crate::choices::choices);
+                match choices {
+                    Ok(Some(choices)) => r.push((kw("choices"), choices)),
+                    Ok(None) => {}
+                    Err(why) => return fail(why),
                 }
                 Value::Map(r)
             }

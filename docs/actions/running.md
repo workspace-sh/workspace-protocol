@@ -163,7 +163,8 @@ a starting point, set so that no real document meets one.
 - **A device may lower a number, never raise it.** They're all in one table
   in the engine (`totals.rs`).
 - **One value shows at most 100 pictures.** Past it, the run fails. They may
-  come to 20 MB together, which whatever loads them holds them to.
+  come to 20 MB together, which whatever loads them holds them to. The
+  pictures of a question's choices are held to the same.
 
 ## How much may be kept
 
