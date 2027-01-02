@@ -121,6 +121,25 @@ Any device can then make that merge again, and checks it against `prev`. What
 the writer hadn't seen goes in after. An entry that arrives late changes nothing
 in the end: the log is read again from its place, and comes to the same file.
 
+### Somebody it's shared with later
+
+A file shared with someone after it was made is sealed under a new key from
+then on, and they can't open what was written before. So a save made to an
+older version has no start they can find.
+
+- **They have the newest save they can open,** and the other version in a second
+  file beside it where neither holds the other. The second file goes by itself,
+  once a save they can open has both in it. They have the same file as everyone
+  from then on.
+- **A listed version they can't open counts as already in the file,** not as
+  missing: whatever can't be opened was written before anything that can.
+- **For everyone else nothing changes.** What the newcomer writes is merged as
+  made to what they had in front of them, which can be less than everything.
+  What they never had isn't taken for deleted.
+
+Each device still comes to one answer for the entries it can open, so two
+newcomers with the same key have the same files.
+
 **Not done instead:** trying other orders until one fits. It needed no list, but
 guessing in the one part that has to be identical everywhere is a risk for good,
 and it could still fail.
