@@ -299,6 +299,8 @@ test('a newcomer gets the whole record from a member that never read it, with th
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const base = (b as any).base;
   const missing = async () => {
+    // Between two states as it jumps, the base has no system for an instant: not there yet, so not all held.
+    if (base.system === null) return 1;
     let n = 0;
     for (const core of [base.view.data, base.view.system, base.system.core]) for (let i = 0; i < core.length; i++) if (!(await core.has(i))) n++;
     return n;
