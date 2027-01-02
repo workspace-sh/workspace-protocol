@@ -25,7 +25,7 @@ import b4a from 'b4a';
 import type { Did, LogKey } from '@workspace.sh/p2p-runtime';
 import { checkInvocation } from '@workspace.sh/ucan-boundary';
 
-import { parentKey } from './access.ts';
+import { endMovedOn, liveScopes, movedOn, parentKey } from './access.ts';
 import { RANK, SHARE as SHARE_CMD, appendKey, appendManaging, isRole, keyRecords, membership, rankNow, reachOf, signed, systemRecords, type Membership, type Role, type Signer, type SystemRecord } from './base.ts';
 import { boxTo, boxUnder, isDid, isWorkspacePath, keyId, openKeyring, pathUnder, type KeyBox, type KeyRef, type KeyScope, type Keyring } from './keys.ts';
 
@@ -509,7 +509,8 @@ export function groupPathKeysToGive(state: Membership, records: readonly SystemR
     if (group === null || group.ref.epoch !== g.epoch) continue;
     for (const path of g.paths.keys()) {
       for (const held of ring.all({ kind: 'path', path })) {
-        const boxed = records.some((r) => r.t === 'key' && r.id === held.ref.id && r.sealedBy.some((b) => 'under' in b && b.under.id === group.ref.id));
+        // At this path: one that moved has the same key at each place it's been.
+        const boxed = records.some((r) => r.t === 'key' && r.id === held.ref.id && r.scope.kind === 'path' && r.scope.path === path && r.sealedBy.some((b) => 'under' in b && b.under.id === group.ref.id));
         if (!boxed) out.push({ ref: held.ref, box: boxUnder(held.key, group.ref, group.key) });
       }
     }
@@ -535,6 +536,7 @@ export async function shareWithGroup(
 ): Promise<void> {
   if (!isWorkspacePath(opts.path)) throw new Error('that isn’t a path in a workspace');
   if (opts.role === 'admin') throw new Error('an Admin is given the whole workspace, never a path');
+  await endMovedOn(actor, opts.path);
   await recordGroupGrant(actor.base, actor.signer, actor.rootDid, opts);
   await actor.base.update();
   const records = await systemRecords(actor.base);
@@ -544,7 +546,9 @@ export async function shareWithGroup(
   const state = membership(records);
   const ring = openKeyring(keyRecords(records), actor.selves);
   const scope: KeyScope = { kind: 'path', path: opts.path };
-  const current = ring.current(scope);
+  // What had this path's key has moved on with it: what's here now is another folder, or file.
+  const isAnew = movedOn(records).has(opts.path);
+  const current = isAnew ? null : ring.current(scope);
   if (current !== null) {
     // Every key the path has had: what was written there before it was renewed opens only with the earlier ones.
     for (const { ref, key } of ring.all(scope)) {
@@ -553,15 +557,16 @@ export async function shareWithGroup(
     }
     return;
   }
-  if (records.some((r) => r.t === 'key' && r.scope.kind === 'path' && r.scope.path === opts.path)) throw new Error('that path has a key this device doesn’t hold');
-  const parent = parentKey(ring, opts.path);
+  const epochs = keyRecords(records).flatMap((r) => (r.scope.kind === 'path' && r.scope.path === opts.path ? [r.epoch] : []));
+  if (!isAnew && epochs.length > 0) throw new Error('that path has a key this device doesn’t hold');
+  const parent = parentKey(records, ring, opts.path);
   if (parent === null) throw new Error('this device holds no key to seal that path’s key under');
   const key = actor.random(32);
-  const ref: KeyRef = { scope, epoch: 0, id: keyId(key) };
+  const ref: KeyRef = { scope, epoch: Math.max(-1, ...epochs) + 1, id: keyId(key) };
   await appendKey(actor.base, actor.signer, actor.rootDid, ref, [boxUnder(key, parent.ref, parent.key), ...groupPathBoxes(state, ring, opts.path, key)], true);
   if (!opts.path.endsWith('/')) return;
   // Keys already minted beneath a newly keyed folder: sealed under it too.
-  for (const below of ring.scopes()) {
+  for (const below of liveScopes(records, ring)) {
     if (below.kind !== 'path' || below.path === opts.path || !pathUnder(below.path, opts.path)) continue;
     for (const held of ring.all(below)) await appendKey(actor.base, actor.signer, actor.rootDid, held.ref, [boxUnder(held.key, ref, key)], false);
   }

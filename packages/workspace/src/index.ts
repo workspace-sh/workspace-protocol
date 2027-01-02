@@ -60,7 +60,7 @@ import {
   type PublishedForm,
 } from './forms.ts';
 export type { PathHolder, SharedPath } from './access.ts';
-import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, sharedPaths as sharedPathsIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, type Actor, type PathHolder, type SharedPath } from './access.ts';
+import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, liveScopes, movedOn, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, sharedPaths as sharedPathsIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, whereNow, type Actor, type PathHolder, type SharedPath } from './access.ts';
 import { scopeName } from './keys.ts';
 import { changeGroup, groupPathKeysToGive, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, recordGroupUngrant, shareWithGroup as shareWithGroupIn, GROUPS, type GroupInfo } from './groups.ts';
 import { boxTo, MAX_BOXES, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock, sealBlockTo, type KeyRef, type Keyring } from './keys.ts';
@@ -2666,7 +2666,8 @@ export class Workspace {
   /** Who holds `path`, at what role, and through what: the whole workspace, or a grant on it or a folder above it. */
   async holdersOf(path: string): Promise<PathHolder[]> {
     await this.base.update();
-    return holdersOfIn(membership(await systemRecords(this.base)), path);
+    const records = await systemRecords(this.base);
+    return holdersOfIn(membership(records), path, records);
   }
 
   /** The folders and files shared on their own, and this device's turn to write there what whoever has one alone can't open (access.ts). */
@@ -2675,10 +2676,29 @@ export class Workspace {
     return sharedPathsIn(membership(records), records, await this.keyring(), this.root ? this.rootDid : this.did, this.rootDid);
   }
 
-  /** A shared folder or file moved: its keys and grants follow it to `to` (see access.ts `moveShared`). */
-  async moveShared(from: string, to: string): Promise<void> {
+  /**
+   * A shared folder or file was renamed or moved: its keys and grants follow it
+   * to `to` (see access.ts `moveShared`). False, and nothing done, unless this
+   * device's own folder says so too: nothing by the old name, and something by
+   * the new. Everything moved out of a folder that's still there isn't a move
+   * of the folder, and the place it went to isn't shared by it.
+   */
+  async moveShared(from: string, to: string): Promise<boolean> {
+    if ((await this.isInFolder(from)) || !(await this.isInFolder(to))) return false;
     await moveSharedIn(await this.actor(), { from, to, ...(await this.sharer()) });
     this.ring = null;
+    return true;
+  }
+
+  /** Whether the workspace's folder has `path`, by just that name: a file system can take two that differ in case for one. */
+  private async isInFolder(path: string): Promise<boolean> {
+    let at = this.folder;
+    for (const part of path.replace(/\/$/, '').split('/')) {
+      const names: string[] = await readdir(at).catch(() => []);
+      if (!names.some((name) => name.normalize('NFC') === part.normalize('NFC'))) return false;
+      at = `${at}/${part}`;
+    }
+    return true;
   }
 
   /** Who this device opens boxes as: itself, and the root when it holds the root key. */
@@ -2826,7 +2846,9 @@ export class Workspace {
   /** The workspace's groups, from the log. */
   async listGroups(): Promise<GroupInfo[]> {
     await this.base.update();
-    return listGroups(membership(await systemRecords(this.base)));
+    const records = await systemRecords(this.base);
+    const moved = movedOn(records);
+    return listGroups(membership(records)).map((g) => ({ ...g, paths: g.paths.filter((p) => !moved.has(p.path)) }));
   }
 
   /** Check a group change as `apply` will (groups.ts), then record it. */
@@ -3830,8 +3852,10 @@ export class Workspace {
     await this.records.members.saved().catch(() => {});
     const inviteId = admission.via === 'invite' ? admission.inviteId : undefined;
     await admitMember(this.base, await this.asManager(), this.rootDid, did, role, inviteId, { scoped: true, path });
-    await this.shareWithMember(path, did, role);
-    const grant = (await systemRecords(this.base)).find((r): r is Extract<SystemRecord, { t: 'grant'; to: Did }> => r.t === 'grant' && r.to === did && r.path === path);
+    // An invite made before the folder was renamed is to that folder, whatever it's called now.
+    const now = whereNow(await systemRecords(this.base), path);
+    await this.shareWithMember(now, did, role);
+    const grant = (await systemRecords(this.base)).find((r): r is Extract<SystemRecord, { t: 'grant'; to: Did }> => r.t === 'grant' && r.to === did && r.path === now);
     const envelope = grant === undefined ? null : decodeDelivery(b4a.from(grant.envelope, 'base64'));
     if (envelope === null) throw new Error('the workspace didn’t take the path’s grant');
     return envelope;
@@ -4141,9 +4165,11 @@ export class Workspace {
    * workspace as a whole. Every device drops a block whose writer can't edit
    * all of them. With `readers`, the entry is only added, never read back by
    * its writer: it is sealed under a key made for it and boxed to each reader
-   * (a form's answer), and its writer needs only to add on its paths.
+   * (a form's answer), and its writer needs only to add on its paths. With
+   * `under`, it's sealed under the key of what's shared at that path, though
+   * that has moved on: to tell whoever has it there.
    */
-  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string } = {}): Promise<void> {
+  async write(entry: Uint8Array, opts: { paths?: readonly string[]; readers?: readonly Did[]; group?: string; under?: string } = {}): Promise<void> {
     // What this device writes is in the next read, even the first.
     this.hasRead = true;
     const paths = opts.paths ?? [];
@@ -4157,7 +4183,7 @@ export class Workspace {
     } else {
       // The narrowest key this device holds that covers every path (a file's, a folder's, else the root's),
       // at a new epoch first when a removal calls for one: K0 alone opens none.
-      const current = await keyForWrite(await this.actor(), paths);
+      const current = await keyForWrite(await this.actor(), paths, opts.under);
       this.ring = null;
       if (current === null) throw new Error(NO_CONTENT_KEY_YET);
       await this.dataLog.append(sealBlock(entry, current.ref, current.key, paths));
@@ -4636,7 +4662,7 @@ export class Workspace {
   private async sealsAs(path: string): Promise<string | null> {
     if (!isWorkspacePath(path)) return null;
     const ring = await this.keyring();
-    const scope = narrowestScope(ring.scopes(), [path]);
+    const scope = narrowestScope(liveScopes(await systemRecords(this.base), ring), [path]);
     if (needsNewEpoch(await systemRecords(this.base), scope)) return null;
     const k = ring.current(scope)?.ref;
     return k === undefined ? null : `${scopeName(k.scope)}@${k.epoch}:${k.id}`;

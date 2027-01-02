@@ -61,6 +61,7 @@ import type {
   WsSetMemberRoleResult,
   WsHoldersOfResult,
   WsSharedPathsResult,
+  WsMoveSharedResult,
   WsSetRelaysAllowedResult,
   WsGroupResult,
   WsListGroupsResult,
@@ -907,6 +908,10 @@ export class WorkspaceChild {
         const ws = this.require(params.handle);
         return { paths: await ws.sharedPaths() } satisfies WsSharedPathsResult;
       }
+      case 'wsMoveShared': {
+        const ws = this.require(params.handle);
+        return { moved: await ws.moveShared(params.from, params.to) } satisfies WsMoveSharedResult;
+      }
       case 'wsSetMemberRole': {
         const ws = this.require(params.handle);
         await ws.setMemberRole(params.memberDid as Did, params.role);
@@ -972,6 +977,7 @@ export class WorkspaceChild {
           ...(params.paths ? { paths: params.paths } : {}),
           ...(params.readers ? { readers: params.readers as Did[] } : {}),
           ...(params.group !== undefined ? { group: params.group } : {}),
+          ...(params.under !== undefined ? { under: params.under } : {}),
         });
         return { ok: true } satisfies WsWriteResult;
       }

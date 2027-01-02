@@ -12,7 +12,7 @@ import { principalFromSeed } from '@workspace.sh/ucan-boundary';
 import { ROOT, ROOT_DID, asRoot, member } from './signers.ts';
 
 import { admitMember, appendKey, askToWrite, baseDataLog, keyRecords, membership, removeMember, systemRecords, unwrapData, workspaceApply } from '../src/base.ts';
-import { holdersOf, keyForWrite, shareWithMember, sharedPaths, type Actor } from '../src/access.ts';
+import { holdersOf, keyForWrite, moveShared, shareWithMember, sharedPaths, type Actor } from '../src/access.ts';
 import { changeGroup, groupPathKeysToGive, groupScope, shareWithGroup } from '../src/groups.ts';
 import { boxTo, keyId, openBlock, openKeyring, ROOT_SCOPE, sealBlock } from '../src/keys.ts';
 import { fakeBases } from './fake-base.ts';
@@ -255,4 +255,22 @@ test('the paths shared on their own, and whose turn it is to write there what th
   assert.deepEqual(turns(MAX).map((p) => [p.path, p.turn > 0]), [['Elsewhere/', true], ['Projects/', true]], 'another that has it all, after it');
   assert.deepEqual(turns(BOB), [], 'never a Viewer');
   assert.deepEqual(turns(DAVE), [], 'nor someone who has the folder alone, and has no more of it to say');
+});
+
+test('a folder shared with a group, renamed: the group has it by its new name, and not a new one by the old', async () => {
+  const { admin, root, rootSigner } = await workspace();
+  await moveShared(root, { from: 'Projects/', to: 'Plans/', k0: K0, resource: RESOURCE, issuer: await principalFromSeed(ROOT), membership: null });
+  // As the Owner's engine does as the log changes: the folder's key, under the group's.
+  const records = await systemRecords(admin);
+  for (const { ref, box } of groupPathKeysToGive(membership(records), records, openKeyring(keyRecords(records), [self(ROOT)]))) await appendKey(admin, rootSigner, ROOT_DID, ref, [box], false);
+  await write(root, 'plan', ['Plans/a.md']);
+  await write(root, 'another', ['Projects/a.md']);
+  assert.deepEqual(await reads(admin, DAVE), ['plan', null]);
+  const now = await systemRecords(admin);
+  const shown = (path: string) => holdersOf(membership(now), path, now).filter((h) => h.group !== undefined).map((h) => h.did).sort();
+  assert.deepEqual([shown('Plans/a.md'), shown('Projects/a.md')], [[bob, dave].sort(), []]);
+  // Given the new one by that name, they have that as well, with a key of its own.
+  await shareWithGroup(root, { path: 'Projects/', id: 'team', role: 'viewer' });
+  await write(root, 'and this', ['Projects/a.md']);
+  assert.deepEqual(await reads(admin, DAVE), ['plan', null, 'and this']);
 });
