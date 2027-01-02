@@ -1881,7 +1881,7 @@ export class Workspace {
     await hydrateAll(runtime, opts.folder);
 
     const opened = await openWorkspaceLogs(runtime, manifest, k0, root !== null, opts.identitySeed);
-    const keyDeliveryLog = opened.keyDeliveryLog;
+    const { base, keyDeliveryLog } = opened;
     await revoked.follow(keyDeliveryLog, rootDid);
 
     // The topic the manifest names, which consumeBundle checked the root signed.
@@ -1915,7 +1915,10 @@ export class Workspace {
     // Not awaited: joining the request topic waits for the DHT announce
     // (40 s on cellular, as above), and opening a workspace is local.
     ws.resumeAnsweringInvitesInBackground();
-    await ws.ensureRootKey();
+    // It reads every record. One that isn't here comes only from a device met once this is open.
+    const rootKey = ws.ensureRootKey();
+    if (base.systemHeld === undefined || base.systemHeld >= base.systemLength) await rootKey;
+    else rootKey.catch(() => {});
     // Revoked and since let back in: the fresh grant is where join-by-link finds
     // one, on the DHT, since a connection is what the old one can no longer make.
     // Looked for when this device knows its grant is revoked: on opening, from
@@ -2699,6 +2702,8 @@ export class Workspace {
   private async ensureRootKey(): Promise<void> {
     if (this.root === null) return;
     await this.base.update();
+    // What's here is behind, so that it has no key says nothing: seen to when it's next opened.
+    if (this.base.waiting) return;
     if (keyRecords(await systemRecords(this.base)).some((r) => r.scope.kind === 'root')) return;
     const key = randomBytes32();
     const to = this.rootDid === this.did ? [this.did] : [this.did, this.rootDid];
@@ -4262,6 +4267,8 @@ export class Workspace {
   /** Moves on every rewrite of what a reader may hold; `rewrites` says where each began. */
   private readEpoch = 0;
   private readonly rewrites: Array<{ epoch: number; from: number }> = [];
+  /** Tells the read under way (there is only ever one) of a rewrite. */
+  private onRewritten: () => void = () => {};
   private reading: Promise<void> = Promise.resolve();
   /** Whether the log has been read since this workspace was opened. */
   private hasRead = false;
@@ -4272,6 +4279,7 @@ export class Workspace {
     this.readEpoch++;
     this.rewrites.push({ epoch: this.readEpoch, from });
     if (this.rewrites.length > 256) this.rewrites.shift();
+    this.onRewritten();
   }
 
   /** Where nothing before can change: the signed prefix, and before the first entry this device can't open yet. */
@@ -4336,9 +4344,10 @@ export class Workspace {
     // that left it, to where the view ends now. Going on from the old place left out the blocks between, and held
     // others twice, until the workspace was next opened.
     for (let end = readable; this.readCache.length < end; ) {
-      const epoch = this.readEpoch;
-      const block = await this.base.get(this.readCache.length);
-      if (this.readEpoch !== epoch) {
+      const rewritten = new Promise<null>((resolve) => (this.onRewritten = () => resolve(null)));
+      // Not waited for once it's rewritten: the log may have no such block any more.
+      const block = await Promise.race([this.base.get(this.readCache.length), rewritten]);
+      if (block === null) {
         end = this.dataLog.length;
         continue;
       }
@@ -4940,7 +4949,8 @@ export class Workspace {
       clearTimeout(this.turnTimer);
       this.turnTimer = null;
     }
-    // A grant being taken up or delivered writes the folder: let it finish first.
+    // A grant being taken up or delivered writes the folder: let it finish first. One still reading what isn't here never would.
+    this.base.stopWaiting?.();
     await Promise.all([this.regrantRun, this.logRun, this.takingUp.catch(() => false)]);
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);

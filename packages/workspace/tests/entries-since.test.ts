@@ -8,7 +8,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { didFromSeed, publicKeyFromDid, type ConnectionAuth, type CreateRuntimeOptions, type Did, type Log, type LogKey, type P2PRuntime } from '@workspace.sh/p2p-runtime';
+import { didFromSeed, publicKeyFromDid, type BaseOptions, type ConnectionAuth, type CreateRuntimeOptions, type Did, type Log, type LogKey, type MultiLog, type P2PRuntime } from '@workspace.sh/p2p-runtime';
 
 import { Workspace } from '../src/index.ts';
 import { fakeBases, swapBlocks } from './fake-base.ts';
@@ -189,6 +189,29 @@ test('a log rewritten while it is being read is read as it is after', async () =
   });
 });
 
+test('a log that gets shorter while its last block is read is read to where it ends', async () => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const ws = await Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT });
+    await ws.write(text('{"v":"one"}'));
+    await ws.write(text('{"v":"two"}'));
+    const { base } = ws as unknown as { base: { length: number; get(i: number): Promise<Uint8Array>; truncateListeners: Set<(to: number) => void> } };
+    const last = base.length - 1;
+    // The block read last isn't there any more once it's asked for: an entry that was in the log twice is in it once.
+    const get = base.get.bind(base);
+    base.get = (i) => {
+      if (i < last) return get(i);
+      Object.defineProperty(base, 'length', { value: last });
+      setTimeout(() => base.truncateListeners.forEach((cb) => cb(last)), 10);
+      return new Promise(() => {});
+    };
+    const read = await Promise.race([ws.entries(), new Promise<null>((r) => setTimeout(() => r(null), 1_000))]);
+    assert.ok(read !== null, 'the read ends');
+    assert.deepEqual(words(read), ['{"v":"one"}']);
+    await ws.close();
+  });
+});
+
 test('a reader from before this engine started is trusted only up to what can’t have changed', async () => {
   await inFolder(async (folder) => {
     const net = runtimes();
@@ -232,5 +255,52 @@ test('the first read after opening gives what is held, without waiting for what 
     arrived();
     await next;
     await ws.close();
+  });
+});
+
+/** The Owner's device, opening with its base as `as` makes it, and how many blocks opening wrote. */
+async function ownerOpens(folder: string, as: (base: MultiLog) => object): Promise<{ opened: boolean; wrote: number }> {
+  const net = runtimes();
+  const made = await Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT });
+  await made.close();
+  let wrote = 0;
+  const createRuntime = async (o: CreateRuntimeOptions): Promise<P2PRuntime> => {
+    const r = await net.createRuntime(o);
+    return {
+      ...r,
+      async openBase(key: LogKey, opts: BaseOptions) {
+        const base = await r.openBase!(key, opts);
+        const append = base.append.bind(base);
+        base.append = (...a) => (wrote++, append(...a));
+        Object.defineProperties(base, Object.getOwnPropertyDescriptors(as(base)));
+        return base;
+      },
+    };
+  };
+  const ws = await Promise.race([Workspace.open({ createRuntime, folder, identitySeed: ROOT, rootSeed: ROOT }), new Promise<null>((r) => setTimeout(() => r(null), 1_000))]);
+  await new Promise((r) => setTimeout(r, 50));
+  await ws?.close();
+  return { opened: ws !== null, wrote };
+}
+
+test('an Owner’s device opens with records it has heard of and doesn’t hold yet', async () => {
+  await inFolder(async (folder) => {
+    const closing: Array<(why: Error) => void> = [];
+    const { opened } = await ownerOpens(folder, (base) => {
+      const [held, get] = [base.systemLength - 1, base.getSystem.bind(base)];
+      return {
+        systemHeld: held,
+        getSystem: (i: number) => (i < held ? get(i) : new Promise((_, no) => closing.push(no))),
+        stopWaiting: () => closing.forEach((no) => no(new Error('closing'))),
+      };
+    });
+    assert.ok(opened, 'it opens');
+  });
+});
+
+test('an Owner’s device that can’t bring its log up to date yet doesn’t take the workspace to have no key', async () => {
+  await inFolder(async (folder) => {
+    const behind = { systemLength: 0, systemHeld: 0 };
+    assert.deepEqual(await ownerOpens(folder, () => ({ ...behind, waiting: true })), { opened: true, wrote: 0 });
   });
 });
