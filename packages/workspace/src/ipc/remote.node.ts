@@ -5,13 +5,25 @@
 
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { NodeTransport } from '@workspace.sh/p2p-runtime/ipc';
+import { NodeTransport, shareChild, type Transport } from '@workspace.sh/p2p-runtime/ipc';
 import { RemoteOwnSharing, RemoteWorkspace } from './remote-base.ts';
 import type { BootstrapNode, WireGrant } from './protocol.ts';
 import type { AskStage, JoinStage } from '../types.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_CHILD_SCRIPT = resolve(HERE, 'child-bin.ts');
+
+/**
+ * The child a call runs in: its own, or with `shareChild` the one this
+ * process shares. An app with more than one workspace open shares it, as its
+ * device can only be on the network once (`shareChild` in p2p-runtime). A
+ * child of its own is for a program that opens one, and for tests where each
+ * child stands for a device.
+ */
+function childFor(opts: { nodeBin?: string; childScriptPath?: string; shareChild?: boolean }): Transport {
+  const how = { nodeBin: opts.nodeBin, scriptPath: opts.childScriptPath ?? DEFAULT_CHILD_SCRIPT };
+  return opts.shareChild === true ? shareChild(how) : new NodeTransport(how);
+}
 
 export interface RemoteWorkspaceCreateOptions {
   folder: string;
@@ -34,6 +46,8 @@ export interface RemoteWorkspaceCreateOptions {
   bootstrap?: BootstrapNode[];
   nodeBin?: string;
   childScriptPath?: string;
+  /** Use one child with everything else that asks to. See `childFor`. */
+  shareChild?: boolean;
 }
 
 export interface RemoteWorkspaceOpenOptions {
@@ -45,13 +59,12 @@ export interface RemoteWorkspaceOpenOptions {
   bootstrap?: BootstrapNode[];
   nodeBin?: string;
   childScriptPath?: string;
+  /** Use one child with everything else that asks to. See `childFor`. */
+  shareChild?: boolean;
 }
 
 export async function createWorkspace(opts: RemoteWorkspaceCreateOptions): Promise<RemoteWorkspace> {
-  const transport = new NodeTransport({
-    nodeBin: opts.nodeBin,
-    scriptPath: opts.childScriptPath ?? DEFAULT_CHILD_SCRIPT,
-  });
+  const transport = childFor(opts);
   return RemoteWorkspace.fromTransport(transport, {
     method: 'wsCreate',
     folder: opts.folder,
@@ -64,10 +77,7 @@ export async function createWorkspace(opts: RemoteWorkspaceCreateOptions): Promi
 }
 
 export async function openWorkspace(opts: RemoteWorkspaceOpenOptions): Promise<RemoteWorkspace> {
-  const transport = new NodeTransport({
-    nodeBin: opts.nodeBin,
-    scriptPath: opts.childScriptPath ?? DEFAULT_CHILD_SCRIPT,
-  });
+  const transport = childFor(opts);
   return RemoteWorkspace.fromTransport(transport, {
     method: 'wsOpen',
     folder: opts.folder,
@@ -98,14 +108,13 @@ export interface RemoteWorkspaceJoinOptions {
   signal?: AbortSignal;
   nodeBin?: string;
   childScriptPath?: string;
+  /** Use one child with everything else that asks to. See `childFor`. */
+  shareChild?: boolean;
 }
 
-/** Join a workspace from its link, in a child of its own. See `Workspace.join`. */
+/** Join a workspace from its link. See `Workspace.join`. */
 export async function joinWorkspace(opts: RemoteWorkspaceJoinOptions): Promise<RemoteWorkspace> {
-  const transport = new NodeTransport({
-    nodeBin: opts.nodeBin,
-    scriptPath: opts.childScriptPath ?? DEFAULT_CHILD_SCRIPT,
-  });
+  const transport = childFor(opts);
   return RemoteWorkspace.join(
     transport,
     {
@@ -161,14 +170,13 @@ export interface RemoteWorkspaceAskOptions {
   signal?: AbortSignal;
   nodeBin?: string;
   childScriptPath?: string;
+  /** Use one child with everything else that asks to. See `childFor`. */
+  shareChild?: boolean;
 }
 
 /** Ask to join a workspace this device has only the link for. See `Workspace.askToJoin`. */
 export async function askToJoinWorkspace(opts: RemoteWorkspaceAskOptions): Promise<RemoteWorkspace> {
-  const transport = new NodeTransport({
-    nodeBin: opts.nodeBin,
-    scriptPath: opts.childScriptPath ?? DEFAULT_CHILD_SCRIPT,
-  });
+  const transport = childFor(opts);
   return RemoteWorkspace.askToJoin(
     transport,
     {
@@ -204,6 +212,8 @@ export interface RemoteOwnSharingOptions {
   identitySeed: Uint8Array;
   nodeBin?: string;
   childScriptPath?: string;
+  /** Use one child with everything else that asks to. See `childFor`. */
+  shareChild?: boolean;
 }
 
 /**
@@ -211,10 +221,7 @@ export interface RemoteOwnSharingOptions {
  * only, served from this device as its own root while it runs.
  */
 export function startOwnSharing(opts: RemoteOwnSharingOptions): RemoteOwnSharing {
-  const transport = new NodeTransport({
-    nodeBin: opts.nodeBin,
-    scriptPath: opts.childScriptPath ?? DEFAULT_CHILD_SCRIPT,
-  });
+  const transport = childFor(opts);
   return new RemoteOwnSharing(transport, bytesToHex(opts.identitySeed));
 }
 
