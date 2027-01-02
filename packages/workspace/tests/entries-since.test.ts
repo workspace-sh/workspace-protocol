@@ -189,6 +189,31 @@ test('a log rewritten while it is being read is read as it is after', async () =
   });
 });
 
+test('a log rewritten in the instant a block comes is read as it is after', async () => {
+  await inFolder(async (folder) => {
+    const net = runtimes();
+    const ws = await Workspace.create({ createRuntime: net.createRuntime, folder, rootSeed: ROOT });
+    const written = ['a', 'b', 'c', 'd', 'e'].map((v) => `{"v":"${v}"}`);
+    for (const w of written) await ws.write(text(w));
+    const { base } = ws as unknown as { base: { length: number; get(i: number): Promise<Uint8Array>; truncateListeners: Set<(to: number) => void> } };
+    const last = base.length - 1;
+    const get = base.get.bind(base);
+    // The last block is already in the reader's hand as the two before it change places.
+    base.get = (i) =>
+      i < last
+        ? get(i)
+        : new Promise((resolve) =>
+            void get(i).then((block) => {
+              base.get = (j) => get(j === last - 1 ? last - 2 : j === last - 2 ? last - 1 : j);
+              resolve(block);
+              base.truncateListeners.forEach((cb) => cb(last - 2));
+            }),
+          );
+    assert.deepEqual(words(await ws.entries()), ['a', 'b', 'd', 'c', 'e'].map((v) => `{"v":"${v}"}`));
+    await ws.close();
+  });
+});
+
 test('a log that gets shorter while its last block is read is read to where it ends', async () => {
   await inFolder(async (folder) => {
     const net = runtimes();

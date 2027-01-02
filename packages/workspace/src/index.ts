@@ -4344,10 +4344,12 @@ export class Workspace {
     // that left it, to where the view ends now. Going on from the old place left out the blocks between, and held
     // others twice, until the workspace was next opened.
     for (let end = readable; this.readCache.length < end; ) {
+      const epoch = this.readEpoch;
       const rewritten = new Promise<null>((resolve) => (this.onRewritten = () => resolve(null)));
       // Not waited for once it's rewritten: the log may have no such block any more.
       const block = await Promise.race([this.base.get(this.readCache.length), rewritten]);
-      if (block === null) {
+      // Rewritten as the block came, too: it's in hand, and may not be this one any more.
+      if (block === null || this.readEpoch !== epoch) {
         end = this.dataLog.length;
         continue;
       }
