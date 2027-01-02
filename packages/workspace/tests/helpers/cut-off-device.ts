@@ -10,13 +10,14 @@ import { writeSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore: it has no types
-import ApplyState from 'autobase/lib/apply-state.js';
 import { createRuntime } from '@workspace.sh/p2p-runtime/node';
 import type { CreateRuntimeOptions } from '@workspace.sh/p2p-runtime';
 import { decodeInvite } from '@workspace.sh/portable-bootstrap';
 import { Workspace } from '../../src/index.ts';
+
+// The runtime's own copy of each, as it's that one this changes, and this package has neither.
+const ofRuntime = createRequire(import.meta.resolve('@workspace.sh/p2p-runtime/node'));
+const ApplyState = ofRuntime('autobase/lib/apply-state.js');
 
 const [dir, what, who] = process.argv.slice(2) as [string, string, string?];
 const say = (o: unknown) => writeSync(1, `${JSON.stringify(o)}\n`);
@@ -37,7 +38,7 @@ const at = (name: 'owner' | 'device', bootstrap?: Bootstrap) => ({
   ...(name === 'owner' ? { rootSeed: new Uint8Array(32).fill(61) } : {}),
   ...(bootstrap ? { bootstrap } : {}),
 });
-const network = async (): Promise<Bootstrap> => (await createRequire(import.meta.url)('hyperdht/testnet.js')(3)).bootstrap;
+const network = async (): Promise<Bootstrap> => (await ofRuntime('hyperdht/testnet.js')(3)).bootstrap;
 
 if (what === 'make') {
   const bootstrap = await network();
