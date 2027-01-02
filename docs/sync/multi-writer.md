@@ -24,8 +24,10 @@ went with Autobase instead.
 Not built: entries that name an entity rather than a document, per-entity
 merge, version vectors, and holding entries written concurrently with a
 writer's removal. Today a concurrent edit to one document is settled by the
-apps, whole-document: the later entry in the base's order takes the path, and
-the other is kept beside it as a conflict copy.
+apps. A canvas is merged card by card
+([ADR 0002](../adr/0002-autobase-merge-strategy.md#json-canvas-card-by-card)).
+Any other is settled whole: the later entry in the base's order takes the
+path, and the other is kept beside it as a conflict copy.
 
 ## Forks: what cannot happen, and what can
 

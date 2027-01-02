@@ -1,6 +1,6 @@
 # ADR 0002 — Multi-writer merge: per-format LWW over Autobase
 
-**Status:** Accepted (design; implementation tracked in [#11](https://github.com/workspace-sh/workspace-protocol/issues/11) / [#12](https://github.com/workspace-sh/workspace-protocol/issues/12)) · **Date:** 2026-06
+**Status:** Accepted (design; implementation tracked in [#11](https://github.com/workspace-sh/workspace-protocol/issues/11) / [#12](https://github.com/workspace-sh/workspace-protocol/issues/12)) · **Date:** 2026-06 · **JSON Canvas decided in full:** 2 January 2027 ([below](#json-canvas-card-by-card))
 
 ## Context
 
@@ -26,7 +26,7 @@ conflicting ops on the same entity** after linearisation.
    |---|---|---|
    | Markdown | **block** (heading/paragraph) | Concurrent edits to *different* blocks both survive; only same-block collisions lose. Whole-file LWW would silently drop a writer's edits — unacceptable for the primary format. |
    | `.table` | **row** (by primary key), per-**column** | Matches how users think about rows; column-level merge (different columns of the same row both apply) is a cheap upgrade since column writes are discrete ops. |
-   | JSON Canvas | **node, per-property** (`x`/`y`/`text`/…) | Concurrent moves of different nodes never conflict by construction; canvas ops are naturally property-granular. |
+   | JSON Canvas | **node, per-property** (`x`/`y`/`text`/…) | Concurrent moves of different nodes never conflict by construction; canvas ops are naturally property-granular. Two texts in one node are both kept: [the rule](#json-canvas-card-by-card). |
    | Binary asset | **file**, losers kept as conflict copies | Whole-file LWW, but keep the losing version (Dropbox `conflicted copy` convention) rather than discarding. |
 
 2. **Deterministic tie-break: timestamp, then writer public key.**
@@ -46,12 +46,91 @@ conflicting ops on the same entity** after linearisation.
    it; per-block LWW plus conflict surfacing may be all that's ever
    needed for mostly-sequential, few-device editing.
 
+## JSON Canvas, card by card
+
+Decided 2 January 2027. Until then a canvas changed on two devices at once was
+kept as two files. Nothing was lost, and somebody had to put the board back
+together by hand: two people adding five cards each at the same moment could
+leave five files.
+
+Three versions are compared: the one both edits began from, and the two edits,
+the **earlier** and the **later** by the log's order. Nobody is asked anything.
+
+1. **Different cards, or different things about one card:** both are kept. One
+   person can move a card while another writes in it.
+2. **A card moved by both:** the later place. Left and top are one thing, and
+   so are width and height, or the card could land where neither put it.
+3. **Text changed by both:** if they say the same, that's it. If not, the later
+   text stays in the card, and the earlier goes in a card of its own just
+   below. The same for a file or a link. Texts aren't mixed word by word.
+4. **Someone who goes on writing has one card,** not one for each save. What
+   they save next goes wherever their words are: in the first card, or in the
+   one below it.
+5. **Deleted in one and changed in the other, if only moved:** the card stays,
+   with the change and its lines. Deleting it again is one press; getting it
+   back may be impossible. Left alone in the other, it goes.
+6. **Lines:** each is its own thing. One drawn to a card the other person
+   deleted brings the card back. A card that goes takes its lines along, and no
+   line is left without an end. One moved to another card by both ends at the
+   later. Two labels are both kept, in the one label.
+7. **Order, back to front:** the later edit's where it changed it, else the
+   earlier's. New cards go after the card they followed, and where both added
+   in one place, the earlier edit's come first.
+8. **What an action keeps:** the later run's value, with no second card. A
+   person's words are never given up for one.
+9. **Where it can't be done,** both files are kept whole, as before: one of the
+   three isn't a canvas, the version both began from can't be had, or both
+   changed a part of the file that has no place for two (the same action's
+   source).
+
+### The same file on every device
+
+Each device merges for itself as it reads the log. So the result has to be the
+same to the byte, and it depends on nothing but the three texts and the log's
+order: no clock, no device, no random id. A card made for the earlier text has
+the first card's id, `-`, and eight hexadecimal digits made from that text as it
+was then.
+
+**A device without this rule shows another file for the same log:** the later
+whole version, with the other beside it. So every device needs it before
+anyone relies on it.
+
+### A save says what its merge was made of
+
+An edit names the version it was made to, by a hash of its text (`prev`). That
+version is how both edits' common start is found.
+
+It isn't always in the log. Devices hear each other's edits in different orders
+until the log settles on one, and each has merged them in the order it had. An
+edit made in that moment was made to a merge the settled log never gives. In
+tests with two engines that left up to four saves in some runs without a start,
+and each of those left two files.
+
+So a save made to a merge also lists the versions that was made of (`prevOf`):
+
+- only on a canvas, and only when what it was made to is a merge;
+- each by the same kind of hash as `prev`, and nothing else: it names texts the
+  log already has;
+- flattened, in the order they were merged: never a merge of merges;
+- 256 at most, about 5 kB. The list begins again each time somebody saves over
+  all they have been shown, so only edits that go on crossing add to it. A
+  merge of more is named by `prev` alone. If the settled log doesn't give that
+  merge, rule 9 applies.
+
+Any device can then make that merge again, and checks it against `prev`. What
+the writer hadn't seen goes in after. An entry that arrives late changes nothing
+in the end: the log is read again from its place, and comes to the same file.
+
+**Not done instead:** trying other orders until one fits. It needed no list, but
+guessing in the one part that has to be identical everywhere is a risk for good,
+and it could still fail.
+
 ## Consequences
 
-- Same-block (markdown) / same-property (canvas) / same-column
-  (`.table`) concurrent edits can lose one side's change — surfaced to
-  the user, not silently dropped where feasible (binary keeps conflict
-  copies).
+- Same-block (markdown) / same-column (`.table`) concurrent edits can
+  lose one side's change — surfaced to the user, not silently dropped
+  where feasible (binary keeps conflict copies). On a canvas only a
+  card's place, size or colour can, never what somebody wrote.
 - The per-format hook table is the extension point; adding a format =
   adding a merge function, not touching the others.
 - The op vocabulary that the canvas/table layers emit becomes the
