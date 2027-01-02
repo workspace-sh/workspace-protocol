@@ -601,8 +601,14 @@ export interface MultiLog {
    * before this device is a writer; `apply` decides whether it counts.
    */
   append(block: Uint8Array, opts?: { optimistic?: boolean }): Promise<void>;
-  /** Bring the view up to date with what has been received. */
+  /**
+   * Bring the view up to date with what has been received. It never waits for
+   * a peer: where some of that can't be applied before one brings blocks this
+   * device lacks (`waiting`), the rest follows, with an `update`, once one has.
+   */
   update(): Promise<void>;
+  /** Whether blocks that are here can't be applied before a peer brings others. Absent where there are no peers, as for fakes. */
+  readonly waiting?: boolean;
   /**
    * Learn how long each writer's core is from the connected peers, download
    * up to it, and apply it. Resolves when a round brings nothing new, so a
@@ -625,5 +631,7 @@ export interface MultiLog {
    * `to` on reads them again.
    */
   on(event: 'truncate', cb: (to: number) => void): () => void;
+  /** Reads waiting for a block from a peer fail, and none waits for one from now on: for closing. */
+  stopWaiting?(): void;
   close(): Promise<void>;
 }

@@ -919,6 +919,13 @@ class NodeBase implements MultiLog {
     if (opts.encryptionKey.length !== 32) {
       throw new Error(`a base's encryption key must be 32 bytes, got ${opts.encryptionKey.length}`);
     }
+    // Applying blocks can need one that isn't here: in a view, which Autobase opens with `preload`, or in what it puts its
+    // views right from (a fast-forward with `force`, which nothing is applied before). Any other fast-forward looks at what
+    // peers have beside the applying, and holds nothing up.
+    const needsPeer = () => this.needsPeer();
+    const get = store.get.bind(store);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    store.get = (o: any) => get(o?.preload || this.base?.fastForwarding?.force ? { ...o, onwait: needsPeer } : o);
     this.base = new Autobase(store, bootstrap, {
       encryptionKey: b4a.from(opts.encryptionKey),
       // A device that is not yet a writer can append, and apply decides.
@@ -963,6 +970,13 @@ class NodeBase implements MultiLog {
         );
       },
     });
+    const fastForward = this.base._runFastForward.bind(this.base);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    this.base._runFastForward = (to: any) => {
+      // The one core it opens before the base has it.
+      if (to.force) to.core.onwait = needsPeer;
+      return fastForward(to);
+    };
     this.base.on('update', () => {
       for (const cb of this.updateListeners) cb();
     });
@@ -982,6 +996,8 @@ class NodeBase implements MultiLog {
   async ready(): Promise<void> {
     await this.base.ready();
     if (this.sharedFrom !== null) return;
+    // A reader waiting for a block isn't the base waiting to apply one.
+    for (const view of [this.base.view.data, this.base.view.system]) view.onwait = null;
     // A reorder rewrites the view from a block on; readers holding blocks past it read them again.
     this.base.view.data.on('truncate', (to: number) => {
       for (const cb of this.truncateListeners) cb(to);
@@ -1070,10 +1086,13 @@ class NodeBase implements MultiLog {
           asked = { core, block: core.get(index) };
           asked.block.catch(() => {});
         }
-        const found = await Promise.race([asked!.block, again]);
+        if (!this.left) this.asking.add(changed);
+        const found = this.left ? null : await Promise.race([asked!.block, again]);
         if (found !== null) return new Uint8Array(found);
+        if (this.left) throw new Error('the block is not here, and the base is closing');
       } finally {
         this.updateListeners.delete(changed);
+        this.asking.delete(changed);
       }
     }
   }
@@ -1095,8 +1114,49 @@ class NodeBase implements MultiLog {
     await this.base.append(b4a.from(block), opts.optimistic ? { optimistic: true } : undefined);
   }
 
+  /** The reads waiting for a block from a peer, each with how to wake it. */
+  private readonly asking = new Set<() => void>();
+  private left = false;
+
+  stopWaiting(): void {
+    this.left = true;
+    for (const wake of this.asking) wake();
+  }
+
+  /** Whether applying blocks needs one that only a peer can bring, and who is told when it comes to that. */
+  private stalled = false;
+  private readonly onStalled = new Set<() => void>();
+
+  get waiting(): boolean {
+    return this.stalled;
+  }
+
+  private needsPeer(): void {
+    if (this.stalled) return;
+    this.stalled = true;
+    for (const cb of this.onStalled) cb();
+    const over = () => {
+      this.stalled = false;
+    };
+    void this.base.update().then(over, over);
+  }
+
+  /**
+   * What is here is applied, and what isn't is never waited for: a device
+   * that lost its connection while it was brought up to date, or whose views
+   * have to be put right from a peer's, would wait until it met one, and it
+   * meets nobody before its workspace is open. 'update' says when more is applied.
+   */
   async update(): Promise<void> {
-    await this.base.update();
+    if (this.stalled) return;
+    let stop: () => void = () => {};
+    const stalled = new Promise<void>((resolve) => (stop = resolve));
+    this.onStalled.add(stop);
+    try {
+      await Promise.race([this.base.update(), stalled]);
+    } finally {
+      this.onStalled.delete(stop);
+    }
   }
 
   async catchUp(): Promise<void> {
