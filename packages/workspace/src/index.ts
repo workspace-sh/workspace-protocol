@@ -62,7 +62,7 @@ import {
 export type { PathHolder, SharedPath } from './access.ts';
 import { holdersOf as holdersOfIn, keyForWrite, linkedKeysToGive, liveScopes, movedOn, narrowestScope, needsNewEpoch, moveShared as moveSharedIn, sharedPaths as sharedPathsIn, shareWithMember as shareWithMemberIn, unshareWithMember as unshareWithMemberIn, whereNow, type Actor, type PathHolder, type SharedPath } from './access.ts';
 import { scopeName } from './keys.ts';
-import { changeGroup, groupPathKeysToGive, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, recordGroupUngrant, shareWithGroup as shareWithGroupIn, GROUPS, type GroupInfo } from './groups.ts';
+import { changeGroup, groupPathKeysToGive, groupRecord, groupScope, groupsOf, lackingGroupKey, listGroups, shareWithGroup as shareWithGroupIn, unshareWithGroup as unshareWithGroupIn, GROUPS, type GroupInfo } from './groups.ts';
 import { boxTo, MAX_BOXES, contentLog, isWorkspacePath, keyId, openBlock, openKeyring, readBlock, ROOT_SCOPE, sealBlock, sealBlockTo, type KeyRef, type Keyring } from './keys.ts';
 import { admitMember, answeringDevices, askToWrite, BOXES_PER_DEVICE, isRole, pathRank, recordInvite, takenBack, uninvite, rankOnAll, servingRank, type LinkScope, OWNER_RANK, deliverGrant, deliveredRoles, grantRole, rankNow, reachOf, removalHolds, RANK, type SystemRecord, recordShare as appendShare, recordUnshare as appendUnshare, roleOf, setRole, JOIN, MEMBERS_ADD, type Role, type Signer, authorship, readmitted, baseDataLog, bindPerson, cleanDeviceName, deviceNames, membership, nameDevice, people, removeMember, setRelaysAllowed, MAX_WORKSPACE_RELAYS, systemRecords, unbindPerson, unwrapData, vouchForDevice, workspaceApply, type Authorship, type Membership, type NameParts } from './base.ts';
 import {
@@ -2684,7 +2684,9 @@ export class Workspace {
    * of the folder, and the place it went to isn't shared by it.
    */
   async moveShared(from: string, to: string): Promise<boolean> {
-    if ((await this.isInFolder(from)) || !(await this.isInFolder(to))) return false;
+    // Its key is there already: what's left is who has it, whatever the folder has been called since.
+    const isBegun = movedOn(await systemRecords(this.base)).get(from) === to;
+    if (!isBegun && ((await this.isInFolder(from)) || !(await this.isInFolder(to)))) return false;
     await moveSharedIn(await this.actor(), { from, to, ...(await this.sharer()) });
     this.ring = null;
     return true;
@@ -2834,12 +2836,7 @@ export class Workspace {
 
   /** Take `path` back from group `id`: its members lose what it gave them there, and the path's key is renewed at the next write under it. */
   async unshareWithGroup(path: string, id: string): Promise<void> {
-    const actor = await this.actor();
-    await recordGroupUngrant(actor.base, actor.signer, actor.rootDid, { path, id });
-    await this.base.update();
-    if (membership(await systemRecords(this.base)).groups.get(id)?.paths.has(path)) {
-      throw new Error('the workspace didn’t take that back: this device may not, on that path');
-    }
+    await unshareWithGroupIn(await this.actor(), { path, id });
     this.ring = null;
   }
 

@@ -311,13 +311,20 @@ path's, or a group's.
   new path (the same key, sealed under the key now above it and to its direct
   holders) and each grant given again there; what was written stays under the
   old path's key, which its holders keep.
-  - **The old path's grants stay** until it's shared again or the person's
-    access is taken back. Without them the log would drop what somebody was
-    writing there as it moved. They give nothing that's there now: a device
-    that has a key from above seals what's new by the old name under that
-    one, and the old name is listed as shared with nobody. Somebody who had
-    the folder can still write by the old name, without being able to read
-    what's there.
+  - **The old path's grants stay.** Without them the log would drop what
+    somebody was writing there as it moved. They give nothing that's there
+    now: a device that has a key from above seals what's new by the old name
+    under that one, and the old name is listed as shared with nobody. Somebody
+    who had the folder can still write by the old name, without being able to
+    read what's there.
+  - **What's last said of somebody at the old path holds at the new one:**
+    given, taken back, or given at another role, for a person and for a group.
+    So access that ends stays ended, whoever finishes the move and whatever
+    they had heard. Sharing it or taking it back at the new path says so at the
+    old one first.
+  - **A new folder by the old name**, once shared, has a key of its own, minted
+    before any grant on it. Grants and keys from before that are of the folder
+    that moved.
   - **Whoever has the path alone** is told of the move in an entry sealed
     under the key they have, naming only the path they had.
   - **A device moves it** only once its own folder shows the move: nothing by
