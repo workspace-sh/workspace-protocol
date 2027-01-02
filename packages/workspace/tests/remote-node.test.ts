@@ -15,6 +15,7 @@
 import { containerEncode } from '@workspace.sh/ucan-boundary';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -543,6 +544,45 @@ test('a child whose parent goes away flushes its workspace into the folder befor
     const contents = (await copy.entries()).map((e) => new TextDecoder().decode(e));
     await copy.close();
     assert.deepEqual(contents, ['written just before quitting']);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('workspaces that share a child are in one process, which runs until the last is closed', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  const children = () =>
+    execFileSync('ps', ['-A', '-o', 'ppid=,args='], { encoding: 'utf8' })
+      .split('\n')
+      .filter((line) => Number.parseInt(line, 10) === process.pid && line.includes('child-bin')).length;
+  const make = (name: string, n: number) =>
+    createWorkspace({
+      folder: join(base, name),
+      name,
+      storage: join(base, `${name}-store`),
+      rootSeed: new Uint8Array(32).fill(n),
+      identitySeed: DEVICE_SEED,
+      bootstrap: [],
+      shareChild: true,
+    });
+  const before = children();
+  try {
+    const [one, two] = await Promise.all([make('one', 41), make('two', 42)]);
+    assert.equal(children() - before, 1);
+    assert.notEqual(one.id, two.id);
+
+    await one.close();
+    await two.write(new TextEncoder().encode('still here'));
+    assert.equal(two.length > 0, true);
+
+    // One that fails to open leaves the others' child running too.
+    await assert.rejects(
+      openWorkspace({ folder: join(base, 'nothing'), storage: join(base, 's'), identitySeed: DEVICE_SEED, bootstrap: [], shareChild: true }),
+    );
+    await two.status();
+
+    await two.close();
+    assert.equal(children() - before, 0);
   } finally {
     await rm(base, { recursive: true, force: true });
   }

@@ -23,3 +23,4 @@ export { encode, LineDecoder } from './framing.ts';
 export type { Transport } from './transport-contract.ts';
 export { NodeTransport } from './transport.node.ts';
 export type { NodeTransportOptions } from './transport.node.ts';
+export { shareChild } from './shared.node.ts';
