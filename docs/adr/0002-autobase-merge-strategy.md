@@ -71,7 +71,7 @@ the **earlier** and the **later** by the log's order. Nobody is asked anything.
    back may be impossible. Left alone in the other, it goes.
 6. **Lines:** each is its own thing. One drawn to a card the other person
    deleted brings the card back. One drawn to the card that has the earlier
-   edit's words (4) goes where those words are, or else to the card both wrote
+   edit's words (3) goes where those words are, or else to the card both wrote
    in. A card that goes takes its lines along, and no line is left without an
    end. One moved to another card by both ends at the
    later. Two labels are both kept, in the one label.
