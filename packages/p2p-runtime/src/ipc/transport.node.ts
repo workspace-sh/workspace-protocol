@@ -55,6 +55,9 @@ export class NodeTransport implements Transport {
       }
     });
 
+    // Written to as it ends: `exit` is what says so, and this must not end the app too.
+    this.child.stdin!.on('error', () => {});
+
     this.child.on('exit', (code) => {
       this._closed = true;
       for (const cb of this.exitListeners) cb(code);
