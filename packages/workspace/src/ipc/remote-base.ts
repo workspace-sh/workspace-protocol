@@ -98,6 +98,9 @@ interface Pending {
  */
 let nextRequestId = 1;
 
+/** What a call says when the child ended before it answered. Opening the workspace again starts another. */
+export const CHILD_ENDED = 'the process this workspace ran in has ended';
+
 export class RemoteWorkspace {
   /** Opaque child-side identifier for this workspace instance. */
   readonly handle: string;
@@ -128,6 +131,11 @@ export class RemoteWorkspace {
   private statusListeners = new Set<(status: WsStatusResult) => void>();
   private requestListeners = new Set<(request: WireRequest) => void>();
   private requestEndedListeners = new Set<(id: string, reason: RequestEnded) => void>();
+  private endedListeners = new Set<() => void>();
+  /** The child ended without this being closed: nothing more is heard, and every call fails. */
+  private ended = false;
+  private closing = false;
+  private offExit: () => void = () => {};
   /** What this app answers for forms (`answerForms`). */
   private formHost: FormHost | null = null;
   /** How this app saves a live share guest's write (`onShareSave`). */
@@ -145,6 +153,29 @@ export class RemoteWorkspace {
     this._writable = info.writable !== false;
     this._length = info.length;
     this.transport.onMessage((msg) => this.handleMessage(msg));
+    this.offExit = this.transport.onExit(() => this.childEnded());
+  }
+
+  /**
+   * Hear that the child ended while this was open: the system stopped it, or
+   * it failed. The workspace's folder is as it was; close this and open it
+   * again to carry on. Not called for a `close`.
+   */
+  onEnded(cb: () => void): () => void {
+    this.endedListeners.add(cb);
+    return () => {
+      this.endedListeners.delete(cb);
+    };
+  }
+
+  private childEnded(): void {
+    if (this.ended) return;
+    this.ended = true;
+    const waiting = [...this.pending.values()];
+    this.pending.clear();
+    for (const { reject } of waiting) reject(new Error(CHILD_ENDED));
+    if (this.closing) return;
+    for (const cb of [...this.endedListeners]) cb();
   }
 
   /** Number of entries currently visible locally. */
@@ -308,10 +339,18 @@ export class RemoteWorkspace {
     // whatever an already-open workspace happened to be doing.
     const id = nextRequestId++;
     return new Promise((resolve, reject) => {
+      const stop = () => {
+        off();
+        offExit();
+      };
+      const offExit = transport.onExit(() => {
+        stop();
+        reject(new Error(CHILD_ENDED));
+      });
       const off = transport.onMessage((msg) => {
         const r = msg as { id: number; ok: boolean; result?: unknown; error?: { message: string } };
         if (r.id !== id) return;
-        off();
+        stop();
         if (r.ok) resolve(r.result);
         else reject(new Error(r.error?.message ?? 'IPC error'));
       });
@@ -852,7 +891,14 @@ export class RemoteWorkspace {
   }
 
   async close(): Promise<void> {
-    await this.rpc({ method: 'wsClose', handle: this.handle });
+    this.closing = true;
+    try {
+      if (!this.ended) await this.rpc({ method: 'wsClose', handle: this.handle });
+    } catch (err) {
+      // The child ended first: closed all the same.
+      if (!this.ended) throw err;
+    }
+    this.offExit();
     // `wsClose` releases this workspace inside the child. Whether the child
     // itself should go is a different question, and the answer is no when it
     // is shared — other workspaces are still using it.
@@ -860,6 +906,7 @@ export class RemoteWorkspace {
   }
 
   private rpc(params: Params): Promise<unknown> {
+    if (this.ended) return Promise.reject(new Error(CHILD_ENDED));
     const id = nextRequestId++;
     const req: Request = { id, method: params.method as Method, params };
     return new Promise((resolve, reject) => {
@@ -936,6 +983,9 @@ export class RemoteOwnSharing {
   private readonly identitySeedHex: Hex;
   /** Whether closing this closes the child too: false where the child is shared with workspaces. */
   private readonly ownsTransport: boolean;
+  private endedListeners = new Set<() => void>();
+  private ended = false;
+  private closing = false;
 
   constructor(transport: Transport, identitySeedHex: Hex, ownsTransport = true) {
     this.transport = transport;
@@ -950,6 +1000,22 @@ export class RemoteOwnSharing {
       if (r.ok) pending.resolve(r.result);
       else pending.reject(new Error(r.error?.message ?? 'IPC error'));
     });
+    this.transport.onExit(() => {
+      if (this.ended) return;
+      this.ended = true;
+      const waiting = [...this.pending.values()];
+      this.pending.clear();
+      for (const { reject } of waiting) reject(new Error(CHILD_ENDED));
+      if (!this.closing) for (const cb of [...this.endedListeners]) cb();
+    });
+  }
+
+  /** Hear that the child ended, and every link with it. Not called for a `close`. */
+  onEnded(cb: () => void): () => void {
+    this.endedListeners.add(cb);
+    return () => {
+      this.endedListeners.delete(cb);
+    };
   }
 
   /**
@@ -979,10 +1045,12 @@ export class RemoteOwnSharing {
 
   /** Every link stops: its guest sees this device go offline. */
   async close(): Promise<void> {
+    this.closing = true;
     if (this.ownsTransport) await this.transport.close();
   }
 
   private rpc(params: Params): Promise<unknown> {
+    if (this.ended) return Promise.reject(new Error(CHILD_ENDED));
     const id = nextRequestId++;
     const req: Request = { id, method: params.method as Method, params };
     return new Promise((resolve, reject) => {

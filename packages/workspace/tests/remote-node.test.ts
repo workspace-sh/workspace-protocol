@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import { didFromSeed } from '@workspace.sh/p2p-runtime';
 import { encodeInvite } from '@workspace.sh/portable-bootstrap';
 import { NodeTransport } from '@workspace.sh/p2p-runtime/ipc';
-import { RemoteWorkspace } from '../src/ipc/remote-base.ts';
+import { CHILD_ENDED, RemoteWorkspace } from '../src/ipc/remote-base.ts';
 import { askToJoinWorkspace, createWorkspace, joinWorkspace, openWorkspace } from '../src/ipc/remote.node.ts';
 import { JOIN_CANCELLED, type AskStage, type JoinStage } from '../src/index.ts';
 
@@ -583,6 +583,48 @@ test('workspaces that share a child are in one process, which runs until the las
 
     await two.close();
     assert.equal(children() - before, 0);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('when the child ends, every workspace in it says so, a waiting call fails, and each opens again', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'ws-remote-node-'));
+  const child = () =>
+    execFileSync('ps', ['-A', '-o', 'pid=,ppid=,args='], { encoding: 'utf8' })
+      .split('\n')
+      .map((line) => line.trim().split(/\s+/))
+      .filter(([, parent, ...args]) => Number(parent) === process.pid && args.some((a) => a.includes('child-bin')))
+      .map(([pid]) => Number(pid));
+  const at = (name: string) => ({ folder: join(base, name), storage: join(base, `${name}-store`), identitySeed: DEVICE_SEED, bootstrap: [], shareChild: true });
+  try {
+    const one = await createWorkspace({ ...at('one') });
+    const two = await createWorkspace({ ...at('two') });
+    const said: string[] = [];
+    const both = new Promise<void>((resolve) => {
+      const hear = (name: string) => () => {
+        said.push(name);
+        if (said.length === 2) resolve();
+      };
+      one.onEnded(hear('one'));
+      two.onEnded(hear('two'));
+    });
+    const [pid] = child();
+    process.kill(pid!, 'SIGKILL');
+    await assert.rejects(one.status(), { message: CHILD_ENDED });
+    await both;
+    assert.deepEqual(said.sort(), ['one', 'two']);
+    await assert.rejects(two.status(), { message: CHILD_ENDED });
+    await Promise.all([one.close(), two.close()]);
+
+    const [again, other] = await Promise.all([openWorkspace(at('one')), openWorkspace(at('two'))]);
+    assert.equal(again.id, one.id);
+    assert.equal(other.id, two.id);
+    let wrongly = false;
+    again.onEnded(() => (wrongly = true));
+    await Promise.all([again.close(), other.close()]);
+    assert.equal(wrongly, false, 'a close is not an end');
+    assert.deepEqual(child(), []);
   } finally {
     await rm(base, { recursive: true, force: true });
   }
