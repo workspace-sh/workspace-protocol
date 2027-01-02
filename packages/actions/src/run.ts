@@ -1,7 +1,7 @@
 // A run to its end: the engine runs the action until it finishes or asks for
 // something, the host performs that, and the engine runs again with every
 // answer so far. The engine decides everything; the host only performs.
-import { op, opWithin, type ActionsBinding } from "./binding.ts";
+import { op, opWithin, type ActionsBinding, type Choice } from "./binding.ts";
 import type { Spending } from "./totals.ts";
 
 /** A fetch exactly as it goes on the wire; the engine's own client sends it (the `http` operation). */
@@ -27,7 +27,8 @@ export type Request =
     | { op: "seed" }
     | { op: "format"; as: string; value: unknown }
     | { op: "locate" }
-    | { op: "ask"; question: string; choices?: unknown[] };
+    /** With no `choices` it asks to confirm, and its answer is `true`; otherwise it's the `value` of the one taken. */
+    | { op: "ask"; question: string; choices?: Choice[] };
 
 export type FailedReason = "offline" | "timeout" | "denied" | "error";
 

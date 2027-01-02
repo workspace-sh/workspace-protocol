@@ -15,6 +15,23 @@ export interface ActionsBinding {
     callWithin(op: string, input: string, timeoutMs: number): Promise<string>;
 }
 
+/**
+ * One choice of a question, checked by the engine and always in this shape, whatever the action wrote
+ * (docs/actions/reference.md, "What a choice looks like").
+ */
+export interface Choice {
+    /** What the action is told when it's the one taken: pass it back as it is. */
+    value: unknown;
+    /** What it's called: one line of plain text, and all that's read out. */
+    label: string;
+    /** `#rrggbb`, or one of the 14 names a `.table`'s choices have. */
+    color?: string;
+    /** An emoji, or one of `CHOICE_ICONS`. Shown in place of the colour's dot, and a named one in that colour. */
+    icon?: string;
+    /** A picture's path from the document, never from the web or hidden. That it stays in the workspace is for the app to check. Shown in place of the icon. */
+    image?: string;
+}
+
 /** What an action may ask for, declared by it or granted by a device. */
 export interface Needs {
     fetch: string[];
@@ -45,6 +62,8 @@ export interface Described {
     title: string | null;
     fresh: string | null;
     needs: Needs;
+    /** The choices of each question it asks, where they're written in it: what a value one of them filled in looks like. Those worked out as it runs aren't here. */
+    asks: Choice[][];
 }
 
 function result<T>(op: string, out: string): T {

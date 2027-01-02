@@ -1,4 +1,5 @@
-export { describe, op, opWithin, type ActionsBinding, type Described, type Needs, type Trigger } from "./binding.ts";
+export { describe, op, opWithin, type ActionsBinding, type Choice, type Described, type Needs, type Trigger } from "./binding.ts";
+export { CHOICE_ICONS, type ChoiceIcon } from "./icons.ts";
 export {
     runToEnd,
     type FailedReason,
